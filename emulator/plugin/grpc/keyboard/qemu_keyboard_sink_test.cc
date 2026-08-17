@@ -45,8 +45,6 @@ struct DirectEvent {
     bool down = false;
 };
 std::vector<DirectEvent> g_direct_events;
-// The number of times QEMU's keyboard state lifted all keys.
-int g_lifts = 0;
 // The number of times QEMU's keyboard state was freed.
 int g_frees = 0;
 // Raw evdev tuples forwarded to `goldfish_events_send` when `goldfish-events` is active.
@@ -89,12 +87,6 @@ void qkbd_state_key_event(  // NOLINT(readability-identifier-naming)
     }
 }
 
-void qkbd_state_lift_all_keys(QKbdState* kbd) {  // NOLINT(readability-identifier-naming)
-    if (kbd == FakeKeyboardState()) {
-        ++g_lifts;
-    }
-}
-
 void qemu_input_event_send_key_qcode(  // NOLINT(readability-identifier-naming)
         QemuConsole* src, QKeyCode q, bool down) {
     g_direct_events.push_back({src, static_cast<int>(q), /*is_delay=*/false, down});
@@ -126,7 +118,6 @@ class QemuKeyboardSinkTest : public ::testing::Test {
         g_sent_keys.clear();
         g_direct_events.clear();
         g_goldfish_events.clear();
-        g_lifts = 0;
         g_frees = 0;
         goldfish_events_set_send_handler(nullptr);
         goldfish_events_notify_active_changed(false, 0);
