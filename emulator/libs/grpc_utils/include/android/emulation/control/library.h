@@ -13,13 +13,15 @@
 // limitations under the License.
 #pragma once
 #include <chrono>
-#include <condition_variable>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <unordered_set>
+#include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/function_ref.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 
 namespace android::emulation::control {
 
@@ -59,13 +61,13 @@ class Library {
      * @return A shared pointer to the borrowed object.
      */
     template <typename... Args>
-    std::shared_ptr<T> Acquire(Args&&... args) {
+    std::shared_ptr<T> Acquire(Args&&... args) ABSL_LOCKS_EXCLUDED(mutex_) {
         std::shared_ptr<T> obj(new T(std::forward<Args>(args)...), [this](T* ptr) {
             RemoveBorrowedObject(ptr);
             delete ptr;
         });
 
-        const std::lock_guard<std::mutex> lock(mutex_);
+        const absl::MutexLock lock(mutex_);
         borrowed_.insert(obj.get());
 
         return obj;
@@ -76,8 +78,8 @@ class Library {
      *
      * @param fun The function to apply to each borrowed object's pointer.
      */
-    void ForEach(absl::FunctionRef<void(T*)> fun) {
-        const std::lock_guard<std::mutex> lock(mutex_);
+    void ForEach(absl::FunctionRef<void(T*)> fun) ABSL_LOCKS_EXCLUDED(mutex_) {
+        const absl::MutexLock lock(mutex_);
         for (auto* ptr : borrowed_) {
             fun(ptr);
         }
@@ -86,21 +88,24 @@ class Library {
     // Wait until the library's borrowed objects are all returned, or until a
     // timeout occurs. returns `true` if the library is empty within the
     // timeout, `false` otherwise.
-    bool WaitUntilLibraryIsClear(const std::chrono::milliseconds timeout) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        return cv_.wait_for(lock, timeout, [this]() { return borrowed_.empty(); });
+    bool WaitUntilLibraryIsClear(const std::chrono::milliseconds timeout)
+            ABSL_LOCKS_EXCLUDED(mutex_) {
+        const absl::MutexLock lock(mutex_);
+        return mutex_.AwaitWithTimeout(
+                absl::Condition(
+                        +[](const std::unordered_set<T*>* borrowed) { return borrowed->empty(); },
+                        &borrowed_),
+                absl::FromChrono(timeout));
     }
 
   private:
-    std::unordered_set<T*> borrowed_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-
     // Safely removes a borrowed object, called upon destruction of object.
-    void RemoveBorrowedObject(T* object) {
-        const std::lock_guard<std::mutex> lock(mutex_);
+    void RemoveBorrowedObject(T* object) ABSL_LOCKS_EXCLUDED(mutex_) {
+        const absl::MutexLock lock(mutex_);
         borrowed_.erase(object);
-        cv_.notify_all();
     }
+
+    std::unordered_set<T*> borrowed_ ABSL_GUARDED_BY(mutex_);
+    absl::Mutex mutex_;
 };
 }  // namespace android::emulation::control

@@ -40,7 +40,13 @@ cc_library(
         "include/android/emulation/control/sync_to_async_adapter.h",
     ],
     includes = ["include"],
-    deps = ["@grpc//:grpc++"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@grpc//:grpc++",
+    ],
 )
 
 cc_test(
