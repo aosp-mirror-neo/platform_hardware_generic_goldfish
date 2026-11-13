@@ -116,6 +116,18 @@ void MetricsReporter::Report(const Callback& callback) {
     SetBaseFields(event.as_event);
     callback(event.as_event);
     event_queue_.push(std::move(event));
+    ++enqueued_seq_;
+}
+
+void MetricsReporter::Flush() {
+    DCHECK_NE(g_active_worker_reporter, this)
+            << "MetricsReporter::Flush() must not be called from its worker thread";
+    absl::MutexLock lock(mutex_);
+    const uint64_t target_seq = enqueued_seq_;
+    auto flushed = [this, target_seq]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        return written_seq_ >= target_seq;
+    };
+    mutex_.Await(absl::Condition(&flushed));
 }
 
 void MetricsReporter::Run() {
@@ -150,6 +162,10 @@ void MetricsReporter::Run() {
 
         if (writer) {
             writer->Write(std::move(event));
+        }
+        {
+            absl::MutexLock lock(mutex_);
+            ++written_seq_;
         }
     }
     g_active_worker_reporter = nullptr;

@@ -237,6 +237,16 @@ class SelfShuttingDownWriter final : public MetricsWriter {
     MetricsReporter* reporter_;
 };
 
+class SelfFlushingWriter final : public MetricsWriter {
+  public:
+    explicit SelfFlushingWriter(MetricsReporter* reporter) : reporter_(reporter) {}
+
+    void Write(MetricsEvent /*event*/) override { reporter_->Flush(); }
+
+  private:
+    MetricsReporter* reporter_;
+};
+
 }  // namespace
 
 TEST(MetricsReporterDeathTest, ShutdownFromWorkerThreadDiesInDebugBuilds) {
@@ -250,6 +260,102 @@ TEST(MetricsReporterDeathTest, ShutdownFromWorkerThreadDiesInDebugBuilds) {
             },
             "must not be called from its worker thread");
 }
+
+TEST(MetricsReporterDeathTest, FlushFromWorkerThreadDiesInDebugBuilds) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+            {
+                MetricsReporter reporter;
+                reporter.SetWriter(std::make_unique<SelfFlushingWriter>(&reporter));
+                reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
+                reporter.Flush();
+            },
+            "must not be called from its worker thread");
+}
 #endif
+
+namespace {
+
+class BlockingMetricsWriter final : public MetricsWriter {
+  public:
+    void Write(MetricsEvent /*event*/) override {
+        if (!write_entered.HasBeenNotified()) {
+            write_entered.Notify();
+        }
+        allow_write.WaitForNotification();
+        events_completed.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    absl::Notification write_entered;
+    absl::Notification allow_write;
+    std::atomic<int> events_completed{0};
+};
+
+}  // namespace
+
+TEST(MetricsReporterTest, FlushWaitsForInFlightWriteToComplete) {
+    MetricsReporter reporter;
+    auto writer = std::make_unique<BlockingMetricsWriter>();
+    auto* writer_ptr = writer.get();
+    reporter.SetWriter(std::move(writer));
+
+    reporter.Report([](android_studio::AndroidStudioEvent& event) {
+        event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
+    });
+
+    ASSERT_TRUE(writer_ptr->write_entered.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    absl::Notification flush_finished;
+    std::thread flush_thread([&]() {
+        reporter.Flush();
+        flush_finished.Notify();
+    });
+
+    EXPECT_FALSE(flush_finished.WaitForNotificationWithTimeout(absl::Milliseconds(25)));
+    EXPECT_EQ(writer_ptr->events_completed.load(std::memory_order_acquire), 0);
+
+    writer_ptr->allow_write.Notify();
+    ASSERT_TRUE(flush_finished.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    EXPECT_EQ(writer_ptr->events_completed.load(std::memory_order_acquire), 1);
+
+    flush_thread.join();
+}
+
+TEST(MetricsReporterTest, ConcurrentReportAndFlush) {
+    MetricsReporter reporter;
+    auto writer = std::make_unique<FakeMetricsWriter>();
+    auto* writer_ptr = writer.get();
+    reporter.SetWriter(std::move(writer));
+
+    std::atomic<bool> start{false};
+    constexpr int kNumThreads = 4;
+    constexpr int kEventsPerThread = 25;
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+
+    for (int t = 0; t < kNumThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < kEventsPerThread; ++i) {
+                reporter.Report([](android_studio::AndroidStudioEvent& event) {
+                    event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
+                });
+                if ((i + t) % 5 == 0) {
+                    reporter.Flush();
+                }
+            }
+            reporter.Flush();
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    absl::MutexLock lock(writer_ptr->mutex);
+    EXPECT_EQ(writer_ptr->events.size(), kNumThreads * kEventsPerThread);
+}
 
 }  // namespace goldfish::metrics

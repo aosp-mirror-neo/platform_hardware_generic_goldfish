@@ -1,0 +1,361 @@
+// Copyright 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "prelaunch.h"
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "absl/status/status.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
+
+#include "android/base/system.h"
+#include "android/base/testing/test_system.h"
+#include "android/base/testing/test_temp_dir.h"
+#include "android/cmdline_definitions.h"
+#include "android/goldfish/constants.h"
+#include "android/goldfish/device_type.h"
+#include "android/goldfish/feature_flags.h"
+#include "android/goldfish/hardware_config.h"
+#include "android/goldfish/mock_avd.h"
+#include "android/status/status_matcher_macros.h"
+#include "avd_session_lock.h"
+#include "emulator/launcher/gpu_info.h"
+#include "emulator/launcher/gpu_selection.h"
+#include "goldfish/file/file.h"
+#include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/studio_stats_wrapper.h"
+#include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/storage/storage_capacity.h"
+#include "vulkan/vulkan.h"
+
+namespace android::goldfish {
+namespace {
+
+using ::android::base::operator""_GiB;
+using ::goldfish::metrics::testing::FakeMetricsWriter;
+using ::testing::_;
+using ::testing::HasSubstr;
+using ::testing::NiceMock;
+using ::testing::Return;
+using ::testing::ReturnRef;
+
+class PrelaunchTest : public ::testing::Test {
+  protected:
+    PrelaunchTest()
+            : sys_("")
+            , temp_dir_("prelaunch_test")
+            , feature_flags_(FeatureFlags::CreateForTesting({
+                  android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+              })) {
+        sys_.SetOsType(android::base::OsType::kLinux);
+        sys_.SetCpuCoreCount(8);
+
+        avd_base_dir_ = temp_dir_.path / "base_avd";
+
+        ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
+        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, ApiLevel()).WillByDefault(Return(kVirtioReadyApiLevel));
+        ON_CALL(avd_, Arch()).WillByDefault(Return(Avd::CpuArchitecture::kArm));
+        ON_CALL(avd_, Hw()).WillByDefault(ReturnRef(hw_));
+        ON_CALL(avd_, GetContentPath()).WillByDefault(Return(avd_base_dir_));
+        ON_CALL(avd_, GetLastRunQemuVersion())
+                .WillByDefault(Return(std::optional<int>(std::nullopt)));
+        ON_CALL(avd_, SetLastRunQemuVersion(_)).WillByDefault(Return(absl::OkStatus()));
+
+        auto writer = std::make_unique<FakeMetricsWriter>();
+        metrics_writer_ = writer.get();
+        reporter_.SetWriter(std::move(writer));
+    }
+
+    void SetUp() override { ASSERT_OK(android::base::file::mkdir_recursive(avd_base_dir_, 0755)); }
+
+    static GpuSelectorFn FakeLavapipeGpuSelector(bool* called_out = nullptr) {
+        return [called_out](const Avd&, const AndroidOptions&, const FeatureFlags&,
+                            std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                       -> ::goldfish::gpu::GpuSelection {
+            if (called_out != nullptr) {
+                *called_out = true;
+            }
+            return {
+                .chosen_gpu_mode = "auto",
+                .emu_renderer = "lavapipe",
+                .vulkan_icd = "lavapipe",
+            };
+        };
+    }
+
+    android::base::TestSystem sys_;
+    android::base::TestTempDir temp_dir_;
+    std::filesystem::path avd_base_dir_;
+    HardwareConfig hw_{};
+    NiceMock<MockAvd> avd_;
+    FeatureFlags feature_flags_;
+    ::goldfish::metrics::MetricsReporter reporter_;
+    FakeMetricsWriter* metrics_writer_ = nullptr;
+};
+
+TEST_F(PrelaunchTest, CheckSnapshotLoadableReturnsEarlyZeroWithoutLockingOrMutatingAvd) {
+    char snap_name[] = "default_boot";
+    AndroidOptions opts{};
+    opts.check_snapshot_loadable = snap_name;
+
+    bool gpu_selected = false;
+    EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
+
+    const PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = FakeLavapipeGpuSelector(&gpu_selected),
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+    const auto& exit = std::get<PrelaunchExit>(result);
+    EXPECT_EQ(exit.exit_code, 0);
+    EXPECT_TRUE(exit.studio_fatal_message.empty());
+    EXPECT_FALSE(gpu_selected);
+    EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
+    EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
+}
+
+TEST_F(PrelaunchTest, ContendedSessionLockAbortsBeforePrepareWritableState) {
+    ASSERT_OK_AND_ASSIGN(AvdSessionLock held_lock,
+                         AvdSessionLock::Acquire(avd_base_dir_, "Pixel_9_API_36"));
+
+    AndroidOptions opts{};
+    opts.wipe_data = true;
+
+    EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
+
+    const PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .lock_options =
+                {
+                    .hardware_ini_lock_timeout = absl::Milliseconds(10),
+                    .multi_instance_lock_timeout = absl::Milliseconds(10),
+                },
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+    const auto& exit = std::get<PrelaunchExit>(result);
+    EXPECT_EQ(exit.exit_code, 1);
+    EXPECT_THAT(exit.studio_fatal_message, HasSubstr("Another emulator instance is running"));
+}
+
+TEST_F(PrelaunchTest, PreparesWritableAndDatadirSessions) {
+    // 1. Default writable launch locks base AVD dir and prepares state.
+    {
+        AvdWritableOptions observed_writable_opts;
+        EXPECT_CALL(avd_, PrepareWritableState(_))
+                .WillOnce([&observed_writable_opts](const AvdWritableOptions& o) {
+                    observed_writable_opts = o;
+                    return absl::OkStatus();
+                });
+
+        AndroidOptions opts{};
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+        const auto& session = std::get<PrelaunchSession>(result);
+        EXPECT_FALSE(observed_writable_opts.wipe_data);
+        EXPECT_EQ(session.gpu_selection.emu_renderer, "lavapipe");
+    }
+
+    // 2. -datadir override (loaded as Avd::GetContentPath() with a non-ASCII path) locks the
+    // override directory and forwards -wipe-data.
+    {
+        const std::filesystem::path datadir = temp_dir_.path / "datadir_测试_🚀_é";
+        ASSERT_OK(android::base::file::mkdir_recursive(datadir, 0755));
+        ON_CALL(avd_, GetContentPath()).WillByDefault(Return(datadir));
+
+        AvdWritableOptions observed_writable_opts;
+        EXPECT_CALL(avd_, PrepareWritableState(_))
+                .WillOnce([&observed_writable_opts](const AvdWritableOptions& o) {
+                    observed_writable_opts = o;
+                    return absl::OkStatus();
+                });
+
+        AndroidOptions opts{};
+        opts.wipe_data = true;
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+        EXPECT_TRUE(observed_writable_opts.wipe_data);
+        EXPECT_TRUE(android::base::file::exists(datadir / "hardware-qemu.ini.lock"));
+
+        ON_CALL(avd_, GetContentPath()).WillByDefault(Return(avd_base_dir_));
+    }
+}
+
+TEST_F(PrelaunchTest, IncompatibleLastRunQemuVersionAbortsBeforeProbingOrMutatingUnlessWiped) {
+    // 1. Without -wipe-data, an incompatible avd_qemu_version aborts before GPU selection,
+    // compatibility Clearcut reporting, locking, or PrepareWritableState.
+    {
+        ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(2)));
+        bool gpu_selected = false;
+        EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
+        EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
+
+        AndroidOptions opts{};
+        const PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+            .select_gpu_fn = FakeLavapipeGpuSelector(&gpu_selected),
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+        const auto& exit = std::get<PrelaunchExit>(result);
+        EXPECT_EQ(exit.exit_code, 1);
+        EXPECT_TRUE(exit.studio_fatal_message.empty());
+        EXPECT_FALSE(gpu_selected);
+        EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
+        EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
+        const absl::MutexLock lock(metrics_writer_->mutex);
+        EXPECT_TRUE(metrics_writer_->events.empty());
+    }
+
+    // 2. With -wipe-data, the incompatible version is ignored, data is wiped, and
+    // kCompatibleQemuVersion is recorded.
+    {
+        ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(2)));
+        EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+        EXPECT_CALL(avd_, SetLastRunQemuVersion(kCompatibleQemuVersion))
+                .WillOnce(Return(absl::OkStatus()));
+
+        AndroidOptions opts{};
+        opts.wipe_data = true;
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+    }
+
+    // 3. Already-compatible avd_qemu_version avoids rewriting the file.
+    {
+        ON_CALL(avd_, GetLastRunQemuVersion())
+                .WillByDefault(Return(std::optional<int>(kCompatibleQemuVersion)));
+        EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+        EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
+
+        AndroidOptions opts{};
+        PrelaunchResult writable_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(writable_result));
+    }
+}
+
+TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    ASSERT_FALSE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
+    ASSERT_FALSE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+
+    ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu{};
+    amd_gpu.properties.vendorID = 0x1002U;
+    amd_gpu.properties.deviceID = 0x73bfU;
+    amd_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    amd_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+    amd_gpu.properties.driverVersion = VK_MAKE_API_VERSION(0, 24, 0, 0);
+    amd_gpu.properties.limits.maxMemoryAllocationCount = 8192U;
+    std::strncpy(amd_gpu.properties.deviceName, "AMD Radeon RX 6800",
+                 sizeof(amd_gpu.properties.deviceName) - 1);
+    amd_gpu.device_local_memory_bytes = (16_GiB).Bytes();
+    amd_gpu.has_graphics_queue_family = true;
+
+    hw_.hw_gpu_mode = "host";
+    AndroidOptions opts{};
+    PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .host_gpus = {amd_gpu},
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+    const auto& session = std::get<PrelaunchSession>(result);
+    EXPECT_EQ(session.gpu_selection.emu_renderer, "host");
+    ASSERT_TRUE(session.gpu_selection.selected_gpu.has_value());
+    EXPECT_EQ(session.gpu_selection.selected_gpu->DeviceName(), "AMD Radeon RX 6800");
+    EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
+    EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+}
+
+TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelector) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    feature_flags_.SetEnabledOverride(S::GUEST_ANGLE, false);
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+
+    bool observed_guest_angle = true;
+    AndroidOptions opts{};
+    PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = [&observed_guest_angle](const Avd&, const AndroidOptions&,
+                                                 const FeatureFlags& ff,
+                                                 std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                -> ::goldfish::gpu::GpuSelection {
+            observed_guest_angle = ff.IsEnabled(S::GUEST_ANGLE);
+            return {
+                .chosen_gpu_mode = "host",
+                .emu_renderer = "host",
+                .vulkan_icd = "host",
+            };
+        },
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+    EXPECT_FALSE(observed_guest_angle);
+}
+
+}  // namespace
+}  // namespace android::goldfish

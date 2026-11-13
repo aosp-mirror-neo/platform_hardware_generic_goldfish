@@ -27,6 +27,11 @@ namespace fs = std::filesystem;
 
 class MockAvd : public Avd {
   public:
+    MockAvd() {
+        ON_CALL(*this, GetDeviceType()).WillByDefault([]() { return DeviceType::kPhone; });
+        ON_CALL(*this, Name()).WillByDefault([]() { return std::string("mock_avd"); });
+    }
+
     using Avd::PrepareWritableState;
 
     MOCK_METHOD(std::string, Details, (bool verbose), (const, override));

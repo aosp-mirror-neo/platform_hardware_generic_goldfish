@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/debugging/failure_signal_handler.h"
@@ -48,7 +49,6 @@
 #include "android/goldfish/input_paths.h"
 #include "android/main_help.h"
 #include "android/status/status_macros.h"
-#include "avd_session_lock.h"
 #include "feature_pattern_downloader.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_process_launcher.h"
@@ -65,14 +65,13 @@
 #include "host_info.h"
 #include "launcher.h"
 #include "logging.h"
+#include "prelaunch.h"
 #include "qemu-version.h"
 #include "trampoline.h"
 #include "uv.h"
 
 namespace {
 namespace fs = std::filesystem;
-
-constexpr int EMULATOR_COMPATIBLE_QEMU_VERSION = 10;
 
 constexpr std::string_view kUpdateRepositoryUrl =
         "https://dl.google.com/android/repository/repository2-3.xml";
@@ -600,73 +599,30 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
-    if (opts.check_snapshot_loadable != nullptr) {
-        LOG(WARNING) << "-check-snapshot-loadable is deprecated and ignored; use "
-                        "-force-snapshot-load or SnapshotService gRPC instead.";
-        return {.exit_code = 0};
-    }
-
-    bool set_qemu_version = true;
-    if (!opts.wipe_data) {
-        auto last_run_qemu_version = (*avd)->GetLastRunQemuVersion();
-        if (!last_run_qemu_version.ok()) {
-            LOG(ERROR) << "Error reading last used QEMU version for AVD " << avd_name << " due to "
-                       << last_run_qemu_version.status().message();
-        } else if (std::optional<int> version = last_run_qemu_version.value()) {
-            if (version.value() != EMULATOR_COMPATIBLE_QEMU_VERSION) {
-                LOG(ERROR) << "AVD " << avd_name
-                           << " is not compatible with this emulator. Last run QEMU version: "
-                           << version.value()
-                           << ", compatible QEMU version: " << EMULATOR_COMPATIBLE_QEMU_VERSION
-                           << ". Use -wipe-data option to reset the AVD data and use this "
-                              "emulator.";
-                return {.exit_code = 1};
-            }
-            VLOG(1) << "AVD last run QEMU version is compatible.";
-            set_qemu_version = false;
-        }
-    }
-
-    auto avd_lock =
-            android::goldfish::AvdSessionLock::Acquire((*avd)->GetContentPath(), (*avd)->Name());
-    if (!avd_lock.ok()) {
-        if (absl::IsUnavailable(avd_lock.status())) {
-            return {
-                .exit_code = 1,
-                .studio_fatal_message = std::string(avd_lock.status().message()),
-            };
-        }
-        LOG(ERROR) << "Failed to acquire AVD session lock: " << avd_lock.status();
-        return {.exit_code = 1};
-    }
-
-    if (auto s = (*avd)->PrepareWritableState(android::goldfish::AvdWritableOptions::From(opts));
-        !s.ok()) {
-        LOG(ERROR) << s;
-        return {.exit_code = 1};
-    }
-
-    if (set_qemu_version) {
-        LOG(INFO) << "Setting AVD last run compatible QEMU version to "
-                  << EMULATOR_COMPATIBLE_QEMU_VERSION;
-        auto s = (*avd)->SetLastRunQemuVersion(EMULATOR_COMPATIBLE_QEMU_VERSION);
-        if (!s.ok()) {
-            LOG(ERROR) << "Could not save last run QEMU version, error: " << s;
-        }
-    }
-
     feature_flags->ApplyHostFeaturePatterns(android::goldfish::QueryHostInfo());
     const fs::path vulkan_libdir = emulator_paths->lib64_directory / "vulkan";
     std::vector<goldfish::gpu::VulkanGpuDeviceInfo> host_gpus =
             goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, goldfish::gpu::GetHostVulkanIcd());
     feature_flags->ApplyGpuFeaturePatterns(goldfish::gpu::ToHostGpuInfos(host_gpus));
-    goldfish::gpu::GpuSelection gpu_selection =
-            goldfish::gpu::SelectGpu(**avd, opts, *feature_flags, std::move(host_gpus));
-    if (gpu_selection.emu_renderer != "host") {
-        gpu_selection.selected_gpu = goldfish::gpu::SelectVulkanGpuDevice(
-                goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, gpu_selection.vulkan_icd));
+    android::goldfish::PrelaunchResult prelaunch = android::goldfish::PreparePrelaunchSession({
+        .avd = **avd,
+        .opts = opts,
+        .feature_flags = *feature_flags,
+        .reporter = *reporter,
+        .host_gpus = std::move(host_gpus),
+    });
+    if (auto* exit = std::get_if<android::goldfish::PrelaunchExit>(&prelaunch)) {
+        return {
+            .exit_code = exit->exit_code,
+            .studio_fatal_message = std::move(exit->studio_fatal_message),
+        };
     }
-    goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, *feature_flags);
+    auto& prelaunch_session = std::get<android::goldfish::PrelaunchSession>(prelaunch);
+    if (prelaunch_session.gpu_selection.emu_renderer != "host") {
+        prelaunch_session.gpu_selection.selected_gpu =
+                goldfish::gpu::SelectVulkanGpuDevice(goldfish::gpu::ProbeVulkanGpuDevices(
+                        vulkan_libdir, prelaunch_session.gpu_selection.vulkan_icd));
+    }
 
     // Runs a one-shot update check and server feature pattern refresh on background
     // threads (throttled via emu-update-last-check.ini and emu-last-feature-flags.protobuf).
@@ -708,11 +664,11 @@ MainResult RunMain(int argc, char** argv) {
         .socket_factory = std::make_unique<::goldfish::async::LibuvAsyncSocketFactory>(),
         .user_paths = *std::move(user_paths),
         .emulator_paths = *std::move(emulator_paths),
-        .avd_session_lock = *std::move(avd_lock),
+        .avd_session_lock = std::move(prelaunch_session.avd_lock),
         .avd = *std::move(avd),
         .opts = std::move(opts),
         .feature_flags = *std::move(feature_flags),
-        .gpu_selection = std::move(gpu_selection),
+        .gpu_selection = std::move(prelaunch_session.gpu_selection),
         .metrics_writer_config = std::move(metrics_writer_config),
     });
     if (!exit_status.ok()) {

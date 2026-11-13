@@ -1,0 +1,112 @@
+// Copyright 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "prelaunch.h"
+
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+
+namespace android::goldfish {
+
+PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
+    if (inputs.opts.check_snapshot_loadable != nullptr) {
+        LOG(WARNING) << "-check-snapshot-loadable is deprecated and ignored; use "
+                        "-force-snapshot-load or SnapshotService gRPC instead.";
+        return PrelaunchExit{.exit_code = 0};
+    }
+
+    bool set_qemu_version = true;
+    if (!inputs.opts.wipe_data) {
+        const absl::StatusOr<std::optional<int>> last_run_qemu_version =
+                inputs.avd.GetLastRunQemuVersion();
+        if (!last_run_qemu_version.ok()) {
+            LOG(ERROR) << "Error reading last used QEMU version for AVD " << inputs.avd.Name()
+                       << " due to " << last_run_qemu_version.status().message();
+        } else if (last_run_qemu_version->has_value()) {
+            if (**last_run_qemu_version != kCompatibleQemuVersion) {
+                LOG(ERROR) << "AVD " << inputs.avd.Name()
+                           << " is not compatible with this emulator. Last run QEMU version: "
+                           << **last_run_qemu_version
+                           << ", compatible QEMU version: " << kCompatibleQemuVersion
+                           << ". Use -wipe-data option to reset the AVD data and use this "
+                              "emulator.";
+                return PrelaunchExit{.exit_code = 1};
+            }
+            VLOG(1) << "AVD last run QEMU version is compatible.";
+            set_qemu_version = false;
+        }
+    }
+
+    ::goldfish::gpu::GpuSelection gpu_selection = inputs.select_gpu_fn(
+            inputs.avd, inputs.opts, inputs.feature_flags, std::move(inputs.host_gpus));
+    ::goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, inputs.feature_flags);
+
+    const std::vector<CompatibilityIssue> compat_issues = EvaluateAvdCompatibility({
+        .avd = inputs.avd,
+        .opts = inputs.opts,
+        .feature_flags = inputs.feature_flags,
+        .selected_renderer = gpu_selection.emu_renderer,
+        .host = inputs.host_probes,
+    });
+    if (const absl::Status compat_status =
+                ReportCompatibilityIssues(compat_issues, inputs.reporter);
+        !compat_status.ok()) {
+        return PrelaunchExit{
+            .exit_code = 1,
+            .studio_fatal_message = std::string(compat_status.message()),
+        };
+    }
+
+    absl::StatusOr<AvdSessionLock> avd_lock = AvdSessionLock::Acquire(
+            inputs.avd.GetContentPath(), inputs.avd.Name(), inputs.lock_options);
+    if (!avd_lock.ok()) {
+        if (absl::IsUnavailable(avd_lock.status())) {
+            return PrelaunchExit{
+                .exit_code = 1,
+                .studio_fatal_message = std::string(avd_lock.status().message()),
+            };
+        }
+        LOG(ERROR) << "Failed to acquire AVD session lock: " << avd_lock.status();
+        return PrelaunchExit{.exit_code = 1};
+    }
+
+    if (const absl::Status prep_status =
+                inputs.avd.PrepareWritableState(AvdWritableOptions::From(inputs.opts));
+        !prep_status.ok()) {
+        LOG(ERROR) << prep_status;
+        return PrelaunchExit{.exit_code = 1};
+    }
+
+    if (set_qemu_version) {
+        LOG(INFO) << "Setting AVD last run compatible QEMU version to " << kCompatibleQemuVersion;
+        if (const absl::Status s = inputs.avd.SetLastRunQemuVersion(kCompatibleQemuVersion);
+            !s.ok()) {
+            LOG(ERROR) << "Could not save last run QEMU version, error: " << s;
+        }
+    }
+
+    return PrelaunchSession{
+        .avd_lock = *std::move(avd_lock),
+        .gpu_selection = std::move(gpu_selection),
+    };
+}
+
+}  // namespace android::goldfish

@@ -33,7 +33,10 @@ sequenceDiagram
     Launcher->>Config: Avd::Load()
     Config-->>Launcher: Avd Object (HW Config)
 
-    Note over Launcher: 6. Lock & Prepare Session
+    Note over Launcher: 6. Feature Patterns, Pre-launch Checks & Session Lock
+    Launcher->>Launcher: ApplyHostFeaturePatterns() + ProbeVulkanGpuDevices() + ApplyGpuFeaturePatterns()
+    Launcher->>Launcher: PreparePrelaunchSession()
+    Launcher->>Launcher: SelectGpu() + ApplyVulkanMemoryWorkarounds() + ReportCompatibilityIssues()
     Launcher->>Launcher: AvdSessionLock::Acquire()
     Launcher->>Config: Avd::PrepareWritableState()
 

@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <queue>
 #include <string>
@@ -43,7 +44,7 @@ class MetricsReporter final {
     MetricsReporter& operator=(const MetricsReporter&) = delete;
     MetricsReporter& operator=(MetricsReporter&&) = delete;
 
-    void SetWriter(std::unique_ptr<MetricsWriter> writer);
+    void SetWriter(std::unique_ptr<MetricsWriter> writer) ABSL_LOCKS_EXCLUDED(mutex_);
 
     // Drains queued events, stops the background worker thread, and destroys the
     // active MetricsWriter synchronously (flushing/finalizing any open spool file).
@@ -53,14 +54,20 @@ class MetricsReporter final {
     void Shutdown();
 
     using Callback = std::function<void(android_studio::AndroidStudioEvent&)>;
-    void Report(const Callback& callback);
+    void Report(const Callback& callback) ABSL_LOCKS_EXCLUDED(mutex_);
+
+    // Blocks until all events enqueued by Report() prior to this call have
+    // finished being written to the underlying MetricsWriter. Must not be
+    // called from the worker thread (e.g. inside MetricsWriter::Write()), as
+    // doing so would deadlock.
+    void Flush() ABSL_LOCKS_EXCLUDED(mutex_);
 
     const std::string& session_id() const { return session_id_; }
 
   private:
     void SetBaseFields(android_studio::AndroidStudioEvent& event);
 
-    void Run();
+    void Run() ABSL_LOCKS_EXCLUDED(mutex_);
 
     const std::string session_id_;
     google::protobuf::TextFormat::Printer debug_printer_;
@@ -70,6 +77,8 @@ class MetricsReporter final {
     std::shared_ptr<MetricsWriter> writer_ ABSL_GUARDED_BY(mutex_);
     bool running_ ABSL_GUARDED_BY(mutex_) = false;
     std::queue<MetricsEvent> event_queue_ ABSL_GUARDED_BY(mutex_);
+    uint64_t enqueued_seq_ ABSL_GUARDED_BY(mutex_) = 0;
+    uint64_t written_seq_ ABSL_GUARDED_BY(mutex_) = 0;
     std::thread worker_thread_ ABSL_GUARDED_BY(shutdown_mutex_);
 };
 

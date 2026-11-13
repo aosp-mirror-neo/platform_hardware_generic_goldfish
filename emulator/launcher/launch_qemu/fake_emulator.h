@@ -17,7 +17,7 @@ class FakeEmulator {
                                                                     "goldfish+/emulator/launcher"))
                                                            .make_preferred(),
                                                           }
-            , mMockAvd(std::make_unique<MockAvd>()) {
+            , mMockAvd(std::make_unique<testing::NiceMock<MockAvd>>()) {
         ON_CALL(*mMockAvd, GetSystemImagePaths())
                 .WillByDefault(testing::ReturnRef(mSystemImagePaths));
         ON_CALL(*mMockAvd, ApiLevel()).WillByDefault(testing::Return(kVirtioReadyApiLevel));

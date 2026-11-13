@@ -1,0 +1,56 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+cc_library(
+    name = "compatibility_check",
+    srcs = [
+        "compatibility_check.cc",
+    ],
+    hdrs = [
+        "compatibility_check.h",
+    ],
+    visibility = ["//emulator/launcher:__subpackages__"],
+    deps = [
+        "//emulator/launcher:avd",
+        "//emulator/launcher:feature_flags",
+        "//emulator/launcher/cmdline",
+        "//emulator/libs/logging:studio_log_sink",
+        "//emulator/libs/metrics:metrics_reporter",
+        "//emulator/libs/metrics:studio_stats_wrapper",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "compatibility_check_test",
+    size = "small",
+    srcs = ["compatibility_check_test.cc"],
+    deps = [
+        ":compatibility_check",
+        "//emulator/launcher:feature_flags",
+        "//emulator/launcher:mock_avd",
+        "//emulator/launcher/cmdline",
+        "//emulator/libs/hardware_config:device_type",
+        "//emulator/libs/logging:studio_log_sink",
+        "//emulator/libs/metrics:fake_metrics_writer",
+        "//emulator/libs/metrics:metrics_reporter",
+        "//emulator/libs/metrics:studio_stats_wrapper",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":compatibility_check",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)
