@@ -223,5 +223,7 @@ using RenderLibFactory = std::function<std::unique_ptr<gfxstream::RenderLib>()>;
 void SetRenderLibFactoryForTesting(RenderLibFactory factory);
 // Blocks until every DestroyProcessContext() cleanup queued so far has run.
 void WaitForProcessCleanupsForTesting();
+// Blocks until every runtime CloseAsg() consumer destroy queued so far has run.
+void WaitForAsgDestroysForTesting();
 
 }  // namespace goldfish::legacy

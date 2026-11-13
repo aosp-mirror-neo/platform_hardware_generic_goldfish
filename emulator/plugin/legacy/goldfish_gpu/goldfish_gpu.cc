@@ -19,7 +19,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <ios>
@@ -27,10 +26,8 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -50,6 +47,9 @@
 #include "android/base/system.h"
 #include "android/status/status_macros.h"
 #include "gfxstream/host/features.h"
+#include "goldfish/async/event_loop.h"
+#include "goldfish/async/libuv_event_loop.h"
+#include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu_c_api.h"
 #include "goldfish/legacy/goldfish_gpu/renderer/gfxstream_library_loader.h"
 #include "goldfish/legacy/goldfish_gpu/renderer/render_lib_bridge.h"
@@ -86,10 +86,12 @@
 //   goldfish_gpu_verifier.h invariant checks over read-only views of the above
 //
 // Locking: `mu_` guards only the facade's own fields (renderer, config,
-// callbacks, phase) and is never held while a component or the renderer is
-// called, except for the AsgBlobTable::Close() in CloseAsg(), which must be
-// atomic with the phase check and never blocks. Each table has its own mutex;
-// none of them calls back into the facade.
+// callbacks, phase, cleanup event loops) and is never held while a component or
+// the renderer is called, except for the non-blocking AsgBlobTable::Close(),
+// AsgConsumerEntry::MarkExitingAndHasConsumer(), and EventLoop::Post() in
+// CloseAsg()/DestroyProcessContext(), which must be atomic with the
+// phase/renderer check. Each table has its own mutex; none of them calls back
+// into the facade.
 
 namespace goldfish::legacy {
 namespace {
@@ -210,93 +212,6 @@ std::vector<uint8_t> ConvertI420ToBt601Limited(const uint8_t* i420, uint32_t wid
     return out;
 }
 
-// Runs Renderer::cleanupProcGLObjects() for closed GLProcessPipes on its own
-// thread. gfxstream's cleanupGuestProcess() spins until every render thread of
-// that guest process has exited, and those threads only exit once the guest has
-// closed their opengles pipes (an MMIO write that needs the BQL). Doing the
-// cleanup on the vCPU thread that closed the GLProcessPipe (BQL held) therefore
-// deadlocks whenever a dying process closes the GLProcessPipe before its last
-// opengles pipe; the render threads also take the BQL themselves for BAR 1
-// (un)mappings. The queue keeps the vCPU thread free and preserves order.
-class ProcessCleanupQueue {
-  public:
-    ~ProcessCleanupQueue() { Join(); }
-
-    void Enqueue(gfxstream::RendererPtr renderer, uint64_t puid) ABSL_LOCKS_EXCLUDED(mu_) {
-        absl::MutexLock lock(&mu_);
-        pending_.push_back({std::move(renderer), puid});
-        if (!thread_.joinable()) {
-            thread_ = std::thread([this] { Run(); });
-        }
-    }
-
-    // Blocks until every queued cleanup has run. Only call once the render
-    // threads can no longer block (after Renderer::stop()), never with the BQL.
-    void Drain() ABSL_LOCKS_EXCLUDED(mu_) {
-        absl::MutexLock lock(&mu_);
-        mu_.Await(absl::Condition(
-                +[](ProcessCleanupQueue* self) ABSL_EXCLUSIVE_LOCKS_REQUIRED(self->mu_) {
-                    return self->pending_.empty() && !self->in_flight_;
-                },
-                this));
-    }
-
-    size_t PendingForTesting() ABSL_LOCKS_EXCLUDED(mu_) {
-        absl::MutexLock lock(&mu_);
-        return pending_.size() + (in_flight_ ? 1 : 0);
-    }
-
-  private:
-    struct Item {
-        gfxstream::RendererPtr renderer;
-        uint64_t puid;
-    };
-
-    void Run() ABSL_LOCKS_EXCLUDED(mu_) {
-        while (std::optional<Item> item = NextItem()) {
-            item->renderer->cleanupProcGLObjects(item->puid);
-            item.reset();  // drop the RendererPtr before reporting completion
-            absl::MutexLock lock(&mu_);
-            in_flight_ = false;
-        }
-    }
-
-    // Blocks until there is work or Join() was called; nullopt means stop.
-    std::optional<Item> NextItem() ABSL_LOCKS_EXCLUDED(mu_) {
-        absl::MutexLock lock(&mu_);
-        mu_.Await(absl::Condition(
-                +[](ProcessCleanupQueue* self) ABSL_EXCLUSIVE_LOCKS_REQUIRED(self->mu_) {
-                    return !self->pending_.empty() || self->stopping_;
-                },
-                this));
-        if (pending_.empty()) {
-            return std::nullopt;
-        }
-        Item item = std::move(pending_.front());
-        pending_.pop_front();
-        in_flight_ = true;
-        return item;
-    }
-
-    void Join() ABSL_LOCKS_EXCLUDED(mu_) {
-        std::thread thread;
-        {
-            absl::MutexLock lock(&mu_);
-            stopping_ = true;
-            thread = std::move(thread_);
-        }
-        if (thread.joinable()) {
-            thread.join();
-        }
-    }
-
-    absl::Mutex mu_;
-    std::deque<Item> pending_ ABSL_GUARDED_BY(mu_);
-    bool in_flight_ ABSL_GUARDED_BY(mu_) = false;
-    bool stopping_ ABSL_GUARDED_BY(mu_) = false;
-    std::thread thread_ ABSL_GUARDED_BY(mu_);
-};
-
 class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
   public:
     static GoldfishGpu& Instance();
@@ -396,10 +311,41 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                     ", features='", config.renderer_features, "') failed"));
         }
 
+        bool need_asg_loop = false;
+        bool need_proc_loop = false;
+        {
+            absl::MutexLock lock(&mu_);
+            need_asg_loop = (asg_destroy_loop_ == nullptr);
+            need_proc_loop = (process_cleanup_loop_ == nullptr);
+        }
+        std::unique_ptr<goldfish::async::ThreadedEventLoop> new_asg_loop;
+        if (need_asg_loop) {
+            new_asg_loop = goldfish::async::ThreadedEventLoop::Create(
+                    goldfish::async::LibuvEventLoop::Create("gpu_asg_destroy"));
+            if (!new_asg_loop) {
+                return absl::InternalError("Failed to start GoldfishGpu ASG destroy event loop");
+            }
+        }
+        std::unique_ptr<goldfish::async::ThreadedEventLoop> new_proc_loop;
+        if (need_proc_loop) {
+            new_proc_loop = goldfish::async::ThreadedEventLoop::Create(
+                    goldfish::async::LibuvEventLoop::Create("gpu_proc_clean"));
+            if (!new_proc_loop) {
+                return absl::InternalError(
+                        "Failed to start GoldfishGpu process cleanup event loop");
+            }
+        }
+
         std::map<int, DisplayConfigEntry> display_configs;
         int active_display_config = -1;
         {
             absl::MutexLock lock(&mu_);
+            if (!asg_destroy_loop_) {
+                asg_destroy_loop_ = std::move(new_asg_loop);
+            }
+            if (!process_cleanup_loop_) {
+                process_cleanup_loop_ = std::move(new_proc_loop);
+            }
             config_ = std::move(config);
             render_lib_ = std::move(render_lib);
             renderer_ = renderer;
@@ -461,6 +407,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             old_texture_loader = std::move(active_texture_loader_);
             quiesced = phase_.IsQuiescedForSave();
             phase_.Reset();
+            resuming_count_ = 0;
             had_secondary = HasSecondaryDisplayLocked();
             renderer = std::move(renderer_);
             render_lib = std::move(render_lib_);
@@ -501,10 +448,15 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             // addressSpaceGraphicsConsumerDestroy()/stop() wait for it to finish.
             UnparkRenderThreadsIfQuiesced(renderer, quiesced);
             AsgBlobTable::DestroyConsumers(renderer.get(), asgs);
+            // Runtime CloseAsg() calls popped their entries before Reset() and
+            // posted them to asg_destroy_loop_; flush them before shutting down
+            // the renderer so addressSpaceGraphicsConsumerDestroy() never runs
+            // after renderer->stop().
+            FlushAsgDestroyLoop();
             renderer->stop(/*wait=*/true);
             // The render threads are gone, so pending process cleanups can no
             // longer block on them; finish them before the renderer goes away.
-            process_cleanup_.Drain();
+            FlushProcessCleanupLoop();
         }
 
         if (!destroy_renderer) {
@@ -571,6 +523,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         if (active_texture_loader) {
             active_texture_loader->join();
         }
+        FlushAsgDestroyLoop();
 
         pipes_.PauseAll();
         asgs_.PauseAll(*renderer);
@@ -726,7 +679,10 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             // the VM change-state handler and the snapshot-progress bottom
             // half, and exactly one of them must perform the resume.
             phase_.Reset();
-            renderer = renderer_;
+            if (renderer_) {
+                ++resuming_count_;
+                renderer = renderer_;
+            }
         }
         ResumeRendererAndTables(renderer);
     }
@@ -741,23 +697,33 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             absl::MutexLock lock(&mu_);
             phase_.Reset();
             DropPendingColorBuffersLocked();
-            renderer = renderer_;
+            if (renderer_) {
+                ++resuming_count_;
+                renderer = renderer_;
+            }
         }
         ResumeRendererAndTables(renderer);
     }
 
-    // The resume proper, after the phase tracker was reset under mu_.
+    // The resume proper, after the phase tracker was reset and (when a renderer
+    // exists) `resuming_count_` incremented under `mu_`. Keeps CloseAsg() in
+    // retire mode until ResumeAll() finishes so `asg_destroy_loop_` cannot
+    // destroy a consumer concurrently with addressSpaceGraphicsConsumerPostSave().
     void ResumeRendererAndTables(const gfxstream::RendererPtr& renderer) ABSL_LOCKS_EXCLUDED(mu_) {
         if (!renderer) {
-            // Nothing to resume; drop the entries retired while quiesced.
             asgs_.DrainRetired(nullptr);
             return;
         }
-
         renderer->resumeAll();
         asgs_.ResumeAll(*renderer);
-        // Blobs retired by CloseAsg() while the GPU was quiesced: their
-        // render threads are unparked now, so they can be torn down.
+        {
+            absl::MutexLock lock(&mu_);
+            if (resuming_count_ > 0) {
+                --resuming_count_;
+            }
+        }
+        // Blobs retired by CloseAsg() while the GPU was quiesced or resuming:
+        // their render threads are unparked now, so they can be torn down.
         asgs_.DrainRetired(renderer.get());
         pipes_.ResumeAll();
     }
@@ -818,6 +784,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         // Includes the blobs qemu_system_reset() retired through the RCU-deferred
         // CloseAsg() while the GPU was quiesced.
         asgs_.StopAll(renderer.get());
+        FlushAsgDestroyLoop();
 
         renderer->preLoad();
         if (absl::Status st = VerifyState(VerifyPhase::kPreLoad, snapshot_name); !st.ok()) {
@@ -960,11 +927,14 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         {
             absl::MutexLock lock(&mu_);
             phase_.Enter(SnapshotPhase::kRunning, {SnapshotPhase::kPreLoaded});
-            renderer = renderer_;
-            on_post = config_.on_post;
-            secondary_on_post = config_.secondary_on_post;
-            display_configs = display_configs_;
-            active_display_config = active_display_config_;
+            if (renderer_) {
+                ++resuming_count_;
+                renderer = renderer_;
+                on_post = config_.on_post;
+                secondary_on_post = config_.secondary_on_post;
+                display_configs = display_configs_;
+                active_display_config = active_display_config_;
+            }
         }
         if (!renderer) {
             asgs_.DrainRetired(nullptr);
@@ -975,8 +945,15 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         renderer->postLoad();
         ApplyDisplayConfigs(renderer.get(), display_configs, active_display_config);
         renderer->resumeAll();
-        // Blobs retired by CloseAsg() between Load() and here (none are
-        // expected, but a guest-close racing the restore is harmless now).
+        {
+            absl::MutexLock lock(&mu_);
+            if (resuming_count_ > 0) {
+                --resuming_count_;
+            }
+        }
+        // Blobs retired by CloseAsg() between Load() and here (including while
+        // ReloadRingConfigs() / resumeAll() were running) are unparked now and
+        // can be torn down safely.
         asgs_.DrainRetired(renderer.get());
         pipes_.ResumeAll();
 
@@ -1009,21 +986,26 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
     // Runs with the BQL held (from goldfish_address_space's RCU-deferred
     // teardown), so it must never wait for a render thread that may itself
-    // need the BQL. While the GPU is quiesced (Quiesce or PreLoad in progress)
-    // the consumer's render thread is parked, so the entry is only unlinked
-    // here and its consumer destroyed by whichever of PreLoad(),
-    // ResumeAfterSnapshot(), PostLoad() or StopImpl() ends the quiesce.
+    // need the BQL. While the GPU is quiesced or resuming (Quiesce, PreLoad,
+    // ResumeAfterSnapshot, OnSnapshotOperationFinished, or PostLoad in
+    // progress) the consumer's render thread is parked or being resumed by the
+    // snapshot path, so the entry is only unlinked here and its consumer
+    // destroyed by whichever of PreLoad(), ResumeAfterSnapshot(), PostLoad() or
+    // StopImpl() drains retired entries. While running steadily, consumer
+    // teardown is posted to `asg_destroy_loop_` so
+    // addressSpaceGraphicsConsumerDestroy() joins the render thread off the BQL
+    // while keeping `entry` (and its page-aligned ring/buffer storage) alive
+    // until the consumer thread finishes (b/584581856).
     void CloseAsg(const AsgBlob& blob) ABSL_LOCKS_EXCLUDED(mu_) override {
-        std::shared_ptr<AsgConsumerEntry> entry;
-        gfxstream::RendererPtr renderer;
-        {
-            absl::MutexLock lock(&mu_);
-            renderer = renderer_;
-            const bool retire = renderer != nullptr && !phase_.IsRunning();
-            entry = asgs_.Close(blob, retire);
-        }
-        if (entry) {
-            AsgBlobTable::DestroyConsumers(renderer.get(), {entry});
+        absl::MutexLock lock(&mu_);
+        const bool retire = renderer_ != nullptr && (!phase_.IsRunning() || resuming_count_ > 0);
+        std::shared_ptr<AsgConsumerEntry> entry = asgs_.Close(blob, retire);
+        if (entry && entry->MarkExitingAndHasConsumer() && renderer_ && asg_destroy_loop_) {
+            asg_destroy_loop_
+                    ->Post([renderer = renderer_, entry = std::move(entry)]() {
+                        AsgBlobTable::DestroyConsumers(renderer.get(), {entry});
+                    })
+                    .IgnoreError();
         }
     }
 
@@ -1054,18 +1036,25 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     }
 
     // Called from the vCPU thread (BQL held) when the guest closes a
-    // GLProcessPipe; the cleanup itself waits for the process' render threads,
-    // so it runs on ProcessCleanupQueue's thread (see there). A cleanup still
-    // pending when a snapshot is taken is lost by the load: the pipe is gone,
-    // so the process' GL objects stay until the renderer is stopped.
+    // GLProcessPipe; gfxstream's cleanupGuestProcess() waits for the process'
+    // render threads (which need guest opengles pipe closes under the BQL to
+    // exit), so it runs on `process_cleanup_loop_` (b/500168635). Flushed only
+    // in StopImpl() after Renderer::stop() — never in Quiesce() or PreLoad(),
+    // because vCPUs are halted during snapshot capture. A cleanup still pending
+    // when a snapshot is taken is lost by the load: the pipe is gone, so the
+    // process' GL objects stay until the renderer is stopped.
     void DestroyProcessContext(uint64_t puid) ABSL_LOCKS_EXCLUDED(mu_) override {
-        gfxstream::RendererPtr renderer = GetRenderer();
-        if (renderer) {
-            process_cleanup_.Enqueue(std::move(renderer), puid);
+        absl::MutexLock lock(&mu_);
+        if (renderer_ && process_cleanup_loop_) {
+            process_cleanup_loop_
+                    ->Post([renderer = renderer_, puid]() { renderer->cleanupProcGLObjects(puid); })
+                    .IgnoreError();
         }
     }
 
-    void WaitForProcessCleanupsForTesting() { process_cleanup_.Drain(); }
+    void WaitForProcessCleanupsForTesting() ABSL_LOCKS_EXCLUDED(mu_) { FlushProcessCleanupLoop(); }
+
+    void WaitForAsgDestroysForTesting() ABSL_LOCKS_EXCLUDED(mu_) { FlushAsgDestroyLoop(); }
 
     // "pipe:refcount": the guest writes the handle of a ColorBuffer whose
     // lifetime is tied to the pipe. Handle 0 is gfxstream's "no ColorBuffer"
@@ -1536,7 +1525,36 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         }
     }
 
+    void FlushAsgDestroyLoop() ABSL_LOCKS_EXCLUDED(mu_) {
+        goldfish::async::EventLoop* loop = nullptr;
+        {
+            absl::MutexLock lock(&mu_);
+            loop = asg_destroy_loop_.get();
+        }
+        if (loop != nullptr) {
+            loop->Flush();
+        }
+    }
+
+    void FlushProcessCleanupLoop() ABSL_LOCKS_EXCLUDED(mu_) {
+        goldfish::async::EventLoop* loop = nullptr;
+        {
+            absl::MutexLock lock(&mu_);
+            loop = process_cleanup_loop_.get();
+        }
+        if (loop != nullptr) {
+            loop->Flush();
+        }
+    }
+
     mutable absl::Mutex mu_;
+    // Background ThreadedEventLoops (created once in Start()) that run blocking
+    // gfxstream teardowns off BQL-holding callers. Kept separate because ASG
+    // consumer destroys must flush in Quiesce(), PreLoad(), and before
+    // Renderer::stop() in StopImpl(), whereas GLProcessPipe cleanups wait on
+    // guest render threads and are flushed only after Renderer::stop().
+    std::unique_ptr<goldfish::async::ThreadedEventLoop> asg_destroy_loop_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<goldfish::async::ThreadedEventLoop> process_cleanup_loop_ ABSL_GUARDED_BY(mu_);
     // Renderer lifetime.
     RenderLibFactory render_lib_factory_ ABSL_GUARDED_BY(mu_);
     GfxstreamLibraryLoader library_loader_;
@@ -1564,6 +1582,10 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     std::unordered_map<uint32_t, bool> color_buffers_ ABSL_GUARDED_BY(mu_);
     std::map<int, DisplayConfigEntry> display_configs_ ABSL_GUARDED_BY(mu_);
     int active_display_config_ ABSL_GUARDED_BY(mu_) = -1;
+    // Non-zero while ResumeAll() or ReloadRingConfigs()/resumeAll() is running
+    // after `phase_` returned to kRunning, keeping CloseAsg() in retire mode
+    // until consumer resume calls finish and DrainRetired() runs.
+    uint32_t resuming_count_ ABSL_GUARDED_BY(mu_) = 0;
     std::atomic<uint64_t> next_puid_{1};
     std::atomic<uint64_t> next_timeline_id_{1};
     std::atomic<uint32_t> last_posted_display_id_{0};
@@ -1573,7 +1595,6 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     OpenglesPipeTable pipes_;
     PostedFrameCache frame_cache_;
     PostedFrameCache secondary_frame_cache_;
-    ProcessCleanupQueue process_cleanup_;
 };
 
 GoldfishGpu& GoldfishGpu::Instance() {
@@ -1593,6 +1614,10 @@ void SetRenderLibFactoryForTesting(RenderLibFactory factory) {
 
 void WaitForProcessCleanupsForTesting() {
     GoldfishGpu::Instance().WaitForProcessCleanupsForTesting();
+}
+
+void WaitForAsgDestroysForTesting() {
+    GoldfishGpu::Instance().WaitForAsgDestroysForTesting();
 }
 
 }  // namespace goldfish::legacy
