@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -37,6 +38,7 @@
 
 #include "android/emulation/control/emulator_controller.h"
 #include "android/emulation/control/keyboard/key_code_resolver.h"
+#include "android/goldfish/device_type.h"
 #include "emulator/plugin/grpc/input/contact_table.h"
 #include "emulator/plugin/grpc/input/input_dispatcher.h"
 #include "emulator/plugin/grpc/input/input_dispatcher_interface.h"
@@ -111,11 +113,11 @@ class TestAvdClockHolder {
 
 class TestInputUniverse final : private TestAvdClockHolder, public ::goldfish::avd::AvdUniverse {
   public:
-    TestInputUniverse(::goldfish::display::IMultiDisplay* multi_display,
-                      ::goldfish::async::EventLoop& loop,
-                      std::shared_ptr<IInputDispatcher> dispatcher)
-            : ::goldfish::avd::AvdUniverse(std::make_unique<::goldfish::avd::AvdProperties>(),
-                                           virtual_clock_)
+    TestInputUniverse(
+            ::goldfish::display::IMultiDisplay* multi_display, ::goldfish::async::EventLoop& loop,
+            std::shared_ptr<IInputDispatcher> dispatcher,
+            ::android::goldfish::DeviceType avd_type = ::android::goldfish::DeviceType::kUnknown)
+            : ::goldfish::avd::AvdUniverse(MakeAvdProperties(avd_type), virtual_clock_)
             , multi_display_(multi_display)
             , loop_(loop)
             , dispatcher_(std::move(dispatcher)) {}
@@ -138,6 +140,13 @@ class TestInputUniverse final : private TestAvdClockHolder, public ::goldfish::a
     }
 
   private:
+    static std::unique_ptr<::goldfish::avd::AvdProperties> MakeAvdProperties(
+            ::android::goldfish::DeviceType avd_type) {
+        auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+        props->avd_type = avd_type;
+        return props;
+    }
+
     ::goldfish::display::IMultiDisplay* multi_display_;
     ::goldfish::async::EventLoop& loop_;
     std::shared_ptr<IInputDispatcher> dispatcher_;
@@ -217,7 +226,22 @@ class EmulatorControllerInputTest : public ::testing::Test {
         dispatcher_ = std::make_shared<InputDispatcher>(
                 *loop_, *touch_devices_, &keyboard_sink_, keyboard::ResolveEvdevKeyCode,
                 ::goldfish::system::SteadyClock::GetRealClock(), kMaxPendingPerSession);
-        universe_ = std::make_unique<TestInputUniverse>(multi_display_.get(), *loop_, dispatcher_);
+        RestartControllerWithAvdType(::android::goldfish::DeviceType::kUnknown);
+    }
+
+    void RestartControllerWithAvdType(::android::goldfish::DeviceType avd_type) {
+        stub_.reset();
+        if (server_ != nullptr) {
+            server_->Shutdown();
+            server_->Wait();
+            server_.reset();
+        }
+        service_.reset();
+
+        universe_ = std::make_unique<TestInputUniverse>(multi_display_.get(), *loop_, dispatcher_,
+                                                        avd_type);
+        universe_->GetXrChannel().SetGrpcNotificationChannel(
+                &universe_->GetGrpcNotificationChannel());
         service_ = getEmulatorController(/*vm_interface=*/nullptr, universe_.get(),
                                          multi_display_.get());
 
@@ -597,6 +621,211 @@ TEST_F(EmulatorControllerInputTest, ConcurrentUnaryAndStreamRpcsAreThreadSafe) {
     loop_->RunAll();
     EXPECT_EQ(ActiveSlotCount(0), 0);
     EXPECT_EQ(ActiveSlotCount(1), 0);
+}
+
+TEST_F(EmulatorControllerInputTest, XrOptionsAndStreamInputEventForwarding) {
+    // 0. Non-XR AVDs reject setXrOptions and getXrOptions with FAILED_PRECONDITION.
+    {
+        grpc::ClientContext ctx;
+        XrOptions opts;
+        opts.set_environment(XrOptions::LIVING_ROOM_DAY);
+        Empty reply;
+        EXPECT_EQ(stub_->setXrOptions(&ctx, opts, &reply).error_code(),
+                  grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    {
+        grpc::ClientContext ctx;
+        Empty req;
+        XrOptions reply;
+        EXPECT_EQ(stub_->getXrOptions(&ctx, req, &reply).error_code(),
+                  grpc::StatusCode::FAILED_PRECONDITION);
+    }
+
+    RestartControllerWithAvdType(::android::goldfish::DeviceType::kXr);
+
+    // 1. setXrOptions / getXrOptions round-trip and invalid environment rejection.
+    {
+        grpc::ClientContext ctx;
+        XrOptions invalid_opts;
+        invalid_opts.set_environment(static_cast<XrOptions::Environment>(999));
+        Empty reply;
+        const grpc::Status status = stub_->setXrOptions(&ctx, invalid_opts, &reply);
+        EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+        EXPECT_FALSE(status.error_message().empty());
+    }
+    {
+        grpc::ClientContext ctx;
+        XrOptions opts;
+        opts.set_environment(XrOptions::LIVING_ROOM_NIGHT);
+        opts.set_passthrough_coefficient(0.6F);
+        opts.set_dimming_value(0.3F);
+        Empty reply;
+        ASSERT_TRUE(stub_->setXrOptions(&ctx, opts, &reply).ok());
+    }
+    {
+        grpc::ClientContext ctx;
+        Empty req;
+        XrOptions reply;
+        ASSERT_TRUE(stub_->getXrOptions(&ctx, req, &reply).ok());
+        EXPECT_EQ(reply.environment(), XrOptions::LIVING_ROOM_NIGHT);
+        EXPECT_FLOAT_EQ(reply.passthrough_coefficient(), 0.6F);
+        EXPECT_FLOAT_EQ(reply.dimming_value(), 0.3F);
+    }
+
+    // 2. Sentinel passthrough_coefficient and dimming_value (< 0) leave cached values unchanged.
+    {
+        grpc::ClientContext ctx;
+        XrOptions opts;
+        opts.set_environment(XrOptions::LIVING_ROOM_DAY);
+        opts.set_passthrough_coefficient(-1.0F);
+        opts.set_dimming_value(-1.0F);
+        Empty reply;
+        ASSERT_TRUE(stub_->setXrOptions(&ctx, opts, &reply).ok());
+    }
+    {
+        grpc::ClientContext ctx;
+        Empty req;
+        XrOptions reply;
+        ASSERT_TRUE(stub_->getXrOptions(&ctx, req, &reply).ok());
+        EXPECT_EQ(reply.environment(), XrOptions::LIVING_ROOM_DAY);
+        EXPECT_FLOAT_EQ(reply.passthrough_coefficient(), 0.6F);
+        EXPECT_FLOAT_EQ(reply.dimming_value(), 0.3F);
+    }
+
+    // 3. streamNotification immediately emits the sticky XrOptions populated by setXrOptions.
+    {
+        grpc::ClientContext notif_ctx;
+        notif_ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        Empty notif_req;
+        auto notif_stream = stub_->streamNotification(&notif_ctx, notif_req);
+        Notification notif;
+        bool found_xroptions = false;
+        while (notif_stream->Read(&notif)) {
+            if (notif.has_xroptions()) {
+                found_xroptions = true;
+                EXPECT_EQ(notif.xroptions().environment(), XrOptions::LIVING_ROOM_DAY);
+                EXPECT_FLOAT_EQ(notif.xroptions().passthrough_coefficient(), 0.6F);
+                EXPECT_FLOAT_EQ(notif.xroptions().dimming_value(), 0.3F);
+                break;
+            }
+        }
+        ASSERT_TRUE(found_xroptions);
+        notif_ctx.TryCancel();
+        (void)notif_stream->Finish();
+    }
+
+    // 4. streamInputEvent forwards XR input events through universe_->GetXrChannel().
+    absl::Mutex req_mutex;
+    std::vector<::xr_emulator_proto::EmulatorRequest> received_requests;
+    const auto cb_id = universe_->GetXrChannel().HostToGuest().AddCallback(
+            [&](const ::xr_emulator_proto::EmulatorRequest& req) {
+                const absl::MutexLock lock(req_mutex);
+                received_requests.push_back(req);
+            });
+
+    grpc::ClientContext stream_ctx;
+    Empty stream_reply;
+    auto stream = stub_->streamInputEvent(&stream_ctx, &stream_reply);
+
+    {
+        InputEvent ev;
+        ev.mutable_xr_command()->set_action(XrCommand::RECENTER);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        RotationRadian* r = ev.mutable_xr_head_rotation_event();
+        r->set_x(0.1F);
+        r->set_y(0.2F);
+        r->set_z(0.3F);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        Translation* t = ev.mutable_xr_head_movement_event();
+        t->set_delta_x(1.0F);
+        t->set_delta_y(2.0F);
+        t->set_delta_z(3.0F);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        AngularVelocity* av = ev.mutable_xr_head_angular_velocity_event();
+        av->set_omega_x(0.4F);
+        av->set_omega_y(0.5F);
+        av->set_omega_z(0.6F);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        Velocity* v = ev.mutable_xr_head_velocity_event();
+        v->set_x(0.7F);
+        v->set_y(0.8F);
+        v->set_z(0.9F);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        MouseEvent* hand = ev.mutable_xr_hand_event();
+        hand->set_x(10);
+        hand->set_y(20);
+        hand->set_buttons(1);
+        hand->set_display(0);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+    {
+        InputEvent ev;
+        MouseEvent* eye = ev.mutable_xr_eye_event();
+        eye->set_x(30);
+        eye->set_y(40);
+        eye->set_buttons(0);
+        eye->set_display(1);
+        ASSERT_TRUE(stream->Write(ev));
+    }
+
+    ASSERT_TRUE(stream->WritesDone());
+    EXPECT_TRUE(stream->Finish().ok());
+    universe_->GetXrChannel().HostToGuest().RemoveCallback(cb_id);
+
+    const absl::MutexLock lock(req_mutex);
+    ASSERT_EQ(received_requests.size(), 7U);
+    EXPECT_EQ(received_requests[0].msg_type(), ::xr_emulator_proto::MSG_TYPE_RECENTER_SCREEN);
+    EXPECT_EQ(received_requests[1].msg_type(), ::xr_emulator_proto::MSG_TYPE_SET_HEAD_ROTATION);
+    EXPECT_FLOAT_EQ(received_requests[1].xr_head_rotation_event().x(), 0.1F);
+    EXPECT_EQ(received_requests[2].msg_type(), ::xr_emulator_proto::MSG_TYPE_SET_HEAD_MOVEMENT);
+    EXPECT_FLOAT_EQ(received_requests[2].xr_head_movement_event().delta_y(), 2.0F);
+    EXPECT_EQ(received_requests[3].msg_type(),
+              ::xr_emulator_proto::MSG_TYPE_SET_HEAD_ANGULAR_VELOCITY);
+    EXPECT_FLOAT_EQ(received_requests[3].xr_head_angular_velocity_event().omega_z(), 0.6F);
+    EXPECT_EQ(received_requests[4].msg_type(), ::xr_emulator_proto::MSG_TYPE_SET_HEAD_VELOCITY);
+    EXPECT_FLOAT_EQ(received_requests[4].xr_head_velocity_event().x(), 0.7F);
+    EXPECT_EQ(received_requests[5].msg_type(), ::xr_emulator_proto::MSG_TYPE_SET_HAND_EVENT);
+    EXPECT_EQ(received_requests[5].xr_hand_event().x(), 10);
+    EXPECT_EQ(received_requests[6].msg_type(), ::xr_emulator_proto::MSG_TYPE_SET_EYE_EVENT);
+    EXPECT_EQ(received_requests[6].xr_eye_event().display(), 1);
+}
+
+TEST_F(EmulatorControllerInputTest, XrAvdSeedsInitialXrOptionsNotification) {
+    for (const auto avd_type :
+         {::android::goldfish::DeviceType::kXr, ::android::goldfish::DeviceType::kGlasses}) {
+        RestartControllerWithAvdType(avd_type);
+
+        grpc::ClientContext notif_ctx;
+        notif_ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        Empty notif_req;
+        auto notif_stream = stub_->streamNotification(&notif_ctx, notif_req);
+        Notification notif;
+        bool found_xroptions = false;
+        while (notif_stream->Read(&notif)) {
+            if (notif.has_xroptions()) {
+                found_xroptions = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(found_xroptions);
+        notif_ctx.TryCancel();
+        (void)notif_stream->Finish();
+    }
 }
 
 }  // namespace

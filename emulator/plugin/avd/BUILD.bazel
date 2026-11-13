@@ -100,6 +100,7 @@ cc_library(
         "//emulator/plugin/hal/sensors",
         "//emulator/plugin/hal/unix_pipe",
         "//emulator/plugin/hal/vehicle",
+        "//emulator/plugin/hal/xr:xr_device",
         "//emulator/plugin/legacy/adb_pipe",
         "//emulator/plugin/system:qemu_virtual_clock",
         "//emulator/plugin/vminterface:vm_lock",

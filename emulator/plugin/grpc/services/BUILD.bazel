@@ -44,6 +44,7 @@ cc_test(
     deps = [
         ":emulator_controller",
         "//emulator/libs/async:async_testing",
+        "//emulator/libs/hardware_config",
         "//emulator/libs/system:steady_clock",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",

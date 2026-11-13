@@ -21,6 +21,25 @@ cc_library(
 )
 
 cc_library(
+    name = "xr_channel",
+    srcs = ["xr_channel.cc"],
+    hdrs = ["include/goldfish/avd_universe/xr/xr_channel.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":grpc_notification",
+        "//emulator/libs/eventing",
+        "//emulator/plugin/avd_universe/protos:xr_emulator_conn_cc_proto",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@aemu//protos/services/emulator-controller:emulator_controller_cc_proto",
+    ],
+)
+
+cc_library(
     name = "fingerprint",
     hdrs = ["include/goldfish/avd_universe/fingerprint/fingerprint_sensor.h"],
     includes = ["include"],
@@ -102,6 +121,7 @@ cc_library(
         ":guest_status",
         ":location",
         ":vehicle",
+        ":xr_channel",
     ],
 )
 
@@ -126,6 +146,7 @@ clang_tidy_test(
         ":guest_status",
         ":location",
         ":battery",
+        ":xr_channel",
         ":avd_universe_unittests",
     ],
     tidy_config_file = "//:clang_tidy_config",

@@ -30,6 +30,7 @@
 #include "goldfish/avd_universe/grpc/grpc_notification_channel.h"
 #include "goldfish/avd_universe/guest_status/guest_status.h"
 #include "goldfish/avd_universe/vehicle/vehicle_data.h"
+#include "goldfish/avd_universe/xr/xr_channel.h"
 #include "goldfish/devices/connector_registry_impl.h"
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/display/abstract_multi_display.h"
@@ -73,6 +74,7 @@ struct AvdUniverse : public snapshottable::Snapshottable {
     avd_universe::battery::ObservableBattery& GetBattery() { return battery_; }
     avd_universe::clipboard::ClipboardChannel& GetClipboardChannel() { return clipboard_channel_; }
     avd_universe::vehicle::VehicleChannel& GetVehicleChannel() { return vehicle_channel_; }
+    avd_universe::xr::XrChannel& GetXrChannel() { return xr_channel_; }
     avd_universe::fingerprint::ObservableFingerprintSensor& GetFingerprintSensor() {
         return fingerprint_sensor_;
     }
@@ -159,6 +161,7 @@ struct AvdUniverse : public snapshottable::Snapshottable {
     avd_universe::battery::ObservableBattery battery_;
     avd_universe::clipboard::ClipboardChannel clipboard_channel_;
     avd_universe::vehicle::VehicleChannel vehicle_channel_;
+    avd_universe::xr::XrChannel xr_channel_;
     avd_universe::fingerprint::ObservableFingerprintSensor fingerprint_sensor_;
     avd_universe::guest_status::GuestStatus guest_status_;
     avd_universe::gps::ObservableLocation location_;

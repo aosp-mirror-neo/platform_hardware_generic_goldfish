@@ -1,0 +1,29 @@
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@rules_proto//proto:defs.bzl", "proto_library")
+
+package(
+    default_visibility = ["//visibility:public"],
+    features = ["-warnings_as_errors"],
+)
+
+proto_library(
+    name = "xr_emulator_conn_proto",
+    srcs = ["xr_emulator_conn.proto"],
+    strip_import_prefix = "",
+)
+
+cc_proto_library(
+    name = "xr_emulator_conn_cc_proto",
+    deps = [":xr_emulator_conn_proto"],
+)
+
+proto_library(
+    name = "lights_conn_proto",
+    srcs = ["lights_conn.proto"],
+    strip_import_prefix = "",
+)
+
+cc_proto_library(
+    name = "lights_conn_cc_proto",
+    deps = [":lights_conn_proto"],
+)

@@ -41,6 +41,7 @@
 #include "goldfish/avd/gralloc_impl.h"
 #include "goldfish/avd/multidisplay_config.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
+#include "goldfish/devices/xr/xr_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
 #include "goldfish/legacy/adb_qemud_service.h"
@@ -195,6 +196,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
                     avd_universe.StartGuestMultiDisplayService();
                 }
             });
+    avd_universe.GetXrChannel().SetGrpcNotificationChannel(
+            &avd_universe.GetGrpcNotificationChannel());
 
     DEVS::sensor::ISensorDevice::RegisterDevice(
             &avd_universe.GetSensorsPhysicalModel(), registry, avd_props.avd_type,
@@ -204,6 +207,10 @@ absl::Status AvdExtendedUniverse::Initialize() {
                                                       client_loop, qemu_loop.get());
     DEVS::vehicle::IVehicleDevice::RegisterDevice(&avd_universe.GetVehicleChannel(), registry,
                                                   client_loop, qemu_loop.get());
+    DEVS::xr::IXrDevice::RegisterDevice(&avd_universe.GetXrChannel(), registry, client_loop,
+                                        qemu_loop.get());
+    DEVS::xr::IXrLightsDevice::RegisterDevice(&avd_universe.GetXrChannel(), registry, client_loop,
+                                              qemu_loop.get());
     DEVS::guest_status::IGuestStatusDevice::RegisterDevice(
             &avd_universe.GetGuestStatus(), registry,
             {qemu_register_reset, BqlSafeUnregisterEmulatorReset},
