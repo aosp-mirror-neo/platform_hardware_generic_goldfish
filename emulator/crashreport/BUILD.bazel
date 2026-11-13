@@ -30,6 +30,18 @@ cc_library(
 )
 
 cc_library(
+    name = "log_sanitizer",
+    srcs = ["log_sanitizer.cc"],
+    hdrs = ["include/android/crashreport/log_sanitizer.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
     name = "hang_detector",
     srcs = ["hang_detector.cc"],
     hdrs = ["include/android/crashreport/hang_detector.h"],
@@ -163,6 +175,11 @@ cc_library(
     name = "crash_reporter",
     srcs = ["crash_reporter.cc"],
     hdrs = ["include/android/crashreport/crash_reporter.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hang_detector",
+    ],
     # buildifier: leave-alone
     implementation_deps = select({
         "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
@@ -179,11 +196,6 @@ cc_library(
         "@abseil-cpp//absl/synchronization",
         "@crashpad//client",
     ],
-    includes = ["include"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":hang_detector",
-    ],
 )
 
 cc_library(
@@ -191,6 +203,15 @@ cc_library(
     srcs = ["crash_system.cc"],
     hdrs = ["include/android/crashreport/crash_system.h"],
     data = ["@crashpad//handler:crashpad_handler"],
+    includes = ["include"],
+    local_defines = CRASHURL_DEFINES,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
     # buildifier: leave-alone
     implementation_deps = select({
         "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
@@ -207,15 +228,6 @@ cc_library(
         "@crashpad//handler",
         "@crashpad//snapshot",
         "@crashpad//third_party/mini_chromium:base",
-    ],
-    includes = ["include"],
-    local_defines = CRASHURL_DEFINES,
-    visibility = ["//visibility:public"],
-    deps = [
-        "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:flat_hash_set",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -409,6 +421,18 @@ cc_test(
 )
 
 cc_test(
+    name = "log_sanitizer_test",
+    size = "small",
+    srcs = ["log_sanitizer_test.cc"],
+    deps = [
+        ":log_sanitizer",
+        "//emulator/launcher/cmdline",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
     name = "timeout_monitor_test",
     size = "small",
     srcs = ["timeout_monitor_test.cc"],
@@ -460,6 +484,16 @@ cc_binary_with_manifest(
     ],
 )
 
+cc_binary_with_manifest(
+    name = "log_sanitizer_benchmark",
+    srcs = ["log_sanitizer_benchmark.cc"],
+    deps = [
+        ":log_sanitizer",
+        "@abseil-cpp//absl/strings",
+        "@google_benchmark//:benchmark",
+    ],
+)
+
 clang_tidy_test(
     name = "tidy",
     targets = [
@@ -476,6 +510,8 @@ clang_tidy_test(
         ":crash_uploader",
         ":debug",
         ":hang_detector",
+        ":log_sanitizer",
+        ":log_sanitizer_test",
         ":looper_registrations",
         ":simple_string_annotation",
         ":thread",
