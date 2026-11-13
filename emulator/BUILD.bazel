@@ -765,11 +765,9 @@ breakpad_symbols_pkg(
             "goldfish_prebuilts_common+/ANGLE/windows-aarch64/lib/libEGL.dll",
             "goldfish_prebuilts_common+/ANGLE/windows-aarch64/lib/libGLESv2.dll",
             "goldfish_prebuilts_common+/vulkan/windows-aarch64/vulkan-1.dll",
-            "goldfish_prebuilts_common+/vulkan/windows-aarch64/icds/vk_swiftshader.dll",
         ],
         ":windows_x86_64": [
             "goldfish_prebuilts_common+/vulkan/windows-x86_64/vulkan-1.dll",
-            "goldfish_prebuilts_common+/vulkan/windows-x86_64/icds/vk_swiftshader.dll",
         ],
         "//conditions:default": [],
     }),

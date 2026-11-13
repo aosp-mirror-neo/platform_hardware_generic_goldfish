@@ -222,7 +222,6 @@ emulator/lib64/libMoltenVK.dylib
 emulator/lib64/libshadertranslator.dylib
 emulator/lib64/libswiftshader_libEGL.dylib
 emulator/lib64/libswiftshader_libGLESv2.dylib
-emulator/lib64/libvk_swiftshader.dylib
 emulator/lib64/libvulkan_kosmickrisp.dylib
 emulator/lib64/libvulkan_lvp.dylib
 emulator/lib64/libvulkan.dylib
@@ -230,12 +229,10 @@ emulator/lib64/libz3.4.15.dylib
 emulator/lib64/libzstd.1.dylib
 emulator/lib64/lvp_icd.json
 emulator/lib64/MoltenVK_icd.json
-emulator/lib64/vk_swiftshader_icd.json
 emulator/lib64/vulkan/
 emulator/lib64/vulkan/libkosmickrisp_icd.json
 emulator/lib64/vulkan/libLLVM.dylib
 emulator/lib64/vulkan/libMoltenVK.dylib
-emulator/lib64/vulkan/libvk_swiftshader.dylib
 emulator/lib64/vulkan/libvulkan_kosmickrisp.dylib
 emulator/lib64/vulkan/libvulkan_lvp.dylib
 emulator/lib64/vulkan/libvulkan.dylib
@@ -243,7 +240,6 @@ emulator/lib64/vulkan/libz3.4.15.dylib
 emulator/lib64/vulkan/libzstd.1.dylib
 emulator/lib64/vulkan/lvp_icd.json
 emulator/lib64/vulkan/MoltenVK_icd.json
-emulator/lib64/vulkan/vk_swiftshader_icd.json
 emulator/notice.md
 emulator/sbom.spdx.json
 emulator/share/

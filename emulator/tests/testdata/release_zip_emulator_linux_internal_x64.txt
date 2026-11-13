@@ -114,11 +114,9 @@ emulator/lib64/libGLESv2.so
 emulator/lib64/libLLVM.so
 emulator/lib64/libxcb-aemu.so
 emulator/lib64/vulkan/
-emulator/lib64/vulkan/libvk_swiftshader.so
 emulator/lib64/vulkan/libvulkan_lvp.so
 emulator/lib64/vulkan/libvulkan.so
 emulator/lib64/vulkan/lvp_icd.json
-emulator/lib64/vulkan/vk_swiftshader_icd.json
 emulator/notice.md
 emulator/sbom.spdx.json
 emulator/share/
