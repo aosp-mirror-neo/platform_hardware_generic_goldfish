@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+
 #include <string>
 #include <vector>
 
@@ -32,7 +33,18 @@ class Formatter {
     void PrintMinidumpAnalysis(const google_breakpad::ProcessState& process_state,
                                google_breakpad::BasicSourceLineResolver* resolver,
                                const nlohmann::json& modules, bool machine_readable,
-                               bool output_stack_contents);
+                               bool output_stack_contents, bool use_color);
+
+    /**
+     * @brief Formats extracted module annotations for local human-readable
+     *     inspection while flagging PII spans that are filtered out on upload.
+     *
+     * Full local values remain visible for local debugging: filtered spans are
+     * rendered in dim gray ANSI (`\033[90m...\033[0m`) when `use_color` is true,
+     * or wrapped in `[filtered on upload: ...]` when `use_color` is false.
+     */
+    static std::string FormatModuleAnnotationsForDisplay(const nlohmann::json& modules,
+                                                         bool use_color);
 };
 
 }  // namespace crashreport

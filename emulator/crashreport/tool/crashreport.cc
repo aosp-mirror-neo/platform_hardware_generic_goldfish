@@ -91,10 +91,21 @@ using android::crashreport::CrashReportManager;
 using android::crashreport::Formatter;
 using android::crashreport::MinidumpProcessor;
 
+bool ResolveUseColor(std::string_view color_flag) {
+    if (color_flag == "never") {
+        return false;
+    }
+    if (color_flag == "auto") {
+        return isatty(fileno(stdout)) != 0;
+    }
+    return true;
+}
+
 bool ProcessMinidump(const std::string& minidump_file, MinidumpProcessor& minidump_processor,
                      AnnotationExtractor& annotation_extractor, Formatter& formatter) {
     std::string content = absl::GetFlag(FLAGS_content);
     std::string format = absl::GetFlag(FLAGS_format);
+    const bool use_color = ResolveUseColor(absl::GetFlag(FLAGS_color));
 
     bool show_stack = (content == "all" || content == "stack");
     bool show_breadcrumbs = (content == "all" || content == "breadcrumbs");
@@ -116,7 +127,7 @@ bool ProcessMinidump(const std::string& minidump_file, MinidumpProcessor& minidu
 
     if (show_stack) {
         formatter.PrintMinidumpAnalysis(process_state, &resolver, modules, format == "machine",
-                                        format == "stack");
+                                        format == "stack", use_color);
     }
 
     if (show_breadcrumbs) {
@@ -215,13 +226,6 @@ bool ProcessMinidump(const std::string& minidump_file, MinidumpProcessor& minidu
                 render_format = TraceRendererFactory::RenderFormat::kMermaid;
             }
 
-            bool use_color = true;
-            if (absl::GetFlag(FLAGS_color) == "never") {
-                use_color = false;
-            } else if (absl::GetFlag(FLAGS_color) == "auto") {
-                use_color = isatty(fileno(stdout));
-            }
-
             bool skip_stdout = (content == "all" && format == "machine");
 
             if (!skip_stdout) {
@@ -246,7 +250,8 @@ bool ValidateMinidumpOptionFlag(std::string_view flag_name, std::string_view val
         return false;
     }
     if (absl::GetFlag(FLAGS_minidump).empty() && value != default_value) {
-        LOG(ERROR) << "--" << flag_name << " is only valid when used with --minidump <file|latest>.";
+        LOG(ERROR) << "--" << flag_name
+                   << " is only valid when used with --minidump <file|latest>.";
         return false;
     }
     return true;

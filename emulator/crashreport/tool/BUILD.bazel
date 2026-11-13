@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
@@ -19,13 +19,28 @@ cc_library(
     deps = [
         "//emulator/crashreport:crash_system",
         "//emulator/crashreport:crash_uploader",
+        "//emulator/crashreport:log_sanitizer",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/memory",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/time",
         "@breakpad//src/processor",
         "@crashpad//client",
         "@crashpad//snapshot",
+        "@nlohmann_json//:singleheader-json",
+    ],
+)
+
+cc_test(
+    name = "formatter_test",
+    size = "small",
+    srcs = ["formatter_test.cc"],
+    deps = [
+        ":tool_lib",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/strings",
         "@nlohmann_json//:singleheader-json",
     ],
 )
