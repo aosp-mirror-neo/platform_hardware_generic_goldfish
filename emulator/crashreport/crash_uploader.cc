@@ -20,12 +20,14 @@
 
 #include "absl/strings/match.h"
 
+#include "android/crashreport/minidump_scrubber.h"
 #include "base/logging.h"
 #include "base/strings/stringprintf.h"
 #include "client/crash_report_database.h"
 #include "handler/minidump_to_upload_parameters.h"
 #include "snapshot/minidump/process_snapshot_minidump.h"
 #include "util/file/file_reader.h"
+#include "util/file/string_file.h"
 #include "util/misc/metrics.h"
 #include "util/misc/uuid.h"
 #include "util/net/http_body_gzip.h"
@@ -55,7 +57,7 @@ namespace android::crashreport {
 namespace {
 
 UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
-                          std::string* response_body) {
+                          std::string* response_body, const HttpUploadSender& upload_sender) {
     std::map<std::string, std::string> parameters;
 
     FileReader* reader = report->Reader();
@@ -65,16 +67,29 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
         return UploadResult::kPermanentFailure;
     }
 
+    crashpad::FileReaderInterface* upload_reader = reader;
+    FileOffset upload_start_offset = start_offset;
+    crashpad::StringFile sanitized_minidump;
+    if (ShouldScrubCrashPii()) {
+        if (!ScrubMinidumpPii(reader, &sanitized_minidump)) {
+            LOG(WARNING) << "Failed to scrub PII from minidump " << report->uuid.ToString()
+                         << " (unreadable or invalid minidump header); skipping upload.";
+            return UploadResult::kPermanentFailure;
+        }
+        upload_reader = &sanitized_minidump;
+        upload_start_offset = 0;
+    }
+
     // Ignore any errors that might occur when attempting to interpret the
     // minidump file. This may result in its being uploaded with few or no
     // parameters, but as long as there’s a dump file, the server can decide
     // what to do with it.
     ProcessSnapshotMinidump minidump_process_snapshot;
-    if (minidump_process_snapshot.Initialize(reader)) {
+    if (minidump_process_snapshot.Initialize(upload_reader)) {
         parameters = BreakpadHTTPFormParametersFromMinidump(&minidump_process_snapshot);
     }
 
-    if (!reader->SeekSet(start_offset)) {
+    if (!upload_reader->SeekSet(upload_start_offset)) {
         LOG(INFO) << "Unable to seek to start.";
         return UploadResult::kPermanentFailure;
     }
@@ -97,23 +112,12 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
                                                  "application/octet-stream");
     }
 
-    http_multipart_builder.SetFileAttachment(kMinidumpKey, report->uuid.ToString() + ".dmp", reader,
-                                             "application/octet-stream");
-
-    std::unique_ptr<HTTPTransport> http_transport(HTTPTransport::Create());
-    if (!http_transport) {
-        return UploadResult::kPermanentFailure;
-    }
+    http_multipart_builder.SetFileAttachment(kMinidumpKey, report->uuid.ToString() + ".dmp",
+                                             upload_reader, "application/octet-stream");
 
     HTTPHeaders content_headers;
     http_multipart_builder.PopulateContentHeaders(&content_headers);
-    for (const auto& content_header : content_headers) {
-        http_transport->SetHeader(content_header.first, content_header.second);
-    }
-    http_transport->SetBodyStream(http_multipart_builder.GetBodyStream());
-    // TODO(mark): The timeout should be configurable by the client.
-    const double timeout_seconds = 60;
-    http_transport->SetTimeout(timeout_seconds);
+    std::unique_ptr<crashpad::HTTPBodyStream> body_stream = http_multipart_builder.GetBodyStream();
 
     std::string url = CRASHURL;
     // Add parameters to the URL which identify the client to the server.
@@ -135,6 +139,23 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
         }
     }
 
+    if (upload_sender) {
+        return upload_sender(url, content_headers, body_stream.get(), response_body)
+                       ? UploadResult::kSuccess
+                       : UploadResult::kRetry;
+    }
+
+    std::unique_ptr<HTTPTransport> http_transport(HTTPTransport::Create());
+    if (!http_transport) {
+        return UploadResult::kPermanentFailure;
+    }
+    for (const auto& content_header : content_headers) {
+        http_transport->SetHeader(content_header.first, content_header.second);
+    }
+    http_transport->SetBodyStream(std::move(body_stream));
+    // TODO(mark): The timeout should be configurable by the client.
+    const double timeout_seconds = 60;
+    http_transport->SetTimeout(timeout_seconds);
     http_transport->SetURL(url);
 
     if (!http_transport->ExecuteSynchronously(response_body)) {
@@ -149,7 +170,8 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
 }  // namespace
 
 UploadResult ProcessPendingReport(CrashReportDatabase* database,
-                                  const CrashReportDatabase::Report& report) {
+                                  const CrashReportDatabase::Report& report,
+                                  HttpUploadSender upload_sender) {
 #ifdef __APPLE__
     crashpad::RecordFileLimitAnnotation();
 #endif
@@ -164,7 +186,8 @@ UploadResult ProcessPendingReport(CrashReportDatabase* database,
     }
 
     std::string response_body;
-    const UploadResult upload_result = UploadReport(upload_report.get(), &response_body);
+    const UploadResult upload_result =
+            UploadReport(upload_report.get(), &response_body, upload_sender);
 
     switch (upload_result) {
     case UploadResult::kSuccess:
@@ -187,5 +210,10 @@ UploadResult ProcessPendingReport(CrashReportDatabase* database,
     }
 
     return upload_result;
+}
+
+UploadResult ProcessPendingReport(CrashReportDatabase* database,
+                                  const CrashReportDatabase::Report& report) {
+    return ProcessPendingReport(database, report, /*upload_sender=*/nullptr);
 }
 }  // namespace android::crashreport

@@ -150,18 +150,44 @@ cc_library(
 )
 
 cc_library(
+    name = "minidump_scrubber",
+    srcs = ["minidump_scrubber.cc"],
+    hdrs = ["include/android/crashreport/minidump_scrubber.h"],
+    includes = ["include"],
+    visibility = ["//emulator/crashreport:__subpackages__"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":log_sanitizer",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/strings",
+        "@crashpad//client",
+        "@crashpad//minidump:headers",
+        "@crashpad//util",
+    ],
+)
+
+cc_library(
     name = "crash_uploader",
     srcs = ["crash_uploader.cc"],
     hdrs = ["include/android/crashreport/crash_uploader.h"],
     includes = ["include"],
     local_defines = CRASHURL_DEFINES,
     visibility = ["//emulator/crashreport:__subpackages__"],
-    deps = [
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":minidump_scrubber",
         "@abseil-cpp//absl/strings",
         "@crashpad//client",
         "@crashpad//handler",
         "@crashpad//snapshot",
         "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
     ],
 )
 
@@ -421,6 +447,30 @@ cc_test(
 )
 
 cc_test(
+    name = "crash_uploader_test",
+    size = "small",
+    srcs = ["crash_uploader_test.cc"],
+    local_defines = CRASHURL_DEFINES,
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":crash_uploader",
+        ":minidump_scrubber",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/strings",
+        "@crashpad//client",
+        "@crashpad//minidump",
+        "@crashpad//snapshot",
+        "@crashpad//snapshot:test_support",
+        "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
+    ],
+)
+
+cc_test(
     name = "log_sanitizer_test",
     size = "small",
     srcs = ["log_sanitizer_test.cc"],
@@ -429,6 +479,28 @@ cc_test(
         "//emulator/launcher/cmdline",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "minidump_scrubber_test",
+    size = "small",
+    srcs = ["minidump_scrubber_test.cc"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":minidump_scrubber",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/strings",
+        "@crashpad//client",
+        "@crashpad//handler",
+        "@crashpad//minidump",
+        "@crashpad//snapshot",
+        "@crashpad//snapshot:test_support",
+        "@crashpad//util",
     ],
 )
 
@@ -508,11 +580,14 @@ clang_tidy_test(
         ":crash_system",
         ":crash_system_test",
         ":crash_uploader",
+        ":crash_uploader_test",
         ":debug",
         ":hang_detector",
         ":log_sanitizer",
         ":log_sanitizer_test",
         ":looper_registrations",
+        ":minidump_scrubber",
+        ":minidump_scrubber_test",
         ":simple_string_annotation",
         ":thread",
         ":timeout_monitor",
