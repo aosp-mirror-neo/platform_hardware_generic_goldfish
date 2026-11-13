@@ -22,6 +22,7 @@
 #include <functional>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -63,6 +64,7 @@
 #include "render-utils/Renderer.h"
 #include "render-utils/snapshot_operations.h"
 #include "render-utils/sync_device.h"
+#include "render-utils/virtio_gpu_ops.h"
 
 // The process-wide GoldfishGpu: the IGoldfishGpu facade that the legacy
 // goldfish_pipe / goldfish_sync / goldfish_address_space devices and the QEMU
@@ -978,6 +980,50 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         if (cb) {
             cb(handle);
         }
+    }
+
+    absl::Status ReadColorBuffer(uint32_t handle, uint32_t width, uint32_t height,
+                                 void* rgba_pixels, size_t pixels_size)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        constexpr uint32_t kGlRgba = 0x1908;
+        constexpr uint32_t kGlUnsignedByte = 0x1401;
+        constexpr auto kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max());
+        if (handle == 0 || width == 0 || height == 0 || width > kMaxDim || height > kMaxDim ||
+            rgba_pixels == nullptr) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid GoldfishGpu::ReadColorBuffer arguments (handle=", handle, ", ", width,
+                    "x", height, ", pixels=", rgba_pixels != nullptr ? "non-null" : "null", ")"));
+        }
+        const uint64_t required_bytes = uint64_t{width} * uint64_t{height} * 4ULL;
+        if (pixels_size < required_bytes) {
+            return absl::InvalidArgumentError(
+                    absl::StrCat("GoldfishGpu::ReadColorBuffer buffer size ", pixels_size,
+                                 " is smaller than required ", required_bytes, " bytes"));
+        }
+
+        gfxstream::RendererPtr renderer;
+        {
+            absl::MutexLock lock(&mu_);
+            if (!renderer_) {
+                return absl::FailedPreconditionError(
+                        "GoldfishGpu::ReadColorBuffer called when renderer is not started");
+            }
+            if (!phase_.IsRunning()) {
+                return absl::UnavailableError(
+                        "GoldfishGpu::ReadColorBuffer unavailable while renderer is quiesced");
+            }
+            renderer = renderer_;
+        }
+
+        struct AndroidVirtioGpuOps* ops = renderer->getVirtioGpuOps();
+        if (ops == nullptr || ops->read_color_buffer2 == nullptr) {
+            return absl::FailedPreconditionError(
+                    "GoldfishGpu::ReadColorBuffer unavailable: renderer exposes no virtio-gpu ops");
+        }
+        ops->read_color_buffer2(handle, /*x=*/0, /*y=*/0, static_cast<int>(width),
+                                static_cast<int>(height), kGlRgba, kGlUnsignedByte, rgba_pixels,
+                                pixels_size);
+        return absl::OkStatus();
     }
 
     void SetDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y)

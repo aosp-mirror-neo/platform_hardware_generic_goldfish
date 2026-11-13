@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 
 #include "goldfish/devices/connector_registry.h"
 #include "goldfish/devices/internal/hal_plug.h"
@@ -40,13 +41,29 @@ class MultiDisplayDevice : public HalPlug, public std::enable_shared_from_this<M
     // Snapshot opt-in: the guest MultiDisplayService keeps its one pipe for the
     // lifetime of the boot and (before API 37) never reopens it, so the
     // connection must survive a snapshot load or every later SET_DISPLAY /
-    // ADD / DEL would be lost. Only the partial frame being received is saved;
-    // display_buffers_ lives in this process-wide device, which the factory
-    // hands back as-is to the restored connection.
+    // ADD / DEL would be lost. Saves any partial frame being received and the
+    // active `display_buffers_` (including bound `cb_handle`s, which API <= 36
+    // guests do not re-send after restore).
     bool SupportsSnapshot() const override { return true; }
     bool SaveToSnapshot(archive::IWriter& writer) const override;
     bool LoadFromSnapshot(archive::IReader& reader) override;
     void OnRestore() override;
+
+    // True while a guest MultiDisplayService pipe/vsock connection is open.
+    bool IsConnected() const { return is_connected_.load(std::memory_order_acquire); }
+
+    struct RestoredDisplay {
+        uint32_t display_id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t dpi = 0;
+        uint32_t flag = 0;
+    };
+
+    // Synchronizes `display_buffers_` with displays recreated by
+    // `MultiDisplayImpl::Load` without sending guest packets or clobbering
+    // `cb_handle`s already loaded from a device snapshot.
+    void SyncRestoredDisplays(absl::Span<const RestoredDisplay> displays);
 
     // Returns the color buffer handle for the given display, or 0 if not bound.
     // Thread-safe.
@@ -82,12 +99,15 @@ class MultiDisplayDevice : public HalPlug, public std::enable_shared_from_this<M
   private:
     void SendAddDisplayPacket(uint32_t display_id, uint32_t width, uint32_t height, uint32_t dpi,
                               uint32_t flag);
-    void RemoveColorBufferInternal(uint32_t display_id);
+    void RemoveColorBufferInternal(uint32_t display_id) ABSL_LOCKS_EXCLUDED(color_buffer_mutex_);
     void AddDisplayInternal(uint32_t display_id, uint32_t width, uint32_t height, uint32_t dpi,
-                            uint32_t flag);
+                            uint32_t flag) ABSL_LOCKS_EXCLUDED(color_buffer_mutex_);
+    void ScheduleVirtioGpuReadback(uint32_t display_id, uint32_t cb_handle, uint32_t width,
+                                   uint32_t height);
 
     async::EventLoop* client_loop_;
     std::atomic<async::EventLoop*> qemu_loop_{nullptr};
+    std::atomic<bool> is_connected_{false};
     std::vector<uint8_t> receive_buffer_;
 
     // Protects the map since OnReceive (IO thread) writes and GetDisplayColorBuffer (Render thread)

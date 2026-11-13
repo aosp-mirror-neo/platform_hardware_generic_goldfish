@@ -1032,6 +1032,95 @@ absl::Status CheckSkinMatchesLcd(const AndroidOptions& opts, const UserPaths& us
             lcd_width, lcd_height, lcd_width, lcd_height, skin_spec->width, skin_spec->height,
             skin_spec->width, skin_spec->height));
 }
+
+absl::Status ApplyMultiDisplayCliOption(std::string_view spec, HardwareConfig& hw_cfg) {
+    constexpr int kMaxCliSecondaryDisplayId = 3;
+    constexpr int kMaxCliDisplayDimension = 8192;
+    const std::vector<std::string_view> tokens =
+            absl::StrSplit(spec, absl::ByAnyChar(", \t"), absl::SkipEmpty());
+    if (tokens.empty() || tokens.size() % 5 != 0) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+                "Invalid -multidisplay value '%s': expected comma-separated 5-tuples "
+                "'id,width,height,dpi,flag'",
+                spec));
+    }
+
+    hw_cfg.hw_display1_width = 0;
+    hw_cfg.hw_display1_height = 0;
+    hw_cfg.hw_display1_density = 0;
+    hw_cfg.hw_display1_flag = 0;
+    hw_cfg.hw_display2_width = 0;
+    hw_cfg.hw_display2_height = 0;
+    hw_cfg.hw_display2_density = 0;
+    hw_cfg.hw_display2_flag = 0;
+    hw_cfg.hw_display3_width = 0;
+    hw_cfg.hw_display3_height = 0;
+    hw_cfg.hw_display3_density = 0;
+    hw_cfg.hw_display3_flag = 0;
+
+    bool seen_ids[kMaxCliSecondaryDisplayId + 1] = {};
+    for (size_t i = 0; i < tokens.size(); i += 5) {
+        int id = 0;
+        int width = 0;
+        int height = 0;
+        int dpi = 0;
+        int flag = 0;
+        if (!absl::SimpleAtoi(tokens[i], &id) || !absl::SimpleAtoi(tokens[i + 1], &width) ||
+            !absl::SimpleAtoi(tokens[i + 2], &height) || !absl::SimpleAtoi(tokens[i + 3], &dpi) ||
+            !absl::SimpleAtoi(tokens[i + 4], &flag)) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay value '%s': non-integer field in 5-tuple starting at "
+                    "'%s'",
+                    spec, tokens[i]));
+        }
+        if (id < 1 || id > kMaxCliSecondaryDisplayId) {
+            return absl::InvalidArgumentError(
+                    absl::StrFormat("Invalid -multidisplay display id %d in '%s': expected 1..%d",
+                                    id, spec, kMaxCliSecondaryDisplayId));
+        }
+        if (seen_ids[id]) {
+            return absl::InvalidArgumentError(
+                    absl::StrFormat("Duplicate -multidisplay display id %d in '%s'", id, spec));
+        }
+        seen_ids[id] = true;
+        if (width < 1 || width > kMaxCliDisplayDimension || height < 1 ||
+            height > kMaxCliDisplayDimension) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay dimensions %dx%d for display %d in '%s': expected "
+                    "1..%d",
+                    width, height, id, spec, kMaxCliDisplayDimension));
+        }
+        if (dpi <= 0 || flag < 0) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay dpi=%d flag=%d for display %d in '%s': dpi must be > 0 "
+                    "and flag must be >= 0",
+                    dpi, flag, id, spec));
+        }
+        switch (id) {
+        case 1:
+            hw_cfg.hw_display1_width = width;
+            hw_cfg.hw_display1_height = height;
+            hw_cfg.hw_display1_density = dpi;
+            hw_cfg.hw_display1_flag = flag;
+            break;
+        case 2:
+            hw_cfg.hw_display2_width = width;
+            hw_cfg.hw_display2_height = height;
+            hw_cfg.hw_display2_density = dpi;
+            hw_cfg.hw_display2_flag = flag;
+            break;
+        case 3:
+            hw_cfg.hw_display3_width = width;
+            hw_cfg.hw_display3_height = height;
+            hw_cfg.hw_display3_density = dpi;
+            hw_cfg.hw_display3_flag = flag;
+            break;
+        default:
+            break;
+        }
+    }
+    return absl::OkStatus();
+}
 }  // namespace
 
 // static
@@ -1109,6 +1198,9 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
     if (opts.sdcard != nullptr && *opts.sdcard != '\0') {
         hw_cfg.hw_sdCard = true;
         hw_cfg.sdcard_path = opts.sdcard;
+    }
+    if (opts.multidisplay && *opts.multidisplay) {
+        RETURN_IF_ERROR(ApplyMultiDisplayCliOption(opts.multidisplay, hw_cfg));
     }
 
     const std::string id = (opts.id != nullptr && *opts.id != '\0') ? opts.id : name;

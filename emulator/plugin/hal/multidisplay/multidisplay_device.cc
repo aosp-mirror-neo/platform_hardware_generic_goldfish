@@ -13,7 +13,9 @@
 // limitations under the License.
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 
+#include <algorithm>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "absl/log/log.h"
@@ -30,7 +32,10 @@ extern "C" {
 namespace goldfish::devices::multidisplay {
 
 namespace {
-constexpr uint32_t kSnapshotVersion = 1;
+constexpr uint32_t kMinSnapshotVersion = 1;
+constexpr uint32_t kSnapshotVersion = 2;
+constexpr uint32_t kMaxRestoredDisplays = 16;
+constexpr uint32_t kMaxRestoredDimension = 8192;
 }  // namespace
 
 // --- Device Implementation ---
@@ -110,17 +115,39 @@ void MultiDisplayDevice::AddDisplayInternal(uint32_t display_id, uint32_t width,
 
 void MultiDisplayDevice::OnConnect() {
     VLOG(1) << "MultiDisplay guest connected";
+    is_connected_.store(true, std::memory_order_release);
 }
 
 void MultiDisplayDevice::OnClose() {
     VLOG(1) << "MultiDisplay guest disconnected";
+    is_connected_.store(false, std::memory_order_release);
     receive_buffer_.clear();
+    const absl::MutexLock lock(&color_buffer_mutex_);
+    for (auto& [id, info] : display_buffers_) {
+        info.cb_handle = 0;
+    }
+    frame_buffers_.clear();
 }
 
 bool MultiDisplayDevice::SaveToSnapshot(archive::IWriter& writer) const {
     writer << kSnapshotVersion << static_cast<uint32_t>(receive_buffer_.size());
     if (!receive_buffer_.empty()) {
         writer.Write(receive_buffer_.data(), receive_buffer_.size());
+    }
+
+    std::vector<std::pair<uint32_t, DisplayInfo>> saved_displays;
+    {
+        const absl::MutexLock lock(&color_buffer_mutex_);
+        saved_displays.reserve(display_buffers_.size());
+        for (const auto& [id, info] : display_buffers_) {
+            saved_displays.emplace_back(id, info);
+        }
+    }
+    std::sort(saved_displays.begin(), saved_displays.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    writer << static_cast<uint32_t>(saved_displays.size());
+    for (const auto& [id, info] : saved_displays) {
+        writer << id << info.width << info.height << info.dpi << info.flag << info.cb_handle;
     }
     return true;
 }
@@ -130,20 +157,113 @@ bool MultiDisplayDevice::LoadFromSnapshot(archive::IReader& reader) {
     constexpr size_t kMaxPendingBytes = size_t{64} * 1024;
     uint32_t version = 0;
     uint32_t pending_size = 0;
-    if (!archive::ReadValue(reader, version, pending_size).ok() || version != kSnapshotVersion ||
-        pending_size > kMaxPendingBytes) {
+    if (!archive::ReadValue(reader, version, pending_size).ok() || version < kMinSnapshotVersion ||
+        version > kSnapshotVersion || pending_size > kMaxPendingBytes) {
         return false;
     }
-    receive_buffer_.resize(pending_size);
-    if (pending_size > 0 && !reader.Read(receive_buffer_.data(), pending_size).ok()) {
-        receive_buffer_.clear();
+    std::vector<uint8_t> restored_receive(pending_size);
+    if (pending_size > 0 && !reader.Read(restored_receive.data(), pending_size).ok()) {
         return false;
     }
+
+    if (version >= 2) {
+        uint32_t num_displays = 0;
+        if (!archive::ReadValue(reader, num_displays).ok() || num_displays > kMaxRestoredDisplays) {
+            return false;
+        }
+        std::unordered_map<uint32_t, DisplayInfo> restored_displays;
+        restored_displays.reserve(num_displays);
+        for (uint32_t i = 0; i < num_displays; ++i) {
+            uint32_t display_id = 0;
+            DisplayInfo info{};
+            if (!archive::ReadValue(reader, display_id, info.width, info.height, info.dpi,
+                                    info.flag, info.cb_handle)
+                         .ok()) {
+                return false;
+            }
+            if (display_id == 0 || info.width == 0 || info.height == 0 ||
+                info.width > kMaxRestoredDimension || info.height > kMaxRestoredDimension ||
+                !restored_displays.emplace(display_id, info).second) {
+                return false;
+            }
+        }
+
+        struct PendingReadback {
+            uint32_t display_id;
+            uint32_t cb_handle;
+            uint32_t width;
+            uint32_t height;
+        };
+        std::vector<PendingReadback> readbacks;
+        {
+            const absl::MutexLock lock(&color_buffer_mutex_);
+            display_buffers_ = std::move(restored_displays);
+            frame_buffers_.clear();
+            for (const auto& [display_id, info] : display_buffers_) {
+                if (info.cb_handle != 0 && info.width > 0 && info.height > 0) {
+                    frame_buffers_[info.cb_handle].resize(static_cast<size_t>(info.width) *
+                                                          info.height * 4);
+                    readbacks.push_back({.display_id = display_id,
+                                         .cb_handle = info.cb_handle,
+                                         .width = info.width,
+                                         .height = info.height});
+                }
+            }
+        }
+        for (const auto& rb : readbacks) {
+            ScheduleVirtioGpuReadback(rb.display_id, rb.cb_handle, rb.width, rb.height);
+        }
+    } else {
+        const absl::MutexLock lock(&color_buffer_mutex_);
+        for (auto& [id, info] : display_buffers_) {
+            info.cb_handle = 0;
+        }
+        frame_buffers_.clear();
+    }
+
+    receive_buffer_ = std::move(restored_receive);
     return true;
 }
 
 void MultiDisplayDevice::OnRestore() {
     VLOG(1) << "MultiDisplay guest connection restored from snapshot";
+    is_connected_.store(true, std::memory_order_release);
+}
+
+void MultiDisplayDevice::SyncRestoredDisplays(absl::Span<const RestoredDisplay> displays) {
+    const absl::MutexLock lock(&color_buffer_mutex_);
+    std::unordered_map<uint32_t, DisplayInfo> synced;
+    synced.reserve(displays.size());
+    for (const RestoredDisplay& disp : displays) {
+        uint32_t preserved_cb = 0;
+        if (auto it = display_buffers_.find(disp.display_id); it != display_buffers_.end() &&
+                                                              it->second.width == disp.width &&
+                                                              it->second.height == disp.height) {
+            preserved_cb = it->second.cb_handle;
+        }
+        synced[disp.display_id] = DisplayInfo{
+            .width = disp.width,
+            .height = disp.height,
+            .dpi = disp.dpi,
+            .flag = disp.flag,
+            .cb_handle = preserved_cb,
+        };
+        if (preserved_cb != 0 && disp.width > 0 && disp.height > 0) {
+            frame_buffers_[preserved_cb].resize(static_cast<size_t>(disp.width) * disp.height * 4);
+        }
+    }
+    display_buffers_ = std::move(synced);
+
+    for (auto fb_it = frame_buffers_.begin(); fb_it != frame_buffers_.end();) {
+        bool referenced = false;
+        for (const auto& [id, info] : display_buffers_) {
+            if (info.cb_handle == fb_it->first) {
+                referenced = true;
+                break;
+            }
+        }
+        fb_it = referenced ? std::next(fb_it) : frame_buffers_.erase(fb_it);
+    }
 }
 
 void MultiDisplayDevice::OnReceive(std::string_view data) {
@@ -230,44 +350,7 @@ void MultiDisplayDevice::OnReceive(std::string_view data) {
                     // QEMU main thread (BQL). Dispatch onto qemu_loop_ without
                     // blocking client_loop_ on bql_lock() during shutdown.
                     if (should_readback) {
-                        auto perform_readback = [weak_self = weak_from_this(), display_id,
-                                                 cb_handle, width, height]() {
-                            auto self = weak_self.lock();
-                            if (!self) {
-                                return;
-                            }
-                            const size_t fb_bytes = static_cast<size_t>(width) * height * 4;
-                            std::vector<uint8_t> pixels(fb_bytes);
-                            struct VirtioGpuGlue* gpu = virtioGpuGlueGetInstance();
-                            if (!gpu) {
-                                return;
-                            }
-                            const uint32_t stride = width * 4;
-                            if (virtioGpuGlueImageRead(gpu, cb_handle, width, height, stride,
-                                                       pixels.data(),
-                                                       static_cast<uint32_t>(pixels.size())) != 0) {
-                                return;
-                            }
-                            const absl::MutexLock lock(&self->color_buffer_mutex_);
-                            auto disp_it = self->display_buffers_.find(display_id);
-                            if (disp_it != self->display_buffers_.end() &&
-                                disp_it->second.cb_handle == cb_handle &&
-                                disp_it->second.width == width &&
-                                disp_it->second.height == height) {
-                                self->frame_buffers_[cb_handle] = std::move(pixels);
-                            }
-                        };
-                        async::EventLoop* qemu_loop = qemu_loop_.load(std::memory_order_acquire);
-                        if (qemu_loop != nullptr) {
-                            if (qemu_loop->IsOnLoopThread()) {
-                                perform_readback();
-                            } else {
-                                qemu_loop->Post(std::move(perform_readback)).IgnoreError();
-                            }
-                        } else {
-                            LOG(WARNING) << "Skipping virtio-gpu readback for display "
-                                         << display_id << ": qemu_loop is not configured";
-                        }
+                        ScheduleVirtioGpuReadback(display_id, cb_handle, width, height);
                     }
                 } else {
                     LOG(ERROR) << "Malformed BIND command received.";
@@ -283,6 +366,44 @@ void MultiDisplayDevice::OnReceive(std::string_view data) {
         // Remove the processed message from the front of the vector
         receive_buffer_.erase(receive_buffer_.begin(),
                               receive_buffer_.begin() + sizeof(uint32_t) + payload_size);
+    }
+}
+
+void MultiDisplayDevice::ScheduleVirtioGpuReadback(uint32_t display_id, uint32_t cb_handle,
+                                                   uint32_t width, uint32_t height) {
+    auto perform_readback = [weak_self = weak_from_this(), display_id, cb_handle, width, height]() {
+        auto self = weak_self.lock();
+        if (!self) {
+            return;
+        }
+        const size_t fb_bytes = static_cast<size_t>(width) * height * 4;
+        std::vector<uint8_t> pixels(fb_bytes);
+        struct VirtioGpuGlue* gpu = virtioGpuGlueGetInstance();
+        if (!gpu) {
+            return;
+        }
+        const uint32_t stride = width * 4;
+        if (virtioGpuGlueImageRead(gpu, cb_handle, width, height, stride, pixels.data(),
+                                   static_cast<uint32_t>(pixels.size())) != 0) {
+            return;
+        }
+        const absl::MutexLock lock(&self->color_buffer_mutex_);
+        auto disp_it = self->display_buffers_.find(display_id);
+        if (disp_it != self->display_buffers_.end() && disp_it->second.cb_handle == cb_handle &&
+            disp_it->second.width == width && disp_it->second.height == height) {
+            self->frame_buffers_[cb_handle] = std::move(pixels);
+        }
+    };
+    async::EventLoop* qemu_loop = qemu_loop_.load(std::memory_order_acquire);
+    if (qemu_loop != nullptr) {
+        if (qemu_loop->IsOnLoopThread()) {
+            perform_readback();
+        } else {
+            qemu_loop->Post(std::move(perform_readback)).IgnoreError();
+        }
+    } else {
+        LOG(WARNING) << "Skipping virtio-gpu readback for display " << display_id
+                     << ": qemu_loop is not configured";
     }
 }
 

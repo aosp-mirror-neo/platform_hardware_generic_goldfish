@@ -73,6 +73,10 @@ class FakeGoldfishGpu : public IGoldfishGpu {
     void DestroyProcessContext(uint64_t /*puid*/) override {}
     void ColorBufferRef(uint32_t /*handle*/) override {}
     void ColorBufferLastRef(uint32_t /*handle*/) override {}
+    absl::Status ReadColorBuffer(uint32_t /*handle*/, uint32_t /*width*/, uint32_t /*height*/,
+                                 void* /*rgba_pixels*/, size_t /*pixels_size*/) override {
+        return absl::FailedPreconditionError("unused");
+    }
     void SetDisplayConfigs(int /*config_id*/, int /*w*/, int /*h*/, int /*dpi_x*/,
                            int /*dpi_y*/) override {}
     void SetDisplayActiveConfig(int /*config_id*/) override {}

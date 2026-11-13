@@ -1088,5 +1088,79 @@ TEST_F(GoldfishGpuTest, DisplayConfigsCachedBeforeStartAndReappliedOnPostLoad) {
     EXPECT_FALSE(GetGoldfishGpu().GetDisplayConfig(0, &w, &h, &dpi_x, &dpi_y));
 }
 
+TEST_F(GoldfishGpuTest, ReadColorBufferValidatesStateAndReadsLivePixels) {
+    std::vector<uint8_t> out(2ULL * 2ULL * 4ULL, 0);
+
+    // Before Start(): FAILED_PRECONDITION (e.g. API 37+ virtio-gpu guests).
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 4;
+    cfg.height = 4;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    // Invalid arguments are rejected without invoking the renderer.
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(0, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 0, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 0, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, nullptr, out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size() - 1),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    // Live readback on an active ColorBuffer, including subsequent frame updates
+    // on the exact same handle (API <= 36 VirtualDisplay behavior).
+    const std::vector<uint8_t> frame1 = {
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 11, 22, 33, 255,
+    };
+    renderer_->SetColorBufferForTest(42, frame1);
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+    EXPECT_EQ(out, frame1);
+    {
+        absl::MutexLock lock(&renderer_->color_buffer_mu);
+        EXPECT_EQ(renderer_->last_read_cb_handle, 42U);
+        EXPECT_EQ(renderer_->last_read_cb_x, 0);
+        EXPECT_EQ(renderer_->last_read_cb_y, 0);
+        EXPECT_EQ(renderer_->last_read_cb_width, 2);
+        EXPECT_EQ(renderer_->last_read_cb_height, 2);
+        EXPECT_EQ(renderer_->last_read_cb_format, 0x1908U);  // GL_RGBA
+        EXPECT_EQ(renderer_->last_read_cb_type, 0x1401U);    // GL_UNSIGNED_BYTE
+        EXPECT_EQ(renderer_->read_color_buffer_calls, 1);
+    }
+
+    const std::vector<uint8_t> frame2(2ULL * 2ULL * 4ULL, 0x7E);
+    renderer_->SetColorBufferForTest(42, frame2);
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+    EXPECT_EQ(out, frame2);
+
+    // While quiesced or restoring a snapshot, ReadColorBuffer returns UNAVAILABLE
+    // without touching the renderer, then resumes after PostSave / PostLoad.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap_cb"));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kUnavailable));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap_cb"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap_cb"));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kUnavailable));
+    ASSERT_OK(GetGoldfishGpu().Load("snap_cb", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+
+    // Missing virtio-gpu ops returns FAILED_PRECONDITION.
+    renderer_->virtio_gpu_ops_enabled = false;
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
 }  // namespace
 }  // namespace goldfish::legacy

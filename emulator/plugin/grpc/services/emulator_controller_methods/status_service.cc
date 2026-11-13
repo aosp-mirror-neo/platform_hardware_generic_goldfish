@@ -24,6 +24,7 @@
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/ini_file.h"
+#include "goldfish/avd/avd_info.h"
 #include "goldfish/tools/aemu_version.h"
 
 namespace android {
@@ -88,30 +89,37 @@ grpc::Status StatusServiceImpl::getStatus(EmulatorStatus* reply) {
         }
     }
 
-    auto& guestConfig = *reply->mutable_guestconfig();
+    auto& guest_config = *reply->mutable_guestconfig();
 
-    // TODO(jansene): Enable once multidisplay support is added.
-    guestConfig["multidisplay"] = "unavailable";
+    bool multidisplay_available = false;
+    const auto* universe =
+            avd_universe_ != nullptr ? avd_universe_ : ::goldfish::avd::GetNullableAvd();
+    if (universe != nullptr) {
+        if (auto device = universe->GetActiveMultiDisplayDevice()) {
+            multidisplay_available = device->IsConnected();
+        }
+    }
+    guest_config["multidisplay"] = multidisplay_available ? "available" : "unavailable";
 
     // 1. Map Android API Version
-    guestConfig["androidVersion"] = avd_properties_.avd_api_str;
+    guest_config["androidVersion"] = avd_properties_.avd_api_str;
 
     // 2. Map Host CPU Hypervisor Version
     android::CpuAccelerator accel = android::GetCurrentCpuAccelerator();
-    android::base::Version accelVersion = android::GetCurrentCpuAcceleratorVersion();
-    std::string hypervisorVer = "None";
-    if (accelVersion.isValid()) {
-        hypervisorVer =
-                absl::StrCat(android::CpuAcceleratorToString(accel), " ", accelVersion.toString());
+    android::base::Version accel_version = android::GetCurrentCpuAcceleratorVersion();
+    std::string hypervisor_ver = "None";
+    if (accel_version.isValid()) {
+        hypervisor_ver =
+                absl::StrCat(android::CpuAcceleratorToString(accel), " ", accel_version.toString());
     }
-    guestConfig["hypervisorVersion"] = hypervisorVer;
+    guest_config["hypervisorVersion"] = hypervisor_ver;
 
     // 3. Map Host System Metrics
-    guestConfig["hostOsName"] = System::Get()->GetOsName();
-    guestConfig["cpuModel"] = std::string(absl::StripAsciiWhitespace(android::GetCpuInfo().second));
-    guestConfig["totalMem"] = absl::StrFormat(
+    guest_config["hostOsName"] = System::Get()->GetOsName();
+    guest_config["cpuModel"] = std::string(absl::StripAsciiWhitespace(android::GetCpuInfo().second));
+    guest_config["totalMem"] = absl::StrFormat(
             "%" PRIu64, System::Get()->GetMemUsage().total_phys_memory / (1024ULL * 1024ULL));
-    guestConfig["gpu"] = avd_properties_.hw_config.hw_gpu_mode;
+    guest_config["gpu"] = avd_properties_.hw_config.hw_gpu_mode;
 
     // 4. Construct and Map complete AVD Details Configuration
     std::string avd_details;
@@ -137,10 +145,10 @@ grpc::Status StatusServiceImpl::getStatus(EmulatorStatus* reply) {
             }
         }
     }
-    guestConfig["avdDetails"] = avd_details;
+    guest_config["avdDetails"] = avd_details;
 
     if (!avd_properties_.build_fingerprint.empty()) {
-        guestConfig["buildFingerprint"] = avd_properties_.build_fingerprint;
+        guest_config["buildFingerprint"] = avd_properties_.build_fingerprint;
     }
 
     return grpc::Status::OK;

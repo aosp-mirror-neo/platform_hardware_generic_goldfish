@@ -25,6 +25,7 @@
 #include "absl/status/status_matchers.h"
 
 #include "emulator/plugin/grpc/input/input_dispatcher_interface.h"
+#include "goldfish/avd/multidisplay_config.h"
 #include "input_service.pb.h"
 
 namespace goldfish::avd {
@@ -116,6 +117,82 @@ TEST(FakeAvdUniverseLifetimeTest, DispatcherHeldPastTheUniverseIsShutDown) {
     dispatcher->CloseSession(session);
 
     EXPECT_THAT(result, testing::Optional(StatusIs(absl::StatusCode::kUnavailable)));
+}
+
+TEST(MultiDisplayConfigTest, GuestStartCommandRunsOnStandardApi30To36Avds) {
+    AvdProperties props;
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.avd_api = 36;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast --user 0 -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+
+    props.avd_api = 30;
+    EXPECT_TRUE(GuestMultiDisplayStartCommand(props).has_value());
+
+    props.avd_api = 29;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_api = 37;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+}
+
+TEST(MultiDisplayConfigTest, GuestStartCommandRespectsDeviceTypeAndAutoApiLevel) {
+    AvdProperties props;
+    props.avd_api = 36;
+
+    props.avd_type = ::android::goldfish::DeviceType::kTv;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_type = ::android::goldfish::DeviceType::kWear;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_type = ::android::goldfish::DeviceType::kAndroidAuto;
+    props.avd_api = 33;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+
+    props.avd_api = 34;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast --user 0 -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+}
+
+TEST(MultiDisplayConfigTest, ConfiguredSecondaryDisplaysCollectsValidHwDisplayEntries) {
+    AvdProperties props;
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.hw_config.hw_lcd_density = 420;
+    props.hw_config.hw_display1_width = 720;
+    props.hw_config.hw_display1_height = 1280;
+    props.hw_config.hw_display1_density = 320;
+    props.hw_config.hw_display1_flag = 0;
+    props.hw_config.hw_display3_width = 800;
+    props.hw_config.hw_display3_height = 600;
+    props.hw_config.hw_display3_density = 0;  // Falls back to hw_lcd_density.
+    props.hw_config.hw_display3_flag = 16;
+
+    EXPECT_THAT(ConfiguredSecondaryDisplays(props),
+                testing::ElementsAre(
+                        ConfiguredSecondaryDisplay{
+                            .id = 1, .width = 720, .height = 1280, .dpi = 320, .flags = 0},
+                        ConfiguredSecondaryDisplay{
+                            .id = 3, .width = 800, .height = 600, .dpi = 420, .flags = 16}));
+
+    // Hinge foldables, TV, and Wear ignore hw_display1..3 secondary virtual displays.
+    props.hw_config.hw_sensor_hinge = true;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+
+    props.hw_config.hw_sensor_hinge = false;
+    props.avd_type = ::android::goldfish::DeviceType::kTv;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.avd_api = 29;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
 }
 
 }  // namespace

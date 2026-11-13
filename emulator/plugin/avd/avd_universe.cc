@@ -42,7 +42,7 @@ void AvdUniverse::SetActiveMultiDisplayDevice(
 }
 
 std::shared_ptr<devices::multidisplay::MultiDisplayDevice>
-AvdUniverse::GetActiveMultiDisplayDevice() {
+AvdUniverse::GetActiveMultiDisplayDevice() const {
     absl::MutexLock lock(&device_mutex_);
     return active_multi_display_device_;
 }

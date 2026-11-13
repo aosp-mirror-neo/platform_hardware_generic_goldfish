@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -38,6 +39,7 @@
 #include "render-utils/RenderChannel.h"
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
+#include "render-utils/virtio_gpu_ops.h"
 
 namespace goldfish::legacy::testing {
 
@@ -241,6 +243,12 @@ struct MockAsgConsumer {
 
 class MockRenderer final : public gfxstream::Renderer {
   public:
+    ~MockRenderer() {
+        MockRenderer* expected = this;
+        active_color_buffer_owner.compare_exchange_strong(expected, nullptr,
+                                                          std::memory_order_acq_rel);
+    }
+
     gfxstream::RenderChannelPtr createRenderChannel(gfxstream::Stream* load_stream,
                                                     uint32_t /*virtioGpuContextId*/) override {
         auto ch = std::make_shared<MockRenderChannel>(load_stream);
@@ -372,7 +380,19 @@ class MockRenderer final : public gfxstream::Renderer {
     void onGuestGraphicsProcessCreate(uint64_t puid) override { created_puids.push_back(puid); }
     void cleanupProcGLObjects(uint64_t puid) override { cleaned_puids.push_back(puid); }
     bool waitForProcessCleanup() override { return true; }
-    struct AndroidVirtioGpuOps* getVirtioGpuOps() override { return nullptr; }
+    struct AndroidVirtioGpuOps* getVirtioGpuOps() override {
+        if (!virtio_gpu_ops_enabled) {
+            return nullptr;
+        }
+        active_color_buffer_owner.store(this, std::memory_order_release);
+        return &virtio_gpu_ops;
+    }
+
+    void SetColorBufferForTest(uint32_t handle, std::vector<uint8_t> rgba_pixels)
+            ABSL_LOCKS_EXCLUDED(color_buffer_mu) {
+        absl::MutexLock lock(&color_buffer_mu);
+        color_buffers[handle] = std::move(rgba_pixels);
+    }
 
     void stop(bool /*wait*/) override { stopped = true; }
     void finish() override {}
@@ -445,6 +465,47 @@ class MockRenderer final : public gfxstream::Renderer {
         }
     }
 
+    static inline void ReadColorBuffer2Hook(uint32_t handle, int x, int y, int width, int height,
+                                            uint32_t format, uint32_t type, void* pixels,
+                                            uint64_t pixels_size) {
+        auto* owner = active_color_buffer_owner.load(std::memory_order_acquire);
+        if (owner == nullptr || pixels == nullptr || width <= 0 || height <= 0) {
+            return;
+        }
+        absl::MutexLock lock(&owner->color_buffer_mu);
+        owner->last_read_cb_handle = handle;
+        owner->last_read_cb_x = x;
+        owner->last_read_cb_y = y;
+        owner->last_read_cb_width = width;
+        owner->last_read_cb_height = height;
+        owner->last_read_cb_format = format;
+        owner->last_read_cb_type = type;
+        ++owner->read_color_buffer_calls;
+        auto it = owner->color_buffers.find(handle);
+        if (it != owner->color_buffers.end()) {
+            const size_t copy_bytes =
+                    std::min<size_t>(it->second.size(), static_cast<size_t>(pixels_size));
+            std::memcpy(pixels, it->second.data(), copy_bytes);
+        }
+    }
+
+    static inline std::atomic<MockRenderer*> active_color_buffer_owner{nullptr};
+    bool virtio_gpu_ops_enabled = true;
+    AndroidVirtioGpuOps virtio_gpu_ops = [] {
+        AndroidVirtioGpuOps ops{};
+        ops.read_color_buffer2 = &MockRenderer::ReadColorBuffer2Hook;
+        return ops;
+    }();
+    absl::Mutex color_buffer_mu;
+    std::map<uint32_t, std::vector<uint8_t>> color_buffers ABSL_GUARDED_BY(color_buffer_mu);
+    uint32_t last_read_cb_handle ABSL_GUARDED_BY(color_buffer_mu) = 0;
+    int last_read_cb_x ABSL_GUARDED_BY(color_buffer_mu) = -1;
+    int last_read_cb_y ABSL_GUARDED_BY(color_buffer_mu) = -1;
+    int last_read_cb_width ABSL_GUARDED_BY(color_buffer_mu) = 0;
+    int last_read_cb_height ABSL_GUARDED_BY(color_buffer_mu) = 0;
+    uint32_t last_read_cb_format ABSL_GUARDED_BY(color_buffer_mu) = 0;
+    uint32_t last_read_cb_type ABSL_GUARDED_BY(color_buffer_mu) = 0;
+    int read_color_buffer_calls ABSL_GUARDED_BY(color_buffer_mu) = 0;
     static inline int last_flushed_display_id_ = -1;
     static inline std::vector<int> flushed_display_ids_;
     bool async_readback_supported = false;

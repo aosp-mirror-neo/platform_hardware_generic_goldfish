@@ -39,6 +39,7 @@
 #include "goldfish/async/qemu_event_loop.h"
 #include "goldfish/avd/global_event_loop.h"
 #include "goldfish/avd/gralloc_impl.h"
+#include "goldfish/avd/multidisplay_config.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
@@ -412,6 +413,20 @@ void AvdExtendedUniverse::InstallKeyboard() {
     input_dispatcher_->InstallKeyboardSink(*keyboard_sink_);
 }
 
+void AvdExtendedUniverse::CreateConfiguredSecondaryDisplays() {
+    for (const ConfiguredSecondaryDisplay& cfg : ConfiguredSecondaryDisplays(Props())) {
+        if (absl::Status s =
+                    GetMultiDisplay()
+                            .CreateDisplay(cfg.id, cfg.width, cfg.height, cfg.dpi, cfg.flags)
+                            .status();
+            !s.ok()) {
+            LOG(WARNING) << "Failed to create configured secondary display " << cfg.id << " ("
+                         << cfg.width << "x" << cfg.height << " @" << cfg.dpi
+                         << "dpi, flags=" << cfg.flags << "): " << s;
+        }
+    }
+}
+
 void AvdExtendedUniverse::OnPreSave() {
     quickboot_metrics_.op_start_time = absl::Now();
 }
@@ -637,34 +652,23 @@ void AvdExtendedUniverse::SyncGuestTimeToHost() {
 }
 
 void AvdExtendedUniverse::StartGuestMultiDisplayService() {
-    // API 37+ images start the service on BOOT_COMPLETED themselves, and
-    // resizable / dual-screen foldable support starts at API 34.
-    constexpr int32_t kFirstApiStartingMultiDisplayServiceOnBoot = 37;
-    constexpr int32_t kMinApiNeedingKick = std::min(::android::goldfish::kMinResizableApiLevel,
-                                                    ::android::goldfish::kMinFoldableApiLevel);
-    if (props_->avd_api >= kFirstApiStartingMultiDisplayServiceOnBoot ||
-        props_->avd_api < kMinApiNeedingKick) {
-        return;
-    }
-    const auto& hw = props_->hw_config;
-    if (hw.hw_resizable_configs.empty() && !hw.hw_sensor_hinge) {
+    const std::optional<std::string> cmd = GuestMultiDisplayStartCommand(Props());
+    if (!cmd.has_value()) {
         return;
     }
     // The receiver only starts the service if it is not running yet, so
     // repeating this after a snapshot load is harmless. ADB only reports that
     // adbd accepted the command, not the broadcast's result.
-    adb_shell_->Run({"am broadcast --user 0 -a com.android.emulator.multidisplay.START "
-                    "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver"},
-                   adb::AdbShellRunner::kBootRetry, "", [](const absl::Status& s) {
-                       if (s.ok()) {
-                           LOG(INFO) << "Requested the guest MultiDisplayService start via ADB.";
-                       } else {
-                           LOG(WARNING) << "Failed to request the guest MultiDisplayService start "
-                                           "via ADB; display mode switches and virtual displays "
-                                           "will not reach the guest: "
-                                        << s;
-                       }
-                   });
+    adb_shell_->Run({*cmd}, adb::AdbShellRunner::kBootRetry, "", [](const absl::Status& s) {
+        if (s.ok()) {
+            LOG(INFO) << "Requested the guest MultiDisplayService start via ADB.";
+        } else {
+            LOG(WARNING) << "Failed to request the guest MultiDisplayService start "
+                            "via ADB; display mode switches and virtual displays "
+                            "will not reach the guest: "
+                         << s;
+        }
+    });
 }
 
 absl::Status AvdExtendedUniverse::OnPostLoad() {

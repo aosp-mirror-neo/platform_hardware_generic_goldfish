@@ -30,17 +30,21 @@
 #include "gtest/gtest.h"
 
 #include "android/goldfish/fake_hardware_config.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/async/threaded_event_loop.h"
-#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/fake_avd_universe.h"
+#include "goldfish/devices/multidisplay/multidisplay_device.h"
+#include "goldfish/devices/test_connector_registry.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/display/frame.h"
 #include "goldfish/display/test/fake_multi_display.h"
+#include "goldfish/display/virtual_display.h"
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
+#include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "goldfish/sensors/physical_model.h"
 #include "goldfish/system/testing/fake_clocks.h"
 
@@ -703,4 +707,272 @@ TEST_F(DisplayModeAdbTest, NothingIsSentBeforeTheGuestBooted) {
     multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
     EXPECT_TRUE(CommandsAfter(absl::Milliseconds(100)).empty());
     EXPECT_EQ(multi_display_->GetDisplayMode(), 2U);
+}
+
+namespace {
+
+std::string MakeGuestBindPacket(uint32_t display_id, uint32_t cb_handle) {
+    const uint32_t payload_size = 1 + 2 * sizeof(uint32_t);
+    std::string packet(sizeof(uint32_t) + payload_size, '\0');
+    std::memcpy(packet.data(), &payload_size, sizeof(uint32_t));
+    packet[sizeof(uint32_t)] =
+            static_cast<char>(goldfish::devices::multidisplay::MultiDisplayDevice::kCmdBind);
+    std::memcpy(packet.data() + sizeof(uint32_t) + 1, &display_id, sizeof(uint32_t));
+    std::memcpy(packet.data() + sizeof(uint32_t) + 1 + sizeof(uint32_t), &cb_handle,
+                sizeof(uint32_t));
+    return packet;
+}
+
+std::vector<uint8_t> ReadRgbaFromFrame(const goldfish::display::FramePtr& frame) {
+    const Dimensions dims = frame->dimensions();
+    std::vector<uint8_t> out(static_cast<size_t>(dims.width) * dims.height * 4, 0);
+    const ReadRequest req{.rotation = ImageRotation::kRotation0, .output = dims};
+    EXPECT_TRUE(frame->ReadInto(req,
+                                goldfish::display::Rgba8888Target{
+                                    .plane = goldfish::display::Plane{.data = absl::MakeSpan(out)}})
+                        .ok());
+    return out;
+}
+
+}  // namespace
+
+// API <= 36 guests use legacy GoldfishGpu (no virtio-gpu-gfxstream) and only
+// send kCmdBind once per ColorBuffer handle, reusing the same handle on later
+// frames. VirtualDisplay must capture live ColorBuffer pixels without holding
+// the QEMU BQL (never running CaptureSurface on qemu_loop), preserve the last
+// valid frame while GoldfishGpu is quiesced, and send DEFAULT_FLAGS_SINCE_S
+// (including VIRTUAL_DISPLAY_FLAG_PRESENTATION) on the wire when flags == 0.
+TEST(VirtualDisplayApi36Test, CapturesLiveGoldfishGpuFramesOffQemuLoopWithoutRebind) {
+    using ::goldfish::async::LibuvEventLoop;
+    using ::goldfish::async::ThreadedEventLoop;
+    using ::goldfish::devices::TestConnectorRegistry;
+    using ::goldfish::devices::multidisplay::MultiDisplayDevice;
+    using ::goldfish::display::IMultiDisplay;
+    using ::goldfish::display::VirtualDisplay;
+    using ::goldfish::legacy::GetGoldfishGpu;
+    using ::goldfish::legacy::GoldfishGpuConfig;
+    using ::goldfish::legacy::SetRenderLibFactoryForTesting;
+    using ::goldfish::legacy::testing::MockRenderer;
+    using ::goldfish::legacy::testing::MockRenderLib;
+
+    auto renderer = std::make_shared<MockRenderer>();
+    SetRenderLibFactoryForTesting([renderer] { return std::make_unique<MockRenderLib>(renderer); });
+    GoldfishGpuConfig gpu_cfg;
+    gpu_cfg.width = 4;
+    gpu_cfg.height = 4;
+    gpu_cfg.guest_api_level = 36;
+    ASSERT_TRUE(GetGoldfishGpu().Start(gpu_cfg).ok());
+    absl::Cleanup stop_gpu = [] {
+        GetGoldfishGpu().Stop();
+        SetRenderLibFactoryForTesting(nullptr);
+    };
+
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    props->avd_api = 36;
+    props->serial_number = 5554;
+    ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
+
+    auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
+    auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
+    TestConnectorRegistry registry;
+    auto md_device = std::make_shared<MultiDisplayDevice>(main_loop.get(), qemu_loop.get());
+    MultiDisplayDevice::RegisterDevice(md_device, &registry, main_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    avd.SetActiveMultiDisplayDevice(md_device);
+    absl::Cleanup close_md = [&] {
+        absl::Notification closed;
+        main_loop
+                ->Post([&] {
+                    registry.Close();
+                    closed.Notify();
+                })
+                .IgnoreError();
+        closed.WaitForNotification();
+    };
+
+    // Block qemu_loop completely during capture to prove VirtualDisplay never
+    // runs CaptureSurface / ReadColorBuffer on qemu_loop (under the QEMU BQL).
+    absl::Notification unblock_qemu;
+    absl::Notification qemu_blocked;
+    ASSERT_TRUE(qemu_loop
+                        ->Post([&] {
+                            qemu_blocked.Notify();
+                            unblock_qemu.WaitForNotification();
+                        })
+                        .ok());
+    qemu_blocked.WaitForNotification();
+    absl::Cleanup release_qemu = [&] {
+        if (!unblock_qemu.HasBeenNotified()) unblock_qemu.Notify();
+    };
+
+    auto multi_display = IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), nullptr);
+    auto created = multi_display->CreateDisplay(/*display_id=*/1, /*width=*/2, /*height=*/2,
+                                                /*dpi=*/213, /*flags=*/0);
+    ASSERT_TRUE(created.ok());
+    auto display = std::static_pointer_cast<VirtualDisplay>(created->lock());
+    ASSERT_NE(display, nullptr);
+
+    // Host display preserves caller's flags == 0, while wire packet carries PRESENTATION (1 << 1).
+    EXPECT_EQ(display->Flags(), 0U);
+    EXPECT_NE(VirtualDisplay::ResolveGuestFlags(1, 0) & (1U << 1), 0U);
+
+    // Guest binds cb_handle = 366 once and renders frame A.
+    const std::vector<uint8_t> frame_a = {
+        12, 34, 56, 255, 78, 90, 12, 255, 34, 56, 78, 255, 90, 12, 34, 255,
+    };
+    renderer->SetColorBufferForTest(366, frame_a);
+    absl::Notification bound;
+    ASSERT_TRUE(main_loop
+                        ->Post([&] {
+                            md_device->OnReceive(MakeGuestBindPacket(1, 366));
+                            bound.Notify();
+                        })
+                        .ok());
+    bound.WaitForNotification();
+
+    // First screenshot warms up on main_loop (while qemu_loop is blocked!) and reads frame_a.
+    auto fresh_a = display->WaitForFreshFrame(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(fresh_a.ok()) << fresh_a.status();
+    EXPECT_EQ(ReadRgbaFromFrame(*fresh_a), frame_a);
+
+    // Guest renders frame B into the SAME ColorBuffer 366 without sending kCmdBind.
+    const std::vector<uint8_t> frame_b = {
+        201, 102, 53, 255, 44, 155, 66, 255, 77, 88, 199, 255, 10, 220, 30, 255,
+    };
+    renderer->SetColorBufferForTest(366, frame_b);
+    const FrameId seq_before_b = display->CurrentFrameId();
+    display->SimulateGuestFrameUpdate();
+    auto fresh_b = display->WaitForFrame(absl::Now() + absl::Seconds(2), seq_before_b);
+    ASSERT_TRUE(fresh_b.ok()) << fresh_b.status();
+    EXPECT_EQ(ReadRgbaFromFrame(*fresh_b), frame_b);
+
+    // While GoldfishGpu is quiesced for snapshot save, a pump retains frame_b
+    // rather than overwriting it with zeros from MultiDisplayDevice.
+    ASSERT_TRUE(GetGoldfishGpu().Quiesce("snap").ok());
+    const FrameId seq_quiesced = display->CurrentFrameId();
+    display->SimulateGuestFrameUpdate();
+    auto quiesced_frame = display->WaitForFrame(absl::Now() + absl::Seconds(2), seq_quiesced);
+    ASSERT_TRUE(quiesced_frame.ok()) << quiesced_frame.status();
+    EXPECT_EQ(ReadRgbaFromFrame(*quiesced_frame), frame_b);
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+
+    unblock_qemu.Notify();
+    ASSERT_TRUE(multi_display->EraseDisplay(1).ok());
+}
+
+// Snapshot save -> mutate virtual displays -> snapshot load must replace
+// pre-load displays cleanly without sending spurious DEL/ADD packets to the
+// restored guest and while preserving bound ColorBuffer handles.
+TEST(VirtualDisplayApi36Test, SnapshotLoadReplacesPreLoadDisplaysAndPreservesColorBufferCapture) {
+    using ::goldfish::async::LibuvEventLoop;
+    using ::goldfish::async::ThreadedEventLoop;
+    using ::goldfish::devices::TestConnectorRegistry;
+    using ::goldfish::devices::multidisplay::MultiDisplayDevice;
+    using ::goldfish::display::IMultiDisplay;
+    using ::goldfish::legacy::GetGoldfishGpu;
+    using ::goldfish::legacy::GoldfishGpuConfig;
+    using ::goldfish::legacy::SetRenderLibFactoryForTesting;
+    using ::goldfish::legacy::testing::MockRenderer;
+    using ::goldfish::legacy::testing::MockRenderLib;
+
+    auto renderer = std::make_shared<MockRenderer>();
+    SetRenderLibFactoryForTesting([renderer] { return std::make_unique<MockRenderLib>(renderer); });
+    GoldfishGpuConfig gpu_cfg;
+    gpu_cfg.width = 4;
+    gpu_cfg.height = 4;
+    gpu_cfg.guest_api_level = 36;
+    ASSERT_TRUE(GetGoldfishGpu().Start(gpu_cfg).ok());
+    absl::Cleanup stop_gpu = [] {
+        GetGoldfishGpu().Stop();
+        SetRenderLibFactoryForTesting(nullptr);
+    };
+
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    props->avd_api = 36;
+    props->serial_number = 5554;
+    ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
+
+    auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
+    auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
+    TestConnectorRegistry registry;
+    auto md_device = std::make_shared<MultiDisplayDevice>(main_loop.get(), qemu_loop.get());
+    MultiDisplayDevice::RegisterDevice(md_device, &registry, main_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    md_device->OnConnect();
+    avd.SetActiveMultiDisplayDevice(md_device);
+    absl::Cleanup close_md = [&] {
+        absl::Notification closed;
+        main_loop
+                ->Post([&] {
+                    registry.Close();
+                    closed.Notify();
+                })
+                .IgnoreError();
+        closed.WaitForNotification();
+    };
+
+    auto multi_display = IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), nullptr);
+    ASSERT_TRUE(multi_display->CreateDisplay(1, 2, 2, 213, 0).ok());
+    ASSERT_TRUE(multi_display->CreateDisplay(2, 4, 2, 320, 2).ok());
+
+    absl::Notification bound;
+    ASSERT_TRUE(main_loop
+                        ->Post([&] {
+                            md_device->OnReceive(MakeGuestBindPacket(1, 366));
+                            md_device->OnReceive(MakeGuestBindPacket(2, 380));
+                            bound.Notify();
+                        })
+                        .ok());
+    bound.WaitForNotification();
+
+    // Save both MultiDisplayImpl and MultiDisplayDevice state.
+    goldfish::archive::DequeArchive md_archive;
+    ASSERT_TRUE(multi_display->Save(md_archive).ok());
+    goldfish::archive::DequeArchive dev_archive;
+    ASSERT_TRUE(md_device->SaveToSnapshot(dev_archive));
+
+    // Mutate displays after save: replace display 1 with 8x8, remove display 2, add display 3.
+    ASSERT_TRUE(multi_display->EraseDisplay(1).ok());
+    ASSERT_TRUE(multi_display->EraseDisplay(2).ok());
+    ASSERT_TRUE(multi_display->CreateDisplay(1, 8, 8, 160, 0).ok());
+    ASSERT_TRUE(multi_display->CreateDisplay(3, 6, 6, 160, 0).ok());
+
+    absl::Notification flushed;
+    ASSERT_TRUE(main_loop->Post([&] { flushed.Notify(); }).ok());
+    flushed.WaitForNotification();
+    registry.HalSocket()->storage.clear();
+
+    // Restore snapshot: MultiDisplayImpl::Load + MultiDisplayDevice::LoadFromSnapshot.
+    ASSERT_TRUE(md_device->LoadFromSnapshot(dev_archive));
+    md_device->OnRestore();
+    ASSERT_TRUE(multi_display->Load(md_archive).ok());
+
+    absl::Notification post_load_flushed;
+    ASSERT_TRUE(main_loop->Post([&] { post_load_flushed.Notify(); }).ok());
+    post_load_flushed.WaitForNotification();
+
+    // No spurious kCmdDel / kCmdAdd packets sent to the restored guest.
+    EXPECT_TRUE(registry.HalSocket()->storage.empty());
+
+    // Topology matches the saved snapshot (display 1 = 2x2, display 2 = 4x2, display 3 gone).
+    EXPECT_FALSE(multi_display->GetDisplay(3).ok());
+    auto d1_res = multi_display->GetDisplay(1);
+    ASSERT_TRUE(d1_res.ok());
+    auto d1 = d1_res->lock();
+    ASSERT_NE(d1, nullptr);
+    EXPECT_EQ(d1->GetDimensions(), (Dimensions{2, 2}));
+    auto d2_res = multi_display->GetDisplay(2);
+    ASSERT_TRUE(d2_res.ok());
+    ASSERT_NE(d2_res->lock(), nullptr);
+    EXPECT_EQ(d2_res->lock()->GetDimensions(), (Dimensions{4, 2}));
+
+    // Restored display 1 still knows cb_handle 366 and captures post-restore frames live!
+    const std::vector<uint8_t> post_restore_pixels = {
+        0x5A, 0x6B, 0x7C, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+        0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF,
+    };
+    renderer->SetColorBufferForTest(366, post_restore_pixels);
+    auto restored_frame = d1->WaitForFreshFrame(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(restored_frame.ok()) << restored_frame.status();
+    EXPECT_EQ(ReadRgbaFromFrame(*restored_frame), post_restore_pixels);
 }

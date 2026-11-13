@@ -152,6 +152,21 @@ class IGoldfishGpu {
     virtual void DestroyProcessContext(uint64_t puid) = 0;
     virtual void ColorBufferRef(uint32_t handle) = 0;
     virtual void ColorBufferLastRef(uint32_t handle) = 0;
+    // Reads the RGBA8888 pixels of a guest ColorBuffer (`handle`) into
+    // `rgba_pixels` (`pixels_size` must be >= `width * height * 4`).
+    // Returns:
+    //   - `OK` on success;
+    //   - `INVALID_ARGUMENT` when `handle == 0`, dimensions are 0 / out of
+    //     range, or `rgba_pixels` / `pixels_size` cannot hold the frame;
+    //   - `FAILED_PRECONDITION` when GoldfishGpu has not been started (e.g.
+    //     API 37+ virtio-gpu guests) or the renderer exposes no readback ops;
+    //   - `UNAVAILABLE` when GoldfishGpu is started but currently quiesced or
+    //     restoring a snapshot.
+    // Must never be called while holding the QEMU BQL: gfxstream's
+    // `FrameBuffer::readColorBuffer` acquires `FrameBuffer::Impl::m_lock`,
+    // whereas gfxstream render threads acquire `m_lock` before the BQL.
+    virtual absl::Status ReadColorBuffer(uint32_t handle, uint32_t width, uint32_t height,
+                                         void* rgba_pixels, size_t pixels_size) = 0;
     // Resizable AVDs: display 0's modes (`hw.resizable.configs`) and the active
     // one. Cached before Start() so the renderer is preconfigured for every mode,
     // forwarded immediately while running, and re-applied after a snapshot load.

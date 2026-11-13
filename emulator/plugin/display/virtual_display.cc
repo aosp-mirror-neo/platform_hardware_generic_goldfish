@@ -26,6 +26,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
+#include "android/goldfish/device_type.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/display/abstract_multi_display.h"
@@ -34,6 +35,7 @@
 #include "goldfish/display/frame_source.h"
 #include "goldfish/display/input_handler.h"
 #include "goldfish/display/legacy_surface_source.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 
 // clang-format off
 // IWYU pragma: begin_keep
@@ -52,7 +54,7 @@ namespace goldfish::display {
 
 absl::StatusOr<std::shared_ptr<VirtualDisplay>> VirtualDisplay::Create(
         EventLoop* loop, EventLoop* qloop, uint8_t id, uint32_t width, uint32_t height,
-        uint32_t dpi, uint32_t flags) {
+        uint32_t dpi, uint32_t flags, bool notify_guest) {
     if (id == 0 || id >= IMultiDisplay::kMaxDisplays) {
         return absl::InvalidArgumentError(
                 absl::StrCat("Invalid virtual display id: ", static_cast<int>(id), " (expected 1..",
@@ -76,15 +78,55 @@ absl::StatusOr<std::shared_ptr<VirtualDisplay>> VirtualDisplay::Create(
     }
     VLOG(1) << "display id " << static_cast<int>(head) << " vhid " << device_info.vhid;
     return std::make_shared<VirtualDisplay>(Private(), loop, qloop, id, width, height, dpi, flags,
-                                            device_info.vhid);
+                                            device_info.vhid, notify_guest);
+}
+
+uint32_t VirtualDisplay::ResolveGuestFlags(uint8_t id, uint32_t flags) {
+    if (flags != 0) {
+        return flags;
+    }
+    const auto* avd = avd::GetNullableAvd();
+    if (avd == nullptr) {
+        return 0;
+    }
+    // Android DisplayManager.VIRTUAL_DISPLAY_FLAG_* bitmask constants.
+    constexpr uint32_t kFlagPublic = 1U << 0;
+    constexpr uint32_t kFlagPresentation = 1U << 1;
+    constexpr uint32_t kFlagOwnContentOnly = 1U << 3;
+    constexpr uint32_t kFlagSupportsTouch = 1U << 6;
+    constexpr uint32_t kFlagRotatesWithContent = 1U << 7;
+    constexpr uint32_t kFlagDestroyContentOnRemoval = 1U << 8;
+    constexpr uint32_t kFlagShouldShowSystemDecorations = 1U << 9;
+    constexpr uint32_t kFlagTrusted = 1U << 10;
+
+    if (avd->Props().avd_type == ::android::goldfish::DeviceType::kAndroidAuto) {
+        constexpr uint32_t kDefaultFlagsAutoCluster = kFlagOwnContentOnly | kFlagTrusted |
+                                                      kFlagSupportsTouch |
+                                                      kFlagDestroyContentOnRemoval;
+        constexpr uint32_t kDefaultFlagsAuto =
+                kFlagPublic | kFlagOwnContentOnly | kFlagRotatesWithContent | kFlagTrusted |
+                kFlagSupportsTouch | kFlagShouldShowSystemDecorations |
+                kFlagDestroyContentOnRemoval;
+        return id == 1 ? kDefaultFlagsAutoCluster : kDefaultFlagsAuto;
+    }
+    if (avd->Props().avd_api >= 31) {
+        // Starting from Android 12 (API 31, b/227218392), VIRTUAL_DISPLAY_FLAG_PRESENTATION
+        // is required for CTS Presentation API support on secondary displays.
+        return kFlagPublic | kFlagPresentation | kFlagOwnContentOnly | kFlagSupportsTouch |
+               kFlagRotatesWithContent | kFlagShouldShowSystemDecorations | kFlagTrusted;
+    }
+    return 0;
 }
 
 VirtualDisplay::VirtualDisplay(Private, EventLoop* loop, EventLoop* qloop, uint8_t id,
                                uint32_t width, uint32_t height, uint32_t dpi, uint32_t flags,
-                               ::VirtIOInputHID* vhid)
+                               ::VirtIOInputHID* vhid, bool notify_guest)
         : IDisplay(loop, id, width, height, dpi, flags)
-        , frame_producer_(
-                  std::make_shared<FrameProducer>(qloop != nullptr ? qloop : loop, frames()))
+        // Run FrameProducer pumps on `loop` (never holding the QEMU BQL):
+        // CaptureSurface does not touch QEMU/QOM, and legacy GoldfishGpu's
+        // ReadColorBuffer acquires FrameBuffer::Impl::m_lock, which ranks above
+        // the BQL.
+        , frame_producer_(std::make_shared<FrameProducer>(loop != nullptr ? loop : qloop, frames()))
         , legacy_(LegacySurfaceSource::Create(
                   frame_producer_,
                   LegacySurfaceSource::Hooks{.capture =
@@ -99,17 +141,19 @@ VirtualDisplay::VirtualDisplay(Private, EventLoop* loop, EventLoop* qloop, uint8
     legacy_->Resize({.width = width, .height = height});
 
     // Initialize our dummy framebuffer with a solid color (e.g., White RGBA)
-    // In reality, this memory would be mapped to a virtio-gpu guest buffer.
+    // until a guest ColorBuffer is bound.
     const size_t buffer_size = static_cast<size_t>(width) * height * 4;
     {
         const absl::MutexLock lock(&buffer_lock_);
         frame_buffer_.resize(buffer_size, 0xFF);
     }
-    auto* avd = avd::GetNullableAvd();
-    if (auto device = avd ? avd->GetActiveMultiDisplayDevice() : nullptr) {
-        device->SendAddDisplay(id, width, height, dpi, flags);
-    } else {
-        LOG(WARNING) << "Dropped multidisplay message: Guest not connected.";
+    if (notify_guest) {
+        auto* avd = avd::GetNullableAvd();
+        if (auto device = avd ? avd->GetActiveMultiDisplayDevice() : nullptr) {
+            device->SendAddDisplay(id, width, height, dpi, ResolveGuestFlags(id, flags));
+        } else {
+            LOG(WARNING) << "Dropped multidisplay message: Guest not connected.";
+        }
     }
     SimulateGuestFrameUpdate();
     if (loop != nullptr) {
@@ -132,6 +176,12 @@ void VirtualDisplay::Disconnect() {
         } else {
             LOG(WARNING) << "Dropped multidisplay message: Guest not connected.";
         }
+    }
+}
+
+void VirtualDisplay::DisconnectHostOnly() {
+    if (!disconnected_.exchange(true, std::memory_order_acq_rel)) {
+        poll_timer_.reset();
     }
 }
 
@@ -190,7 +240,18 @@ IFrameSource::Start VirtualDisplay::CaptureSurface(LegacySurfaceSource& source) 
     auto device = avd ? avd->GetActiveMultiDisplayDevice() : nullptr;
     const uint32_t cb_handle = device ? device->GetDisplayColorBuffer(this->Id()) : 0;
     if (cb_handle > 0) {
-        device->ReadDisplayColorBuffer(cb_handle, frame_buffer_.data());
+        // Legacy GoldfishGpu (API <= 36) owns the gfxstream Renderer directly
+        // and the guest only sends kCmdBind when the ColorBuffer handle changes,
+        // so read live pixels directly from GoldfishGpu when it is started.
+        // On API 37+ (virtio-gpu-gfxstream), GoldfishGpu is not started
+        // (FAILED_PRECONDITION), so fall back to MultiDisplayDevice's buffer.
+        // While GoldfishGpu is quiesced for a snapshot (UNAVAILABLE), retain
+        // `frame_buffer_`'s last valid frame.
+        const absl::Status gpu_status = ::goldfish::legacy::GetGoldfishGpu().ReadColorBuffer(
+                cb_handle, dims.width, dims.height, frame_buffer_.data(), frame_buffer_.size());
+        if (absl::IsFailedPrecondition(gpu_status)) {
+            device->ReadDisplayColorBuffer(cb_handle, frame_buffer_.data());
+        }
     }
     return source.CaptureFrom(SurfaceSource{
         .data = frame_buffer_.data(),

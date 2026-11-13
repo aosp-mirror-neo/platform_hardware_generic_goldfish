@@ -81,6 +81,7 @@ void UniverseBuildComplete() {
     u->test_tools_connector_registry.Listen(5002);
     // `avdend` is realized after the display devices, so console 0 exists.
     u->InstallKeyboard();
+    u->CreateConfiguredSecondaryDisplays();
 }
 
 namespace {

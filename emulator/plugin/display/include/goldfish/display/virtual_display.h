@@ -49,9 +49,12 @@ class VirtualDisplay : public IDisplay {
     static absl::StatusOr<std::shared_ptr<VirtualDisplay>> Create(EventLoop* loop, EventLoop* qloop,
                                                                   uint8_t id, uint32_t width,
                                                                   uint32_t height, uint32_t dpi,
-                                                                  uint32_t flags);
+                                                                  uint32_t flags,
+                                                                  bool notify_guest = true);
+    static uint32_t ResolveGuestFlags(uint8_t id, uint32_t flags);
     VirtualDisplay(Private, EventLoop* loop, EventLoop* qloop, uint8_t id, uint32_t width,
-                   uint32_t height, uint32_t dpi, uint32_t flags, ::VirtIOInputHID* vhid);
+                   uint32_t height, uint32_t dpi, uint32_t flags, ::VirtIOInputHID* vhid,
+                   bool notify_guest = true);
 
     ~VirtualDisplay() override;
 
@@ -64,6 +67,9 @@ class VirtualDisplay : public IDisplay {
     uint64_t InputActiveGeneration() const override;
 
     void Disconnect() override;
+    // Stops host polling without sending kCmdDel to the guest (used when
+    // replacing pre-load host VirtualDisplays during snapshot restore).
+    void DisconnectHostOnly();
 
     void SimulateGuestFrameUpdate();
 

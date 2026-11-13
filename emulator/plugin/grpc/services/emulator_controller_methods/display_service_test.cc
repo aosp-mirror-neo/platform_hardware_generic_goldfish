@@ -1236,4 +1236,76 @@ TEST_F(DisplayServiceTest, ResizableDisplayConfigsForwardToGoldfishGpuAndMultiDi
     EXPECT_EQ(mode_reply.value(), FOLDABLE);
 }
 
+TEST_F(DisplayServiceTest, SetDisplayConfigurationsRejectsInvalidConfigsWithoutMutatingExisting) {
+    // Fixture starts with display 0 (640x480) and display 1 (100x50). Add display 2 (720x1280).
+    {
+        DisplayConfigurations setup_req;
+        auto* d2 = setup_req.add_displays();
+        d2->set_display(2);
+        d2->set_width(720);
+        d2->set_height(1280);
+        d2->set_dpi(213);
+        DisplayConfigurations setup_reply;
+        auto ctx = getContextWithTimeout();
+        ASSERT_GRPC_STATUS(mStub->setDisplayConfigurations(ctx.get(), setup_req, &setup_reply));
+        ASSERT_EQ(setup_reply.displays_size(), 2);  // primary 0 + secondary 2
+    }
+
+    // 1. Out-of-range dimensions (> kMaxDisplayDimension) must fail with INVALID_ARGUMENT
+    //    and leave display 2 untouched.
+    {
+        DisplayConfigurations bad_dims;
+        auto* d = bad_dims.add_displays();
+        d->set_display(1);
+        d->set_width(99720);
+        d->set_height(991280);
+        d->set_dpi(213);
+        DisplayConfigurations reply;
+        auto ctx = getContextWithTimeout();
+        Status st = mStub->setDisplayConfigurations(ctx.get(), bad_dims, &reply);
+        EXPECT_EQ(st.error_code(), StatusCode::INVALID_ARGUMENT);
+    }
+
+    // 2. Out-of-range display ID (>= kMaxDisplays) must fail with INVALID_ARGUMENT.
+    {
+        DisplayConfigurations bad_id;
+        auto* d = bad_id.add_displays();
+        d->set_display(IMultiDisplay::kMaxDisplays);
+        d->set_width(720);
+        d->set_height(1280);
+        d->set_dpi(213);
+        DisplayConfigurations reply;
+        auto ctx = getContextWithTimeout();
+        Status st = mStub->setDisplayConfigurations(ctx.get(), bad_id, &reply);
+        EXPECT_EQ(st.error_code(), StatusCode::INVALID_ARGUMENT);
+    }
+
+    // 3. Too many user-configurable secondary displays (> 3) must fail with INVALID_ARGUMENT.
+    {
+        DisplayConfigurations too_many;
+        for (uint32_t id = 1; id <= 4; ++id) {
+            auto* d = too_many.add_displays();
+            d->set_display(id);
+            d->set_width(720);
+            d->set_height(1280);
+            d->set_dpi(213);
+        }
+        DisplayConfigurations reply;
+        auto ctx = getContextWithTimeout();
+        Status st = mStub->setDisplayConfigurations(ctx.get(), too_many, &reply);
+        EXPECT_EQ(st.error_code(), StatusCode::INVALID_ARGUMENT);
+    }
+
+    // Existing display 2 (720x1280) must still be intact after all rejected requests.
+    Empty get_req;
+    DisplayConfigurations current;
+    auto get_ctx = getContextWithTimeout();
+    ASSERT_GRPC_STATUS(mStub->getDisplayConfigurations(get_ctx.get(), get_req, &current));
+    ASSERT_EQ(current.displays_size(), 2);
+    EXPECT_EQ(current.displays(1).display(), 2U);
+    EXPECT_EQ(current.displays(1).width(), 720U);
+    EXPECT_EQ(current.displays(1).height(), 1280U);
+    EXPECT_EQ(current.displays(1).dpi(), 213U);
+}
+
 }  // namespace android::emulation::control

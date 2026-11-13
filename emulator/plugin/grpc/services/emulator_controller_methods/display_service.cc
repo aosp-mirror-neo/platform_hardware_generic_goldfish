@@ -627,13 +627,14 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
     return Status::OK;
 }
 
-Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDisplay,
+Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multi_display,
                                                     DisplayConfigurations* reply) {
-    for (uint32_t i = 0; i < multiDisplay.kMaxDisplays; ++i) {
-        auto screen = multiDisplay.GetDisplay(i);
+    constexpr int kMaxUserConfigurableDisplays = 3;
+    for (uint32_t i = 0; i < multi_display.kMaxDisplays; ++i) {
+        auto screen = multi_display.GetDisplay(i);
         if (screen.ok()) {
             if (auto display = screen->lock()) {
-                if (!multiDisplay.IsActive(i)) continue;
+                if (!multi_display.IsActive(i)) continue;
                 auto cfg = reply->add_displays();
                 auto dims = display->GetDimensions();
                 cfg->set_width(dims.width);
@@ -645,9 +646,8 @@ Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDi
         }
     }
 
-    // TODO(jansene): Where should these really come from?
-    reply->set_maxdisplays(multiDisplay.kMaxDisplays);
-    reply->set_userconfigurable(3);
+    reply->set_maxdisplays(multi_display.kMaxDisplays);
+    reply->set_userconfigurable(kMaxUserConfigurableDisplays);
 
     return Status::OK;
 }
@@ -655,6 +655,15 @@ Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDi
 Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
                                                     const DisplayConfigurations* request,
                                                     DisplayConfigurations* reply) {
+    constexpr int kMaxUserConfigurableDisplays = 3;
+    if (request->displays_size() > kMaxUserConfigurableDisplays) {
+        return Status(
+                grpc::StatusCode::INVALID_ARGUMENT,
+                absl::StrCat("Too many secondary displays requested (", request->displays_size(),
+                             "); at most ", kMaxUserConfigurableDisplays,
+                             " user-configurable secondary displays are supported."));
+    }
+
     std::unordered_set<uint32_t> requested_ids;
     // Validation
     for (int i = 0; i < request->displays_size(); ++i) {
@@ -665,9 +674,18 @@ Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
                           "Display ID 0 (primary) cannot be modified.");
         }
-        if (disp.width() == 0 || disp.height() == 0) {
+        if (id >= IMultiDisplay::kMaxDisplays) {
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          "Display width and height must be greater than 0.");
+                          absl::StrCat("Display ID ", id, " is out of range [1, ",
+                                       IMultiDisplay::kMaxDisplays - 1, "]."));
+        }
+        if (disp.width() == 0 || disp.height() == 0 ||
+            disp.width() > IMultiDisplay::kMaxDisplayDimension ||
+            disp.height() > IMultiDisplay::kMaxDisplayDimension) {
+            return Status(grpc::StatusCode::INVALID_ARGUMENT,
+                          absl::StrCat("Display dimensions ", disp.width(), "x", disp.height(),
+                                       " are out of range [1, ",
+                                       IMultiDisplay::kMaxDisplayDimension, "]."));
         }
         if (!requested_ids.insert(id).second) {
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
@@ -723,8 +741,11 @@ Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
         }
 
         if (need_create) {
-            mMultiDisplay.CreateDisplay(id, disp.width(), disp.height(), disp.dpi(), disp.flags())
-                    .IgnoreError();
+            auto created = mMultiDisplay.CreateDisplay(id, disp.width(), disp.height(), disp.dpi(),
+                                                       disp.flags());
+            if (!created.ok()) {
+                return AbslStatusToGrpcStatus(created.status());
+            }
         }
     }
 

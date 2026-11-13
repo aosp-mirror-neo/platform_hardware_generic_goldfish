@@ -1269,4 +1269,54 @@ TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
     EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096);
 }
 
+TEST_F(AvdTest, MultiDisplayCliOptionPopulatesAndOverridesSecondaryDisplays) {
+    fs::path avd_dir = CreateTestAvd("md_cli_avd", "android-36", 36);
+    WriteToFile(avd_dir / "config.ini",
+                "target=android-36\nimage.sysdir.1=sysimg\n"
+                "hw.display1.width=640\nhw.display1.height=480\nhw.display1.density=160\n"
+                "hw.display2.width=800\nhw.display2.height=600\nhw.display2.density=240\n");
+
+    std::string md_arg = "1,720,1280,320,0,3,1024,768,213,4";
+    opts_.multidisplay = md_arg.data();
+    ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("md_cli_avd"));
+    const HardwareConfig& hw = avd->Hw();
+    EXPECT_EQ(hw.hw_display1_width, 720);
+    EXPECT_EQ(hw.hw_display1_height, 1280);
+    EXPECT_EQ(hw.hw_display1_density, 320);
+    EXPECT_EQ(hw.hw_display1_flag, 0);
+    // Display 2 was not in -multidisplay, so it is cleared when -multidisplay is passed.
+    EXPECT_EQ(hw.hw_display2_width, 0);
+    EXPECT_EQ(hw.hw_display2_height, 0);
+    EXPECT_EQ(hw.hw_display2_density, 0);
+    EXPECT_EQ(hw.hw_display3_width, 1024);
+    EXPECT_EQ(hw.hw_display3_height, 768);
+    EXPECT_EQ(hw.hw_display3_density, 213);
+    EXPECT_EQ(hw.hw_display3_flag, 4);
+}
+
+TEST_F(AvdTest, MultiDisplayCliOptionRejectsMalformedSpecs) {
+    CreateTestAvd("md_bad_avd", "android-36", 36);
+
+    std::string too_few = "1,720,1280,320";
+    opts_.multidisplay = too_few.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string bad_id = "4,720,1280,320,0";
+    opts_.multidisplay = bad_id.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string bad_dim = "1,99720,1280,320,0";
+    opts_.multidisplay = bad_dim.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string dup_id = "1,720,1280,320,0,1,800,600,240,0";
+    opts_.multidisplay = dup_id.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         ::testing::HasSubstr("Duplicate -multidisplay display id 1")));
+}
+
 }  // namespace android::goldfish::avd

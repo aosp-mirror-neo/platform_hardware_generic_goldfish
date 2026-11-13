@@ -288,24 +288,31 @@ class MultiDisplayImpl : public IMultiDisplay {
                     num_virtual, kMaxDisplays - 1));
         }
 
+        struct SavedVirtualDisplay {
+            uint32_t id = 0;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t dpi = 0;
+            uint32_t flags = 0;
+        };
+        std::vector<SavedVirtualDisplay> saved_virtual;
+        saved_virtual.reserve(num_virtual);
         for (uint32_t i = 0; i < num_virtual; ++i) {
-            uint32_t id, width, height, dpi, flags;
-            RETURN_IF_ERROR(ReadValue(reader, id, width, height, dpi, flags));
-            if (id == 0 || id >= kMaxDisplays || width == 0 || height == 0 ||
-                width > kMaxDisplayDimension || height > kMaxDisplayDimension) {
+            SavedVirtualDisplay entry;
+            RETURN_IF_ERROR(
+                    ReadValue(reader, entry.id, entry.width, entry.height, entry.dpi, entry.flags));
+            if (entry.id == 0 || entry.id >= kMaxDisplays || entry.width == 0 ||
+                entry.height == 0 || entry.width > kMaxDisplayDimension ||
+                entry.height > kMaxDisplayDimension) {
                 return absl::InvalidArgumentError(absl::StrFormat(
                         "Failed to load multi-display snapshot: virtual display entry %u has "
                         "out-of-range id=%u or dimensions=%ux%u (expected id in [1, %u] and "
                         "dimensions in [1, %u]). Verify that the snapshot is not corrupted or "
                         "cold-boot the AVD.",
-                        i, id, width, height, kMaxDisplays - 1, kMaxDisplayDimension));
+                        i, entry.id, entry.width, entry.height, kMaxDisplays - 1,
+                        kMaxDisplayDimension));
             }
-
-            auto disp = CreateDisplay(id, width, height, dpi, flags);
-            if (!disp.ok()) {
-                LOG(WARNING) << "Failed to recreate virtual display " << id << " (" << width << "x"
-                             << height << ", dpi=" << dpi << ") from snapshot: " << disp.status();
-            }
+            saved_virtual.push_back(entry);
         }
 
         uint32_t num_active_states = 0;
@@ -318,9 +325,11 @@ class MultiDisplayImpl : public IMultiDisplay {
                     num_active_states, kMaxDisplays));
         }
 
+        std::vector<std::pair<uint32_t, bool>> saved_active_states;
+        saved_active_states.reserve(num_active_states);
         for (uint32_t i = 0; i < num_active_states; ++i) {
-            uint32_t id;
-            bool active;
+            uint32_t id = 0;
+            bool active = false;
             RETURN_IF_ERROR(ReadValue(reader, id, active));
             if (id >= kMaxDisplays) {
                 return absl::InvalidArgumentError(absl::StrFormat(
@@ -329,18 +338,83 @@ class MultiDisplayImpl : public IMultiDisplay {
                         "is not corrupted or cold-boot the AVD.",
                         i, id, kMaxDisplays - 1));
             }
-
-            const absl::MutexLock lock(display_access_);
-            active_states_[id] = active;
+            saved_active_states.emplace_back(id, active);
         }
 
         bool res_f = false;
         uint32_t res_m = 0;
         RETURN_IF_ERROR(ReadValue(reader, res_f, res_m));
 
+        VirtualDisplayMap removed_virtual;
+        std::vector<SharedVirtualDisplayImpl> restored_displays;
+        restored_displays.reserve(saved_virtual.size());
+        std::vector<devices::multidisplay::MultiDisplayDevice::RestoredDisplay> device_restored;
+        device_restored.reserve(saved_virtual.size());
         {
             const absl::MutexLock lock(display_access_);
+            removed_virtual = std::move(virtual_displays_);
+            virtual_displays_.clear();
+            for (auto it = active_states_.begin(); it != active_states_.end();) {
+                if (qemu_displays_.find(it->first) == qemu_displays_.end()) {
+                    it = active_states_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            for (const SavedVirtualDisplay& entry : saved_virtual) {
+                auto disp = VirtualDisplay::Create(
+                        loop_, qemu_loop_, static_cast<uint8_t>(entry.id), entry.width,
+                        entry.height, entry.dpi, entry.flags, /*notify_guest=*/false);
+                if (!disp.ok()) {
+                    LOG(WARNING) << "Failed to recreate virtual display " << entry.id << " ("
+                                 << entry.width << "x" << entry.height << ", dpi=" << entry.dpi
+                                 << ") from snapshot: " << disp.status();
+                    continue;
+                }
+                virtual_displays_.emplace(entry.id, *disp);
+                active_states_[entry.id] = true;
+                restored_displays.push_back(*std::move(disp));
+                device_restored.push_back({
+                    .display_id = entry.id,
+                    .width = entry.width,
+                    .height = entry.height,
+                    .dpi = entry.dpi,
+                    .flag = VirtualDisplay::ResolveGuestFlags(static_cast<uint8_t>(entry.id),
+                                                              entry.flags),
+                });
+            }
+
+            for (const auto& [id, active] : saved_active_states) {
+                active_states_[id] = active;
+            }
             display_mode_ = res_m;
+        }
+
+        if (auto* avd = avd::GetNullableAvd()) {
+            if (auto device = avd->GetActiveMultiDisplayDevice()) {
+                device->SyncRestoredDisplays(device_restored);
+            }
+        }
+
+        // Tear down pre-load virtual displays without sending kCmdDel to the
+        // restored guest. EventLoopDispatcher queues FireEvent onto `loop_` in
+        // FIFO order without capturing `this`, so posting Remove() first keeps
+        // ordering (Remove -> DeletedEvent -> AddedEvent) without UAF on `this`.
+        for (auto& [old_id, old_display] : removed_virtual) {
+            old_display->DisconnectHostOnly();
+            if (loop_ != nullptr && !loop_->IsOnLoopThread()) {
+                loop_->Post([old_display = std::move(old_display)] {
+                         old_display->Remove();
+                     }).IgnoreError();
+            } else {
+                old_display->Remove();
+            }
+            FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{old_id}});
+        }
+        for (const auto& restored : restored_displays) {
+            SyncDisplayRotation(*restored);
+            FireEvent(DisplayEvent{DisplayEvent::AddedEvent{restored}});
         }
 
         SetFolded(res_f);
@@ -633,15 +707,14 @@ class MultiDisplayImpl : public IMultiDisplay {
     }
 
     void NotifyDisplayRemoved(SharedDisplay display, DisplayId display_id) {
-        auto notify = [this, display = std::move(display), display_id]() {
-            display->Remove();
-            FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{display_id}});
-        };
         if (loop_ != nullptr && !loop_->IsOnLoopThread()) {
-            loop_->Post(std::move(notify)).IgnoreError();
+            loop_->Post([display = std::move(display)] { display->Remove(); }).IgnoreError();
         } else {
-            notify();
+            display->Remove();
         }
+        // LoopBoundCallbackSource::FireEvent copies weak listeners immediately
+        // and posts onto `loop_` (FIFO after Remove() above) without capturing `this`.
+        FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{display_id}});
     }
 
     EventLoop* const qemu_loop_;

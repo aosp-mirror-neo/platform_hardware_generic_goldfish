@@ -27,6 +27,11 @@ constexpr int kMinSupportedApiLevel = 24;
 // goldfish-events ("qwerty2", ACPI GFSH0002) SysBus device.
 constexpr int kVirtioInputMinApiLevel = 29;
 
+// Minimum Android API level whose system image ships MultiDisplayService
+// (com.android.emulator.multidisplay) and enables MultiDisplay in
+// advancedFeatures.ini.
+constexpr int kMinMultiDisplayApiLevel = 30;
+
 // Minimum Android API level where adb keys are delivered through bootconfig.
 constexpr int kAdbKeysInBootconfigApiLevel = 31;
 

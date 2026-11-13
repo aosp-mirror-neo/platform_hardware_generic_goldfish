@@ -77,6 +77,14 @@ struct AvdExtendedUniverse : public AvdUniverse {
      */
     void InstallKeyboard();
 
+    /**
+     * @brief Creates any secondary displays (1..3) configured via
+     *        `hw.display1..3.*` in `config.ini` or `-multidisplay`.
+     *
+     * Call once QEMU has created all `virtio-input-android` devices.
+     */
+    void CreateConfiguredSecondaryDisplays();
+
     void OnPreSave() override;
     absl::Status OnSave(archive::IWriter&) const override;
     void OnPreLoad() override;
@@ -121,8 +129,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     // applies display mode switches and virtual displays) on the
     // com.android.emulator.multidisplay.START broadcast; API 37+ also starts it
     // on BOOT_COMPLETED. Sends that broadcast over ADB when the guest reports
-    // boot complete (also re-fired after a snapshot load) on a resizable or
-    // foldable AVD.
+    // boot complete (also re-fired after a snapshot load).
     void StartGuestMultiDisplayService();
 
     template <typename State>

@@ -85,7 +85,7 @@ struct AvdUniverse : public snapshottable::Snapshottable {
     void SetActiveMultiDisplayDevice(
             std::shared_ptr<devices::multidisplay::MultiDisplayDevice> device)
             ABSL_LOCKS_EXCLUDED(device_mutex_);
-    std::shared_ptr<devices::multidisplay::MultiDisplayDevice> GetActiveMultiDisplayDevice()
+    std::shared_ptr<devices::multidisplay::MultiDisplayDevice> GetActiveMultiDisplayDevice() const
             ABSL_LOCKS_EXCLUDED(device_mutex_);
 
     void SetNetsimEndpoint(std::string_view endpoint) ABSL_LOCKS_EXCLUDED(device_mutex_);

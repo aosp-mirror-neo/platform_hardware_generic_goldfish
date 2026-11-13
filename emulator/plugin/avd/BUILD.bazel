@@ -14,6 +14,19 @@ cc_library(
 )
 
 cc_library(
+    name = "multidisplay_config",
+    srcs = ["multidisplay_config.cc"],
+    hdrs = ["include/goldfish/avd/multidisplay_config.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":avd_properties",
+        "//emulator/launcher:constants",
+        "//emulator/libs/hardware_config:device_type",
+    ],
+)
+
+cc_library(
     name = "avd_universe",
     srcs = ["avd_universe.cc"],
     hdrs = ["include/goldfish/avd/avd_universe.h"],
@@ -50,6 +63,7 @@ cc_library(
         ":global_event_loop",
         ":gralloc_impl",
         ":hw_config_snapshot_props",
+        ":multidisplay_config",
         ":vcpu_event_loop",
         "//emulator/crashreport:crash_reporter",
         "//emulator/launcher:constants",
@@ -189,6 +203,7 @@ cc_test(
     srcs = ["fake_avd_universe_test.cc"],
     deps = [
         ":fake_avd_universe",
+        ":multidisplay_config",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/test:googletest_main",
         # QOM stubs (qemu_stubs.c) for the gralloc_impl.so that :avd_universe
