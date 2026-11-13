@@ -12,6 +12,6 @@ Decodes compact binary breadcrumb ring buffers (`RawCircularLog` in `@goldfish//
   - `BreadcrumbProcessor` — Extracts and renders breadcrumb streams from minidumps using `@goldfish//emulator/crashreport/tool/breadcrumbs/core` and `@goldfish//emulator/crashreport/tool/breadcrumbs/renderer`.
 - **`gen_breadcrumb_metadata.py`** (`:gen_breadcrumb_metadata`, `:generate_breadcrumb_metadata`, `:breadcrumb_metadata`):
   - Build-time code generator that hashes gRPC service descriptors (`:breadcrumb_service_protos`) into `breadcrumb_metadata.h` and `breadcrumb_metadata.cc`.
-- **Producers in Emulator Plugins (PII Gated by `CONFIG_TRACE_GOLDFISH`)**:
-  - **gRPC Breadcrumbs (`@goldfish//emulator/plugin/grpc/interceptors:breadcrumb_interceptor`)**: `BreadcrumbInterceptor` (`emulator/plugin/grpc/interceptors/breadcrumb_interceptor.cc`, tested in `:interceptors_test`) records RPC lifecycle metadata and gates raw protobuf payload capture behind `CONFIG_TRACE_GOLDFISH` (`kDefaultCaptureGrpcPayload`).
+- **Producers in Emulator Plugins**:
+  - **gRPC Breadcrumbs (`@goldfish//emulator/plugin/grpc/interceptors:breadcrumb_interceptor`)**: `BreadcrumbInterceptor` (`emulator/plugin/grpc/interceptors/breadcrumb_interceptor.cc`, tested in `:interceptors_test`) records RPC lifecycle metadata (method CRC32, phase, status code, and serialized message byte size) without capturing raw protobuf payloads.
   - **ADB-Vsock Breadcrumbs (`@goldfish//emulator/plugin/adb-vsock/logger:logger`)**: `AdbMessageLogger`, `AdbLogger`, and `AdbBreadcrumbTracker` (`emulator/plugin/adb-vsock/logger/adb_message_logger.cc` and `adb_breadcrumb_tracker.cc`, tested in `:logger_unittests`) sniff ADB vsock traffic and gate `AdbBreadcrumbTracker` instantiation behind `CONFIG_TRACE_GOLDFISH`.

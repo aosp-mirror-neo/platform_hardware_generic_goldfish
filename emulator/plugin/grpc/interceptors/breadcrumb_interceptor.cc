@@ -48,22 +48,6 @@ using grpc::experimental::ServerRpcInfo;
 
 namespace {
 
-/**
- * @brief Maximum size of a gRPC payload to capture in the circular buffer.
- *
- * We use 256 bytes as a threshold to selectively capture high-signal
- * control messages while filtering out heavy data streams.
- *
- * MESSAGE SIZES:
- * - High-Signal (<100B): MouseEvent, KeyboardEvent, GpsState, BatteryState.
- *   These are discrete user actions/state changes and are fully captured.
- * - Contextual (100B-1KB): TouchEvent (multi-finger), EmulatorStatus.
- *   These are truncated or skipped to prevent buffer exhaustion.
- * - Heavy Data (>1KB): Image (pixels), AudioPacket, LogMessage, ClipData.
- *   These are never captured as they would wrap the 8KB buffer instantly.
- */
-constexpr uint32_t kMaxCapturedPayloadSize = 256;
-
 uint32_t GetMethodCrc(const char* method) {
     if (!method) return 0;
     return static_cast<uint32_t>(
@@ -112,20 +96,11 @@ void LogEvent(const Breadcrumb& event) {
     }
 }
 
-void SetMessageDetail(Breadcrumb& event, const ::google::protobuf::Message* msg,
-                      bool capture_payload) {
+void SetMessageDetail(Breadcrumb& event, const ::google::protobuf::Message* msg) {
     if (!msg) return;
-    auto size = static_cast<uint32_t>(msg->ByteSizeLong());
-    auto* grpc_payload = event.mutable_grpc();
-
-    if (capture_payload && size <= kMaxCapturedPayloadSize) {
-        if (msg->SerializeToString(grpc_payload->mutable_payload())) {
-            return;
-        }
-        grpc_payload->clear_payload();
-    }
-
-    grpc_payload->set_msg_size(size);
+    // Record only serialized byte size; never serialize raw request/response
+    // payloads into Crashpad annotations.
+    event.mutable_grpc()->set_msg_size(static_cast<uint32_t>(msg->ByteSizeLong()));
 }
 
 Breadcrumb MakeGrpcBreadcrumb(uint64_t call_id, uint32_t method_hash, Breadcrumb::Phase phase,
@@ -148,18 +123,16 @@ goldfish::proto_data_store::RawCircularLog* BreadcrumbInterceptor::GetLogForTest
     return android::crashreport::GetBreadcrumbLog(android::crashreport::BreadcrumbType::kGrpc);
 }
 
-BreadcrumbInterceptor::BreadcrumbInterceptor(const ClientRpcInfo* info, bool capture_payload)
+BreadcrumbInterceptor::BreadcrumbInterceptor(const ClientRpcInfo* info)
         : call_id_(android::crashreport::AllocateGlobalFlowId())
-        , method_hash_(info ? GetMethodCrc(info->method()) : 0)
-        , capture_payload_(capture_payload) {
+        , method_hash_(info ? GetMethodCrc(info->method()) : 0) {
     LogEvent(MakeGrpcBreadcrumb(call_id_, method_hash_, Breadcrumb::FLOW_BEGIN,
                                 android::control::breadcrumbs::GrpcPayload::START));
 }
 
-BreadcrumbInterceptor::BreadcrumbInterceptor(const ServerRpcInfo* info, bool capture_payload)
+BreadcrumbInterceptor::BreadcrumbInterceptor(const ServerRpcInfo* info)
         : call_id_(android::crashreport::AllocateGlobalFlowId())
-        , method_hash_(info ? GetMethodCrc(info->method()) : 0)
-        , capture_payload_(capture_payload) {
+        , method_hash_(info ? GetMethodCrc(info->method()) : 0) {
     LogEvent(MakeGrpcBreadcrumb(call_id_, method_hash_, Breadcrumb::FLOW_BEGIN,
                                 android::control::breadcrumbs::GrpcPayload::START));
 }
@@ -201,18 +174,14 @@ void BreadcrumbInterceptor::Intercept(InterceptorBatchMethods* methods) {
         case InterceptionHookPoints::PRE_SEND_MESSAGE:
             grpc_payload->set_grpc_phase(
                     android::control::breadcrumbs::GrpcPayload::PRE_SEND_MESSAGE);
-            SetMessageDetail(
-                    event,
-                    static_cast<const ::google::protobuf::Message*>(methods->GetSendMessage()),
-                    capture_payload_);
+            SetMessageDetail(event, static_cast<const ::google::protobuf::Message*>(
+                                            methods->GetSendMessage()));
             break;
         case InterceptionHookPoints::POST_RECV_MESSAGE:
             grpc_payload->set_grpc_phase(
                     android::control::breadcrumbs::GrpcPayload::POST_RECV_MESSAGE);
-            SetMessageDetail(
-                    event,
-                    static_cast<const ::google::protobuf::Message*>(methods->GetRecvMessage()),
-                    capture_payload_);
+            SetMessageDetail(event, static_cast<const ::google::protobuf::Message*>(
+                                            methods->GetRecvMessage()));
             break;
         case InterceptionHookPoints::PRE_RECV_MESSAGE:
             grpc_payload->set_grpc_phase(
@@ -244,21 +213,18 @@ void BreadcrumbInterceptor::Intercept(InterceptorBatchMethods* methods) {
     methods->Proceed();
 }
 
-BreadcrumbInterceptorFactory::BreadcrumbInterceptorFactory(bool capture_payload)
-        : capture_payload_(capture_payload) {}
-
 grpc::experimental::Interceptor* BreadcrumbInterceptorFactory::CreateServerInterceptor(
         ServerRpcInfo* info) {
     // See https://grpc.io/docs/guides/interceptors for details on how interceptors
     // are managed. The gRPC engine will take ownership of this pointer.
-    return new BreadcrumbInterceptor(info, capture_payload_);
+    return new BreadcrumbInterceptor(info);
 }
 
 grpc::experimental::Interceptor* BreadcrumbInterceptorFactory::CreateClientInterceptor(
         ClientRpcInfo* info) {
     // See https://grpc.io/docs/guides/interceptors for details on how interceptors
     // are managed. The gRPC engine will take ownership of this pointer.
-    return new BreadcrumbInterceptor(info, capture_payload_);
+    return new BreadcrumbInterceptor(info);
 }
 
 }  // namespace android::control::interceptor

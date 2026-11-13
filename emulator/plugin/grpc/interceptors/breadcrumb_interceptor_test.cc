@@ -188,8 +188,9 @@ TEST_F(BreadcrumbInterceptorTest, LogsStartOnCreation) {
               android::control::breadcrumbs::GrpcPayload::END_OF_CALL);
 }
 
-TEST_F(BreadcrumbInterceptorTest, HandlesLargePayloadsByDroppingDetail) {
-    auto factory = std::make_unique<BreadcrumbInterceptorFactory>(/*capture_payload=*/true);
+TEST_F(BreadcrumbInterceptorTest, RecordsMessageSizeWithoutSerializingPayloads) {
+    const size_t start_index = GetAllCrumbs().size();
+    auto factory = std::make_unique<BreadcrumbInterceptorFactory>();
     auto interceptor = std::unique_ptr<grpc::experimental::Interceptor>(
             factory->CreateClientInterceptor(nullptr));
 
@@ -202,7 +203,6 @@ TEST_F(BreadcrumbInterceptorTest, HandlesLargePayloadsByDroppingDetail) {
             .WillRepeatedly(::testing::Return(false));
     EXPECT_CALL(methods, Proceed());
 
-    // Use EmulatorStatus and fill it with garbage to exceed 200 bytes.
     android::emulation::control::EmulatorStatus large_status;
     large_status.set_version(std::string(300, 'A'));
     EXPECT_CALL(methods, GetSendMessage()).WillOnce(::testing::Return(&large_status));
@@ -212,18 +212,20 @@ TEST_F(BreadcrumbInterceptorTest, HandlesLargePayloadsByDroppingDetail) {
     auto crumbs = GetAllCrumbs();
 
     bool found_large = false;
-    for (const auto& c : crumbs) {
+    for (size_t i = start_index; i < crumbs.size(); ++i) {
+        const auto& c = crumbs[i];
         if (c.phase() == Breadcrumb::FLOW_STEP && c.has_grpc() &&
             c.grpc().grpc_phase() == android::control::breadcrumbs::GrpcPayload::PRE_SEND_MESSAGE &&
             c.grpc().msg_size() > 200) {
-            EXPECT_FALSE(c.grpc().has_payload());  // Payload should be dropped as it's too big
+            EXPECT_FALSE(c.grpc().has_payload());
             found_large = true;
         }
     }
     EXPECT_TRUE(found_large);
 }
 
-TEST_F(BreadcrumbInterceptorTest, DefaultConfigurationBehavior) {
+TEST_F(BreadcrumbInterceptorTest, NeverSerializesSmallOrSensitivePayloads) {
+    const size_t start_index = GetAllCrumbs().size();
     auto factory = std::make_unique<BreadcrumbInterceptorFactory>();
     auto interceptor = std::unique_ptr<grpc::experimental::Interceptor>(
             factory->CreateServerInterceptor(nullptr));
@@ -235,47 +237,7 @@ TEST_F(BreadcrumbInterceptorTest, DefaultConfigurationBehavior) {
     EXPECT_CALL(methods, QueryInterceptionHookPoint(::testing::Ne(
                                  grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE)))
             .WillRepeatedly(::testing::Return(false));
-    EXPECT_CALL(methods, Proceed());
-
-    android::emulation::control::BatteryState battery_state;
-    battery_state.set_chargelevel(80);
-    EXPECT_CALL(methods, GetRecvMessage()).WillOnce(::testing::Return(&battery_state));
-
-    interceptor->Intercept(&methods);
-
-    auto crumbs = GetAllCrumbs();
-
-    bool found = false;
-    for (const auto& c : crumbs) {
-        if (c.phase() == Breadcrumb::FLOW_STEP && c.has_grpc() &&
-            c.grpc().grpc_phase() ==
-                    android::control::breadcrumbs::GrpcPayload::POST_RECV_MESSAGE) {
-#if defined(CONFIG_TRACE_GOLDFISH)
-            EXPECT_TRUE(c.grpc().has_payload());
-#else
-            EXPECT_FALSE(c.grpc().has_payload());
-            EXPECT_GT(c.grpc().msg_size(), 0);
-#endif
-            found = true;
-        }
-    }
-    EXPECT_TRUE(found);
-}
-
-TEST_F(BreadcrumbInterceptorTest, ExplicitDisableDropsAllPayloads) {
-    const size_t start_index = GetAllCrumbs().size();
-    auto factory = std::make_unique<BreadcrumbInterceptorFactory>(/*capture_payload=*/false);
-    auto interceptor = std::unique_ptr<grpc::experimental::Interceptor>(
-            factory->CreateServerInterceptor(nullptr));
-
-    MockInterceptorBatchMethods methods;
-    EXPECT_CALL(methods, QueryInterceptionHookPoint(
-                                 grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE))
-            .WillRepeatedly(::testing::Return(true));
-    EXPECT_CALL(methods, QueryInterceptionHookPoint(::testing::Ne(
-                                 grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE)))
-            .WillRepeatedly(::testing::Return(false));
-    EXPECT_CALL(methods, Proceed()).Times(2);
+    EXPECT_CALL(methods, Proceed()).Times(3);
 
     android::emulation::control::BatteryState battery_state;
     battery_state.set_chargelevel(80);
@@ -283,62 +245,30 @@ TEST_F(BreadcrumbInterceptorTest, ExplicitDisableDropsAllPayloads) {
     interceptor->Intercept(&methods);
 
     android::emulation::control::KeyboardEvent key_event;
-    key_event.set_key("SecretPassword");
+    key_event.set_key("SecretPassword_パスワード");
     EXPECT_CALL(methods, GetRecvMessage()).WillOnce(::testing::Return(&key_event));
     interceptor->Intercept(&methods);
 
+    android::emulation::control::GpsState gps_state;
+    gps_state.set_latitude(37.4220);
+    gps_state.set_longitude(-122.0841);
+    EXPECT_CALL(methods, GetRecvMessage()).WillOnce(::testing::Return(&gps_state));
+    interceptor->Intercept(&methods);
+
     auto crumbs = GetAllCrumbs();
-    int dropped_count = 0;
+    int recorded_count = 0;
     for (size_t i = start_index; i < crumbs.size(); ++i) {
         const auto& c = crumbs[i];
         if (c.phase() == Breadcrumb::FLOW_STEP && c.has_grpc() &&
             c.grpc().grpc_phase() ==
                     android::control::breadcrumbs::GrpcPayload::POST_RECV_MESSAGE) {
             EXPECT_FALSE(c.grpc().has_payload());
-            EXPECT_GT(c.grpc().msg_size(), 0);
-            dropped_count++;
+            EXPECT_TRUE(c.grpc().payload().empty());
+            EXPECT_GT(c.grpc().msg_size(), 0U);
+            recorded_count++;
         }
     }
-    EXPECT_EQ(dropped_count, 2);
-}
-
-TEST_F(BreadcrumbInterceptorTest, ExplicitEnableCapturesAllPayloads) {
-    const size_t start_index = GetAllCrumbs().size();
-    auto factory = std::make_unique<BreadcrumbInterceptorFactory>(/*capture_payload=*/true);
-    auto interceptor = std::unique_ptr<grpc::experimental::Interceptor>(
-            factory->CreateServerInterceptor(nullptr));
-
-    MockInterceptorBatchMethods methods;
-    EXPECT_CALL(methods, QueryInterceptionHookPoint(
-                                 grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE))
-            .WillRepeatedly(::testing::Return(true));
-    EXPECT_CALL(methods, QueryInterceptionHookPoint(::testing::Ne(
-                                 grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE)))
-            .WillRepeatedly(::testing::Return(false));
-    EXPECT_CALL(methods, Proceed()).Times(2);
-
-    android::emulation::control::BatteryState battery_state;
-    battery_state.set_chargelevel(80);
-    EXPECT_CALL(methods, GetRecvMessage()).WillOnce(::testing::Return(&battery_state));
-    interceptor->Intercept(&methods);
-
-    android::emulation::control::KeyboardEvent key_event;
-    key_event.set_key("A");
-    EXPECT_CALL(methods, GetRecvMessage()).WillOnce(::testing::Return(&key_event));
-    interceptor->Intercept(&methods);
-
-    auto crumbs = GetAllCrumbs();
-    int captured_count = 0;
-    for (size_t i = start_index; i < crumbs.size(); ++i) {
-        const auto& c = crumbs[i];
-        if (c.phase() == Breadcrumb::FLOW_STEP && c.has_grpc() &&
-            c.grpc().grpc_phase() ==
-                    android::control::breadcrumbs::GrpcPayload::POST_RECV_MESSAGE) {
-            EXPECT_TRUE(c.grpc().has_payload());
-            captured_count++;
-        }
-    }
-    EXPECT_EQ(captured_count, 2);
+    EXPECT_EQ(recorded_count, 3);
 }
 
 TEST_F(BreadcrumbInterceptorTest, VerifiedCircularBufferWrap) {

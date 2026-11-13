@@ -27,24 +27,19 @@ using grpc::experimental::Interceptor;
 using grpc::experimental::InterceptorBatchMethods;
 using grpc::experimental::ServerRpcInfo;
 
-#if defined(CONFIG_TRACE_GOLDFISH)
-inline constexpr bool kDefaultCaptureGrpcPayload = true;
-#else
-inline constexpr bool kDefaultCaptureGrpcPayload = false;
-#endif
-
 /**
  * @brief Intercepts gRPC calls to record structured diagnostic breadcrumbs.
  *
  * BreadcrumbInterceptor captures the lifecycle of an RPC (Start, Finish,
- * Message exchange, etc.) and stores it as structured binary Protobuf
- * in a circular buffer. This buffer is backed by a Crashpad Annotation,
- * ensuring it is preserved in minidumps.
+ * Message size, Status) and stores it as structured binary Protobuf
+ * in a circular buffer backed by a Crashpad Annotation. Raw protobuf payloads
+ * are never serialized into crash annotations to avoid capturing user input or
+ * host PII.
  */
 class BreadcrumbInterceptor : public grpc::experimental::Interceptor {
   public:
-    explicit BreadcrumbInterceptor(const ClientRpcInfo* info, bool capture_payload);
-    explicit BreadcrumbInterceptor(const ServerRpcInfo* info, bool capture_payload);
+    explicit BreadcrumbInterceptor(const ClientRpcInfo* info);
+    explicit BreadcrumbInterceptor(const ServerRpcInfo* info);
     ~BreadcrumbInterceptor() override;
 
     void Intercept(InterceptorBatchMethods* methods) override;
@@ -54,7 +49,6 @@ class BreadcrumbInterceptor : public grpc::experimental::Interceptor {
   private:
     android::crashreport::FlowId call_id_;
     uint32_t method_hash_;
-    bool capture_payload_;
 };
 
 /**
@@ -63,13 +57,10 @@ class BreadcrumbInterceptor : public grpc::experimental::Interceptor {
 class BreadcrumbInterceptorFactory : public grpc::experimental::ServerInterceptorFactoryInterface,
                                      public grpc::experimental::ClientInterceptorFactoryInterface {
   public:
-    explicit BreadcrumbInterceptorFactory(bool capture_payload = kDefaultCaptureGrpcPayload);
+    BreadcrumbInterceptorFactory() = default;
     ~BreadcrumbInterceptorFactory() override = default;
     Interceptor* CreateServerInterceptor(ServerRpcInfo* info) override;
     Interceptor* CreateClientInterceptor(ClientRpcInfo* info) override;
-
-  private:
-    bool capture_payload_;
 };
 
 }  // namespace android::control::interceptor
