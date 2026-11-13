@@ -448,6 +448,22 @@ TEST(PcmPullPipelineTest, ScaleGuestPcmBufferScalesAndClampsInPlace) {
     EXPECT_FLOAT_EQ(f32_samples[1], 0.0F);
     EXPECT_FLOAT_EQ(f32_samples[2], 1.0F);
     EXPECT_FLOAT_EQ(f32_samples[3], -1.0F);
+
+    // Big-endian S32, U32, and F32 scaling.
+    std::array<uint8_t, 4> s32_be = {0x40, 0x00, 0x01, 0x20};
+    ScaleGuestPcmBuffer(GuestPcmFormat::kS32, /*big_endian=*/true, 0.5F, s32_be.data(),
+                        s32_be.size());
+    EXPECT_EQ(s32_be, (std::array<uint8_t, 4>{0x20, 0x00, 0x00, 0x90}));
+
+    std::array<uint8_t, 4> u32_be = {0xC0, 0x00, 0x01, 0x20};
+    ScaleGuestPcmBuffer(GuestPcmFormat::kU32, /*big_endian=*/true, 0.5F, u32_be.data(),
+                        u32_be.size());
+    EXPECT_EQ(u32_be, (std::array<uint8_t, 4>{0xA0, 0x00, 0x00, 0x90}));
+
+    std::array<uint8_t, 4> f32_be = {0x3E, 0x80, 0x00, 0x00};  // +0.25F in big-endian IEEE-754.
+    ScaleGuestPcmBuffer(GuestPcmFormat::kF32, /*big_endian=*/true, 2.0F, f32_be.data(),
+                        f32_be.size());
+    EXPECT_EQ(f32_be, (std::array<uint8_t, 4>{0x3F, 0x00, 0x00, 0x00}));  // +0.5F in big-endian.
 }
 
 // Returns a source that fills every requested frame with @p value and counts the frames.

@@ -69,21 +69,73 @@ uint32_t EncodeF32(float sample) {
     return std::bit_cast<uint32_t>(ClampFloat(sample, -1.0F, 1.0F));
 }
 
-template <typename Word>
-void WriteSampleWord(Word raw, bool swap_endian, uint8_t* dst) {
-    if constexpr (sizeof(Word) > 1) {
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
+uint8_t ScaleS8(uint8_t raw, float gain) {
+    const float decoded = static_cast<float>(std::bit_cast<int8_t>(raw)) * (1.0F / 128.0F);
+    return EncodeS8(decoded * gain);
+}
+
+uint8_t ScaleU8(uint8_t raw, float gain) {
+    return static_cast<uint8_t>(ScaleS8(static_cast<uint8_t>(raw ^ 0x80U), gain) ^ 0x80U);
+}
+
+uint16_t ScaleS16(uint16_t raw, float gain) {
+    const float decoded = static_cast<float>(std::bit_cast<int16_t>(raw)) * (1.0F / 32768.0F);
+    return EncodeS16(decoded * gain);
+}
+
+uint16_t ScaleU16(uint16_t raw, float gain) {
+    return static_cast<uint16_t>(ScaleS16(static_cast<uint16_t>(raw ^ 0x8000U), gain) ^ 0x8000U);
+}
+
+uint32_t ScaleS32(uint32_t raw, float gain) {
+    const auto scaled = std::llround(static_cast<double>(std::bit_cast<int32_t>(raw)) *
+                                     static_cast<double>(gain));
+    const auto s = static_cast<int32_t>(std::clamp(scaled, -2147483648LL, 2147483647LL));
+    return std::bit_cast<uint32_t>(s);
+}
+
+uint32_t ScaleU32(uint32_t raw, float gain) {
+    return ScaleS32(raw ^ 0x80000000U, gain) ^ 0x80000000U;
+}
+
+uint32_t ScaleF32(uint32_t raw, float gain) {
+    const float f = std::bit_cast<float>(raw);
+    const float decoded = std::isnan(f) ? 0.0F : f;
+    return EncodeF32(decoded * gain);
+}
+
+template <typename Word, bool kSwapEndian>
+Word ReadSampleWord(const uint8_t* src) {
+    Word raw = 0;
+    std::memcpy(&raw, src, sizeof(Word));
+    if constexpr (sizeof(Word) > 1 && kSwapEndian) {
+        raw = std::byteswap(raw);
+    }
+    return raw;
+}
+
+template <typename Word, bool kSwapEndian>
+void WriteSampleWord(Word raw, uint8_t* dst) {
+    if constexpr (sizeof(Word) > 1 && kSwapEndian) {
+        raw = std::byteswap(raw);
     }
     std::memcpy(dst, &raw, sizeof(Word));
+}
+
+template <typename Word>
+void WriteSampleWord(Word raw, bool swap_endian, uint8_t* dst) {
+    if (swap_endian) {
+        WriteSampleWord<Word, true>(raw, dst);
+    } else {
+        WriteSampleWord<Word, false>(raw, dst);
+    }
 }
 
 template <bool kSwapEndian, auto kEncodeSample>
 void EncodeSamplesLoop(const float* samples, size_t sample_count, uint8_t* dst) {
     using Word = decltype(kEncodeSample(0.0F));
     for (size_t i = 0; i < sample_count; ++i) {
-        WriteSampleWord<Word>(kEncodeSample(samples[i]), kSwapEndian, dst + i * sizeof(Word));
+        WriteSampleWord<Word, kSwapEndian>(kEncodeSample(samples[i]), dst + i * sizeof(Word));
     }
 }
 
@@ -94,6 +146,25 @@ void DispatchEndianSamplesLoop(bool swap_endian, const float* samples, size_t sa
         EncodeSamplesLoop<true, kEncodeSample>(samples, sample_count, dst);
     } else {
         EncodeSamplesLoop<false, kEncodeSample>(samples, sample_count, dst);
+    }
+}
+
+template <bool kSwapEndian, auto kScaleSample>
+void ScaleSamplesLoop(uint8_t* bytes, size_t sample_count, float gain) {
+    using Word = decltype(kScaleSample({}, 0.0F));
+    for (size_t i = 0; i < sample_count; ++i) {
+        uint8_t* sample_ptr = bytes + i * sizeof(Word);
+        const Word raw = ReadSampleWord<Word, kSwapEndian>(sample_ptr);
+        WriteSampleWord<Word, kSwapEndian>(kScaleSample(raw, gain), sample_ptr);
+    }
+}
+
+template <auto kScaleSample>
+void DispatchEndianScaleLoop(bool swap_endian, uint8_t* bytes, size_t sample_count, float gain) {
+    if (swap_endian) {
+        ScaleSamplesLoop<true, kScaleSample>(bytes, sample_count, gain);
+    } else {
+        ScaleSamplesLoop<false, kScaleSample>(bytes, sample_count, gain);
     }
 }
 
@@ -216,80 +287,31 @@ void ScaleGuestPcmBuffer(GuestPcmFormat format, bool big_endian, float gain, voi
     }
 
     auto* bytes = static_cast<uint8_t*>(buffer);
-    const size_t bps = BytesPerGuestSample(format);
-    const size_t sample_count = byte_count / bps;
+    const size_t sample_count = byte_count / BytesPerGuestSample(format);
     const bool swap_endian = big_endian != (std::endian::native == std::endian::big);
 
-    for (size_t i = 0; i < sample_count; ++i) {
-        uint8_t* sample_ptr = bytes + i * bps;
-        float decoded = 0.0F;
-        switch (format) {
-        case GuestPcmFormat::kS8: {
-            int8_t s = 0;
-            std::memcpy(&s, sample_ptr, sizeof(s));
-            decoded = static_cast<float>(s) * (1.0F / 128.0F);
-            break;
-        }
-        case GuestPcmFormat::kU8: {
-            decoded = static_cast<float>(static_cast<int>(*sample_ptr) - 128) * (1.0F / 128.0F);
-            break;
-        }
-        case GuestPcmFormat::kS16: {
-            uint16_t raw = 0;
-            std::memcpy(&raw, sample_ptr, sizeof(raw));
-            if (swap_endian) {
-                raw = std::byteswap(raw);
-            }
-            decoded = static_cast<float>(std::bit_cast<int16_t>(raw)) * (1.0F / 32768.0F);
-            break;
-        }
-        case GuestPcmFormat::kU16: {
-            uint16_t raw = 0;
-            std::memcpy(&raw, sample_ptr, sizeof(raw));
-            if (swap_endian) {
-                raw = std::byteswap(raw);
-            }
-            decoded = static_cast<float>(static_cast<int32_t>(raw) - 32768) * (1.0F / 32768.0F);
-            break;
-        }
-        case GuestPcmFormat::kS32: {
-            uint32_t raw = 0;
-            std::memcpy(&raw, sample_ptr, sizeof(raw));
-            if (swap_endian) {
-                raw = std::byteswap(raw);
-            }
-            const auto scaled = std::llround(static_cast<double>(std::bit_cast<int32_t>(raw)) *
-                                             static_cast<double>(gain));
-            const auto s = static_cast<int32_t>(std::clamp(scaled, -2147483648LL, 2147483647LL));
-            WriteSampleWord(std::bit_cast<uint32_t>(s), swap_endian, sample_ptr);
-            continue;
-        }
-        case GuestPcmFormat::kU32: {
-            uint32_t raw = 0;
-            std::memcpy(&raw, sample_ptr, sizeof(raw));
-            if (swap_endian) {
-                raw = std::byteswap(raw);
-            }
-            const auto centered = static_cast<int64_t>(raw) - 2147483648LL;
-            const auto scaled =
-                    std::llround(static_cast<double>(centered) * static_cast<double>(gain)) +
-                    2147483648LL;
-            const auto u = static_cast<uint32_t>(std::clamp(scaled, 0LL, 4294967295LL));
-            WriteSampleWord(u, swap_endian, sample_ptr);
-            continue;
-        }
-        case GuestPcmFormat::kF32: {
-            uint32_t raw = 0;
-            std::memcpy(&raw, sample_ptr, sizeof(raw));
-            if (swap_endian) {
-                raw = std::byteswap(raw);
-            }
-            const float f = std::bit_cast<float>(raw);
-            decoded = std::isnan(f) ? 0.0F : f;
-            break;
-        }
-        }
-        EncodeGuestSample(format, swap_endian, decoded * gain, sample_ptr);
+    switch (format) {
+    case GuestPcmFormat::kS8:
+        ScaleSamplesLoop<false, ScaleS8>(bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kU8:
+        ScaleSamplesLoop<false, ScaleU8>(bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kS16:
+        DispatchEndianScaleLoop<ScaleS16>(swap_endian, bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kU16:
+        DispatchEndianScaleLoop<ScaleU16>(swap_endian, bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kS32:
+        DispatchEndianScaleLoop<ScaleS32>(swap_endian, bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kU32:
+        DispatchEndianScaleLoop<ScaleU32>(swap_endian, bytes, sample_count, gain);
+        return;
+    case GuestPcmFormat::kF32:
+        DispatchEndianScaleLoop<ScaleF32>(swap_endian, bytes, sample_count, gain);
+        return;
     }
 }
 
