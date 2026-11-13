@@ -55,8 +55,12 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         }
     }
 
-    ::goldfish::gpu::GpuSelection gpu_selection = inputs.select_gpu_fn(
-            inputs.avd, inputs.opts, inputs.feature_flags, std::move(inputs.host_gpus));
+    ::goldfish::gpu::GpuSelection gpu_selection =
+            inputs.select_gpu_fn
+                    ? inputs.select_gpu_fn(inputs.avd, inputs.opts, inputs.feature_flags,
+                                           std::move(inputs.host_gpus))
+                    : ::goldfish::gpu::SelectGpu(inputs.avd, inputs.opts, inputs.feature_flags,
+                                                 std::move(inputs.host_gpus));
     ::goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, inputs.feature_flags);
 
     const std::vector<CompatibilityIssue> compat_issues = EvaluateAvdCompatibility({
@@ -64,6 +68,7 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         .opts = inputs.opts,
         .feature_flags = inputs.feature_flags,
         .selected_renderer = gpu_selection.emu_renderer,
+        .active_host_gpu = gpu_selection.probed_host_gpu,
         .host = inputs.host_probes,
     });
     if (const absl::Status compat_status =

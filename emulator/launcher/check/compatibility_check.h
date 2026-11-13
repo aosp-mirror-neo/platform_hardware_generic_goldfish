@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,6 +25,8 @@
 #include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
+#include "emulator/launcher/gpu_info.h"
+#include "emulator/launcher/gpu_selection.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 
@@ -36,6 +39,8 @@ enum class CompatibilitySeverity : uint8_t {
 };
 
 struct HostEnvironmentProbes {
+    bool is_apple_silicon = ::goldfish::gpu::DefaultIsAppleSilicon();
+
     static HostEnvironmentProbes Default();
 };
 
@@ -44,6 +49,7 @@ struct CompatibilityContext {
     const AndroidOptions& opts;
     const FeatureFlags& feature_flags;
     std::string selected_renderer;
+    std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> active_host_gpu;
     HostEnvironmentProbes host = HostEnvironmentProbes::Default();
 };
 

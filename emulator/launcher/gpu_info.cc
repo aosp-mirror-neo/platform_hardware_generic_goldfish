@@ -256,6 +256,45 @@ std::vector<VulkanGpuDeviceInfo> ProbeVulkanGpuDevices(const std::filesystem::pa
                            (queue_family.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
                 });
 
+        const std::vector<VkExtensionProperties> dev_exts =
+                instance_dispatch->enumerateDeviceExtensionProperties(dev, nullptr);
+        auto has_ext = [&dev_exts](std::string_view target) {
+            return std::ranges::any_of(dev_exts, [target](const VkExtensionProperties& ext) {
+                return BoundedCStrView(ext.extensionName) == target;
+            });
+        };
+
+#if defined(_WIN32)
+        constexpr std::string_view kPlatformExternalMemoryExt = "VK_KHR_external_memory_win32";
+#elif defined(__APPLE__)
+        constexpr std::string_view kPlatformExternalMemoryExt = "VK_EXT_external_memory_metal";
+#else
+        constexpr std::string_view kPlatformExternalMemoryExt = "VK_KHR_external_memory_fd";
+#endif
+        probed.has_external_memory = has_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) &&
+                                     has_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) &&
+                                     has_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                                     has_ext(kPlatformExternalMemoryExt);
+        probed.has_swapchain = has_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+
+        if (has_ext(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) ||
+            probed.properties.apiVersion >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_features = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+                .pNext = nullptr,
+                .samplerYcbcrConversion = VK_FALSE,
+            };
+            VkPhysicalDeviceFeatures2 features2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &ycbcr_features,
+                .features = {},
+            };
+            if (instance_dispatch->getPhysicalDeviceFeatures2(dev, &features2)) {
+                probed.has_sampler_ycbcr_conversion =
+                        (ycbcr_features.samplerYcbcrConversion == VK_TRUE);
+            }
+        }
+
         probed_devices.push_back(probed);
     }
     return probed_devices;

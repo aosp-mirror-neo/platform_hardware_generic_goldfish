@@ -74,6 +74,74 @@ TEST_F(GpuInfoTest, ProbesPhysicalDevicesWithNonAsciiDirectoryPath) {
     EXPECT_FALSE(devices[1].has_graphics_queue_family);
 }
 
+TEST_F(GpuInfoTest, ProbesExtensionAndYcbcrCapabilities) {
+    ::android::base::TestTempDir temp_dir("gpu_info_probe_caps");
+    ASSERT_OK_AND_ASSIGN(const std::filesystem::path vulkan_libdir,
+                         CreateFakeVulkanLibDir(temp_dir.Path()));
+
+#if defined(_WIN32)
+    constexpr const char* kPlatformExt = "VK_KHR_external_memory_win32";
+#elif defined(__APPLE__)
+    constexpr const char* kPlatformExt = "VK_EXT_external_memory_metal";
+#else
+    constexpr const char* kPlatformExt = "VK_KHR_external_memory_fd";
+#endif
+
+    FakePhysicalDevice capable_dev = MakeFakePhysicalDevice(
+            "NVIDIA GeForce RTX 4080", 0x10de, 0x2704, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            VK_MAKE_API_VERSION(0, 1, 3, 250), 1, 17179869184ULL, true);
+    capable_dev.device_extensions = {
+        VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
+        VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+        kPlatformExt,
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+    };
+    capable_dev.sampler_ycbcr_conversion = true;
+
+    FakePhysicalDevice limited_dev = MakeFakePhysicalDevice(
+            "Legacy Integrated GPU", 0x8086, 0x0412, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+            VK_MAKE_API_VERSION(0, 1, 1, 0), 1, 2147483648ULL, true);
+    limited_dev.device_extensions = {
+        VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+    };
+    limited_dev.sampler_ycbcr_conversion = false;
+
+    // Vulkan 1.1+ promoted YCbCr conversion to core without requiring the KHR extension string.
+    FakePhysicalDevice promoted_vk11_dev = MakeFakePhysicalDevice(
+            "Vulkan 1.1 Core YCbCr GPU", 0x1002, 0x73bf, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            VK_MAKE_API_VERSION(0, 1, 1, 0), 1, 8589934592ULL, true);
+    promoted_vk11_dev.sampler_ycbcr_conversion = true;
+
+    FakePhysicalDevice vk10_no_ext_dev = MakeFakePhysicalDevice(
+            "Vulkan 1.0 Without KHR Ext GPU", 0x1002, 0x67df, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            VK_MAKE_API_VERSION(0, 1, 0, 0), 1, 4294967296ULL, true);
+    vk10_no_ext_dev.sampler_ycbcr_conversion = true;
+
+    auto loader = std::make_shared<FakeVulkanLoader>(std::vector<FakePhysicalDevice>{
+        capable_dev,
+        limited_dev,
+        promoted_vk11_dev,
+        vk10_no_ext_dev,
+    });
+    SetVulkanLoaderForTesting(loader);
+
+    const auto probed = ProbeVulkanGpuDevices(vulkan_libdir, GetHostVulkanIcd());
+    ASSERT_EQ(probed.size(), 4U);
+
+    EXPECT_TRUE(probed[0].has_external_memory);
+    EXPECT_TRUE(probed[0].has_swapchain);
+    EXPECT_TRUE(probed[0].has_sampler_ycbcr_conversion);
+
+    EXPECT_FALSE(probed[1].has_external_memory);
+    EXPECT_FALSE(probed[1].has_swapchain);
+    EXPECT_FALSE(probed[1].has_sampler_ycbcr_conversion);
+
+    EXPECT_TRUE(probed[2].has_sampler_ycbcr_conversion);
+    EXPECT_FALSE(probed[3].has_sampler_ycbcr_conversion);
+}
+
 TEST_F(GpuInfoTest, RestoresVulkanEnvVarsAfterProbing) {
     ::android::base::TestTempDir temp_dir("gpu_info_env_guard");
     ASSERT_OK_AND_ASSIGN(const std::filesystem::path vulkan_libdir,

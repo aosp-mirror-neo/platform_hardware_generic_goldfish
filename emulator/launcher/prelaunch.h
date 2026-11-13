@@ -56,7 +56,7 @@ struct PrelaunchInputs {
     HostEnvironmentProbes host_probes = HostEnvironmentProbes::Default();
     AvdLockOptions lock_options{};
     std::vector<::goldfish::gpu::VulkanGpuDeviceInfo> host_gpus{};
-    GpuSelectorFn select_gpu_fn = &::goldfish::gpu::SelectGpu;
+    GpuSelectorFn select_gpu_fn = nullptr;
 };
 
 // Runs pre-launch GPU selection, AVD/host compatibility checks, cross-process

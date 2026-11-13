@@ -29,11 +29,14 @@
 
 #include "absl/base/log_severity.h"
 #include "absl/log/scoped_mock_log.h"
+
+#include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/cmdline_definitions.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/constants.h"
+#include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/mock_avd.h"
 #include "android/status/status_matcher_macros.h"
@@ -42,6 +45,7 @@
 namespace goldfish::gpu::test {
 
 using ::absl::ScopedMockLog;
+using ::android::goldfish::DeviceType;
 using ::android::goldfish::FeatureFlags;
 using ::android::goldfish::HardwareConfig;
 using ::android::goldfish::kVirtioReadyApiLevel;
@@ -50,6 +54,7 @@ using ::android::goldfish::SystemImagePaths;
 using ::testing::_;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
+using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::ReturnRef;
 
@@ -65,10 +70,24 @@ VulkanGpuDeviceInfo MakeGpuDevice(std::string_view name, uint32_t vendor_id, uin
     dev.properties.vendorID = vendor_id;
     dev.properties.deviceID = device_id;
     dev.properties.deviceType = device_type;
-    std::strncpy(dev.properties.deviceName, name.data(),
-                 std::min(name.size(), sizeof(dev.properties.deviceName) - 1));
+    const size_t copy_len = std::min(name.size(), sizeof(dev.properties.deviceName) - 1);
+    std::memcpy(dev.properties.deviceName, name.data(), copy_len);
+    dev.properties.deviceName[copy_len] = '\0';
     dev.device_local_memory_bytes = memory_bytes;
     dev.has_graphics_queue_family = has_graphics_queue;
+    return dev;
+}
+
+VulkanGpuDeviceInfo MakeCapableNvidiaDevice(uint32_t driver_major = 553U,
+                                            uint32_t driver_minor = 35U) {
+    const uint32_t packed_nvidia_driver =
+            ((driver_major & 0x3ffU) << 22) | ((driver_minor & 0xffU) << 14);
+    VulkanGpuDeviceInfo dev = MakeGpuDevice(
+            "NVIDIA GeForce RTX 4080", 0x10deU, 0x2704U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            VK_MAKE_API_VERSION(0, 1, 3, 250), packed_nvidia_driver, 17179869184ULL, true);
+    dev.has_external_memory = true;
+    dev.has_swapchain = true;
+    dev.has_sampler_ycbcr_conversion = true;
     return dev;
 }
 
@@ -77,16 +96,20 @@ VulkanGpuDeviceInfo MakeGpuDevice(std::string_view name, uint32_t vendor_id, uin
 class GpuSelectionTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(kVirtioReadyApiLevel));
+        ON_CALL(avd_, ApiLevel()).WillByDefault(Return(kVirtioReadyApiLevel));
+        ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
+        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
         EXPECT_CALL(avd_, Hw()).WillRepeatedly(ReturnRef(hw_));
         EXPECT_CALL(avd_, GetSystemImagePaths()).WillRepeatedly(ReturnRef(system_image_paths_));
     }
 
     ::android::base::TestSystem sys_{""};
-    MockAvd avd_;
+    NiceMock<MockAvd> avd_;
     SystemImagePaths system_image_paths_;
     HardwareConfig hw_;
-    FeatureFlags feature_flags_;
+    FeatureFlags feature_flags_{FeatureFlags::CreateForTesting({
+        android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+    })};
 };
 
 #if defined(__APPLE__)
@@ -105,10 +128,9 @@ TEST_F(GpuSelectionTest, MacOsMoltenVkSelection) {
 TEST_F(GpuSelectionTest, SelectVulkanGpuDeviceHandlesEmptyAndSingleDevices) {
     EXPECT_FALSE(SelectVulkanGpuDevice({}).has_value());
 
-    const VulkanGpuDeviceInfo compute_only =
-            MakeGpuDevice("Compute Only Accelerator", 0x10de, 0x1234,
-                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 3, 0),
-                          535, 8589934592ULL, /*has_graphics_queue=*/false);
+    const VulkanGpuDeviceInfo compute_only = MakeGpuDevice(
+            "Compute Only Accelerator", 0x10de, 0x1234, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            VK_MAKE_API_VERSION(0, 1, 3, 0), 535, 8589934592ULL, /*has_graphics_queue=*/false);
     EXPECT_FALSE(SelectVulkanGpuDevice(std::vector<VulkanGpuDeviceInfo>{compute_only}).has_value());
 
     const VulkanGpuDeviceInfo llvmpipe = MakeGpuDevice(
@@ -198,6 +220,8 @@ TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInDefaultSoftwareM
 
     ASSERT_EQ(selection.host_gpus.size(), 1U);
     EXPECT_EQ(selection.host_gpus[0].DeviceName(), "NVIDIA GeForce RTX 4080");
+    ASSERT_TRUE(selection.probed_host_gpu.has_value());
+    EXPECT_EQ(selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
     EXPECT_FALSE(selection.selected_gpu.has_value());
 }
 
@@ -276,10 +300,12 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
 
-    // Default (auto) mode without any -gpu option or flag.
+    // Default (auto) mode without any -gpu option or flag, even with a capable host GPU.
     {
+        sys_.SetOsType(::android::base::OsType::kLinux);
         AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {});
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice()});
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
@@ -430,6 +456,130 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
     }
+}
+
+TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+
+    AndroidOptions opts{};
+    EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
+    const GpuSelection phone_selection =
+            SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice(553U, 35U)});
+    EXPECT_EQ(phone_selection.emu_renderer, "lavapipe");
+    EXPECT_EQ(phone_selection.vulkan_icd, "lavapipe");
+    ASSERT_TRUE(phone_selection.probed_host_gpu.has_value());
+    EXPECT_EQ(phone_selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_FALSE(phone_selection.selected_gpu.has_value());
+
+    EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kXr));
+    const GpuSelection xr_selection =
+            SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice(553U, 34U)});
+    EXPECT_EQ(xr_selection.emu_renderer, "host");
+    ASSERT_TRUE(xr_selection.probed_host_gpu.has_value());
+    EXPECT_EQ(xr_selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    ASSERT_TRUE(xr_selection.selected_gpu.has_value());
+    EXPECT_EQ(xr_selection.selected_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+}
+
+TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDriverFloors) {
+    AndroidOptions default_opts{};
+    const HostVulkanDriverEvalOptions eval_opts =
+            MakeHostVulkanDriverEvalOptions(default_opts, feature_flags_);
+    EXPECT_TRUE(eval_opts.guest_angle_enabled);
+    EXPECT_TRUE(eval_opts.vulkan_swapchain_enabled);
+
+    // Capable NVIDIA >= 553.35 passes; 553.34 fails with formatted driver version floor.
+    EXPECT_EQ(EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 35U), "Pixel_9",
+                                       ::android::base::OsType::kLinux, eval_opts)
+                      .status,
+              HostGpuDriverStatus::kSupported);
+    const HostGpuDriverEvaluation old_nvidia =
+            EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 34U), "Pixel_9",
+                                     ::android::base::OsType::kLinux, eval_opts);
+    EXPECT_EQ(old_nvidia.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
+    EXPECT_THAT(old_nvidia.user_message, HasSubstr("Minimum driver version required: `553.35.0`"));
+
+    // Windows AMD requires Vulkan >= 1.3.0; Windows Intel requires Vulkan >= 1.3.240.
+    VulkanGpuDeviceInfo win_amd =
+            MakeGpuDevice("AMD Radeon RX 6800", 0x1002U, 0x73bfU,
+                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 2, 290),
+                          VK_MAKE_API_VERSION(0, 24, 1, 0), 17179869184ULL, true);
+    win_amd.has_external_memory = true;
+    win_amd.has_swapchain = true;
+    win_amd.has_sampler_ycbcr_conversion = true;
+    EXPECT_EQ(EvaluateHostVulkanDriver(win_amd, "Pixel_9", ::android::base::OsType::kWindows,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kUnsupportedDriverOrApi);
+    win_amd.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+    EXPECT_EQ(EvaluateHostVulkanDriver(win_amd, "Pixel_9", ::android::base::OsType::kWindows,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kSupported);
+
+    VulkanGpuDeviceInfo win_intel =
+            MakeGpuDevice("Intel(R) Arc(TM) A770", 0x8086U, 0x56a0U,
+                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 3, 239),
+                          VK_MAKE_API_VERSION(0, 31, 0, 101), 17179869184ULL, true);
+    win_intel.has_external_memory = true;
+    win_intel.has_swapchain = true;
+    win_intel.has_sampler_ycbcr_conversion = true;
+    EXPECT_EQ(EvaluateHostVulkanDriver(win_intel, "Pixel_9", ::android::base::OsType::kWindows,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kUnsupportedDriverOrApi);
+    win_intel.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 240);
+    EXPECT_EQ(EvaluateHostVulkanDriver(win_intel, "Pixel_9", ::android::base::OsType::kWindows,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kSupported);
+
+    // Linux AMD RADV VANGOGH is explicitly rejected.
+    VulkanGpuDeviceInfo linux_vangogh =
+            MakeGpuDevice("AMD Custom GPU 0405 (RADV VANGOGH)", 0x1002U, 0x0405U,
+                          VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_MAKE_API_VERSION(0, 1, 3, 250),
+                          VK_MAKE_API_VERSION(0, 24, 1, 0), 17179869184ULL, true);
+    linux_vangogh.has_external_memory = true;
+    linux_vangogh.has_swapchain = true;
+    linux_vangogh.has_sampler_ycbcr_conversion = true;
+    EXPECT_EQ(EvaluateHostVulkanDriver(linux_vangogh, "Pixel_9", ::android::base::OsType::kLinux,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kUnsupportedDriverOrApi);
+
+    // Missing extensions / features and -no-vulkan-composition / -no-guest-angle overrides.
+    VulkanGpuDeviceInfo missing_caps = MakeCapableNvidiaDevice(553U, 35U);
+    missing_caps.has_sampler_ycbcr_conversion = false;
+    EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kMissingYcbcrConversion);
+
+    missing_caps.has_swapchain = false;
+    EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kMissingSwapchain);
+    AndroidOptions no_vk_comp_opts{.no_vulkan_composition = true};
+    EXPECT_EQ(EvaluateHostVulkanDriver(
+                      missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                      MakeHostVulkanDriverEvalOptions(no_vk_comp_opts, feature_flags_))
+                      .status,
+              HostGpuDriverStatus::kMissingYcbcrConversion);
+
+    missing_caps.has_external_memory = false;
+    EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                                       eval_opts)
+                      .status,
+              HostGpuDriverStatus::kMissingExternalMemory);
+
+    AndroidOptions no_guest_angle_opts{.no_guest_angle = true};
+    EXPECT_EQ(EvaluateHostVulkanDriver(
+                      missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                      MakeHostVulkanDriverEvalOptions(no_guest_angle_opts, feature_flags_))
+                      .status,
+              HostGpuDriverStatus::kSupported);
 }
 
 }  // namespace goldfish::gpu::test

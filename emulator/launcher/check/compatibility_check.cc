@@ -19,8 +19,10 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
@@ -28,16 +30,39 @@
 #include "absl/strings/strip.h"
 
 #include "android/base/studio_log_sink.h"
+#include "emulator/launcher/check/checks_internal.h"
 
 namespace android::goldfish {
+namespace {
+
+void AppendIssues(std::string_view check_name, std::vector<CompatibilityIssue>&& check_issues,
+                  std::vector<CompatibilityIssue>& out) {
+    if (check_issues.empty()) {
+        VLOG(1) << "AVD compatibility check [" << check_name << "]: OK";
+        return;
+    }
+    for (auto& issue : check_issues) {
+        if (issue.severity == CompatibilitySeverity::kError) {
+            LOG(WARNING) << "AVD compatibility check [" << check_name
+                         << "] error: " << issue.user_message;
+        } else if (issue.severity == CompatibilitySeverity::kWarning) {
+            LOG(INFO) << "AVD compatibility check [" << check_name
+                      << "] warning: " << issue.user_message;
+        }
+        out.push_back(std::move(issue));
+    }
+}
+
+}  // namespace
 
 HostEnvironmentProbes HostEnvironmentProbes::Default() {
     return {};
 }
 
 std::vector<CompatibilityIssue> EvaluateAvdCompatibility(const CompatibilityContext& ctx) {
-    (void)ctx;
-    return {};
+    std::vector<CompatibilityIssue> issues;
+    AppendIssues("hw_gpu", internal::CheckHardwareGpu(ctx), issues);
+    return issues;
 }
 
 std::string ConstructCompatibilityIssueString(std::span<const CompatibilityIssue> issues,

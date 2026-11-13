@@ -14,17 +14,45 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "android/base/system.h"
 #include "android/cmdline_option.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "emulator/launcher/gpu_info.h"
 
 namespace goldfish::gpu {
+
+enum class HostGpuDriverStatus : uint8_t {
+    kSupported = 0,
+    kMissingExternalMemory,
+    kMissingSwapchain,
+    kMissingYcbcrConversion,
+    kUnsupportedDriverOrApi,
+};
+
+struct HostGpuDriverEvaluation {
+    HostGpuDriverStatus status = HostGpuDriverStatus::kSupported;
+    std::string formatted_device_name;
+    std::string formatted_driver_version;
+    std::string formatted_api_version;
+    std::string user_message;
+    std::string metrics_details;
+    bool is_nvidia = false;
+    bool is_amd = false;
+    bool is_intel = false;
+};
+
+struct HostVulkanDriverEvalOptions {
+    bool guest_angle_enabled = false;
+    bool vulkan_swapchain_enabled = false;
+};
 
 struct GpuSelection {
     // Effective GPU mode after CLI, AVD config, and ForceGpu* feature flags
@@ -40,6 +68,9 @@ struct GpuSelection {
     // The Vulkan device that QEMU will execute on (populated by SelectGpu in host
     // mode, or by probing the chosen software ICD in software mode).
     std::optional<VulkanGpuDeviceInfo> selected_gpu;
+    // Best physical/virtual host GPU probed before fallback, if any (populated
+    // even when auto mode falls back to software rendering).
+    std::optional<VulkanGpuDeviceInfo> probed_host_gpu;
 };
 
 // Converts probed Vulkan device properties into the HostGpuInfo representation
@@ -47,6 +78,22 @@ struct GpuSelection {
 ::android::goldfish::HostGpuInfo ToHostGpuInfo(const VulkanGpuDeviceInfo& gpu);
 std::vector<::android::goldfish::HostGpuInfo> ToHostGpuInfos(
         std::span<const VulkanGpuDeviceInfo> gpus);
+
+HostVulkanDriverEvalOptions MakeHostVulkanDriverEvalOptions(
+        const AndroidOptions& opts, const ::android::goldfish::FeatureFlags& feature_flags);
+
+HostGpuDriverEvaluation EvaluateHostVulkanDriver(const VulkanGpuDeviceInfo& gpu,
+                                                 std::string_view avd_name,
+                                                 ::android::base::OsType os_type,
+                                                 const HostVulkanDriverEvalOptions& eval_opts);
+
+inline constexpr bool DefaultIsAppleSilicon() noexcept {
+#if defined(__aarch64__) || defined(__arm64__)
+    return true;
+#else
+    return false;
+#endif
+}
 
 // Selects the preferred graphics-capable Vulkan device from `devices`, honoring
 // `ANDROID_EMU_VK_SELECT_GPU` when multiple devices are present.

@@ -308,6 +308,9 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
                  sizeof(amd_gpu.properties.deviceName) - 1);
     amd_gpu.device_local_memory_bytes = (16_GiB).Bytes();
     amd_gpu.has_graphics_queue_family = true;
+    amd_gpu.has_external_memory = true;
+    amd_gpu.has_swapchain = true;
+    amd_gpu.has_sampler_ycbcr_conversion = true;
 
     hw_.hw_gpu_mode = "host";
     AndroidOptions opts{};
@@ -328,7 +331,7 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
     EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
 }
 
-TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelector) {
+TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityChecks) {
     using S = android_studio::EmulatorFeatureFlagState;
     feature_flags_.SetEnabledOverride(S::GUEST_ANGLE, false);
     EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
@@ -345,6 +348,8 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelector) {
                                                  std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
                 -> ::goldfish::gpu::GpuSelection {
             observed_guest_angle = ff.IsEnabled(S::GUEST_ANGLE);
+            // Host renderer without active_host_gpu fails CheckHardwareGpu unless GUEST_ANGLE is
+            // already disabled on feature_flags before EvaluateAvdCompatibility runs.
             return {
                 .chosen_gpu_mode = "host",
                 .emu_renderer = "host",

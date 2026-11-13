@@ -53,6 +53,7 @@ class InstanceDispatch {
     VkPhysicalDeviceMemoryProperties getPhysicalDeviceMemoryProperties(VkPhysicalDevice) const;
     std::vector<VkExtensionProperties> enumerateDeviceExtensionProperties(
             VkPhysicalDevice, const char* layerName) const;
+    bool getPhysicalDeviceFeatures2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* pFeatures) const;
 
   private:
     friend DeviceDispatch;
@@ -65,6 +66,7 @@ class InstanceDispatch {
     const IMetaLoader::Ptr loader_;
     const VkInstance instance_;
     const PFN_vkDestroyInstance pfn_vkDestroyInstance;
+    PFN_vkGetPhysicalDeviceFeatures2 pfn_vkGetPhysicalDeviceFeatures2_ = nullptr;
 
     GOLDFISH_GVK_InstanceDispatch_FUNC_LIST(GOLDFISH_GVK_POPULATE_MEMBER_PFN_VISITOR);
 

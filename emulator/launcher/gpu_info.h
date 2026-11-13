@@ -38,6 +38,9 @@ struct VulkanGpuDeviceInfo {
     VkPhysicalDeviceProperties properties{};
     uint64_t device_local_memory_bytes = 0;
     bool has_graphics_queue_family = false;
+    bool has_external_memory = false;
+    bool has_swapchain = false;
+    bool has_sampler_ycbcr_conversion = false;
 
     constexpr std::string_view DeviceName() const noexcept {
         return BoundedCStrView(properties.deviceName);

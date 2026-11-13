@@ -100,6 +100,12 @@ InstanceDispatch::Ptr InstanceDispatch::create(const IMetaLoader::Ptr& loader,
 }
 
 bool InstanceDispatch::initPFNs(const util::GetPFN& getPFN) {
+    pfn_vkGetPhysicalDeviceFeatures2_ =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(getPFN("vkGetPhysicalDeviceFeatures2"));
+    if (pfn_vkGetPhysicalDeviceFeatures2_ == nullptr) {
+        pfn_vkGetPhysicalDeviceFeatures2_ = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                getPFN("vkGetPhysicalDeviceFeatures2KHR"));
+    }
 #define INIT_1_PFN(F) util::initPFN(pfn_##F, getPFN, #F, "InstanceDispatch::initPFNs") &&
     return GOLDFISH_GVK_InstanceDispatch_FUNC_LIST(INIT_1_PFN) true;
 #undef INIT_1_PFN
@@ -166,6 +172,15 @@ std::vector<VkExtensionProperties> InstanceDispatch::enumerateDeviceExtensionPro
     }
 
     return properties;
+}
+
+bool InstanceDispatch::getPhysicalDeviceFeatures2(const VkPhysicalDevice dev,
+                                                  VkPhysicalDeviceFeatures2* p_features) const {
+    if (pfn_vkGetPhysicalDeviceFeatures2_ == nullptr || p_features == nullptr) {
+        return false;
+    }
+    (*pfn_vkGetPhysicalDeviceFeatures2_)(dev, p_features);
+    return true;
 }
 
 VkDevice InstanceDispatch::createDevice(const VkPhysicalDevice physical_device,

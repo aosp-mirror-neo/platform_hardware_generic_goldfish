@@ -41,6 +41,8 @@ struct FakePhysicalDevice {
     VkPhysicalDeviceProperties properties{};
     uint64_t device_local_memory_bytes = 0;
     bool has_graphics_queue = true;
+    std::vector<std::string> device_extensions;
+    bool sampler_ycbcr_conversion = false;
 };
 
 inline FakePhysicalDevice MakeFakePhysicalDevice(std::string_view name, uint32_t vendor_id,
@@ -217,10 +219,43 @@ class FakeVulkanLoader : public ::goldfish::gvk::IMetaLoader {
     }
 
     static VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(
-            VkPhysicalDevice /*physical_device*/, const char* /*p_layer_name*/,
-            uint32_t* p_property_count, VkExtensionProperties* /*p_properties*/) {
-        *p_property_count = 0;
-        return VK_SUCCESS;
+            VkPhysicalDevice physical_device, const char* /*p_layer_name*/,
+            uint32_t* p_property_count, VkExtensionProperties* p_properties) {
+        const auto* dev = reinterpret_cast<const FakePhysicalDevice*>(physical_device);
+        const size_t available_count = dev->device_extensions.size();
+        if (!p_properties) {
+            *p_property_count = static_cast<uint32_t>(available_count);
+            return VK_SUCCESS;
+        }
+        const uint32_t count =
+                std::min(*p_property_count, static_cast<uint32_t>(available_count));
+        for (uint32_t i = 0; i < count; ++i) {
+            p_properties[i] = {};
+            const auto& ext_name = dev->device_extensions[i];
+            std::strncpy(p_properties[i].extensionName, ext_name.data(),
+                         std::min(ext_name.size(), sizeof(p_properties[i].extensionName) - 1));
+            p_properties[i].specVersion = 1U;
+        }
+        *p_property_count = count;
+        return count < available_count ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceFeatures2(
+            VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* p_features) {
+        const auto* dev = reinterpret_cast<const FakePhysicalDevice*>(physical_device);
+        if (!p_features) {
+            return;
+        }
+        p_features->features = {};
+        for (auto* next = reinterpret_cast<VkBaseOutStructure*>(p_features->pNext); next != nullptr;
+             next = next->pNext) {
+            if (next->sType ==
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES) {
+                auto* ycbcr =
+                        reinterpret_cast<VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(next);
+                ycbcr->samplerYcbcrConversion = dev->sampler_ycbcr_conversion ? VK_TRUE : VK_FALSE;
+            }
+        }
     }
 
     static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice /*physical_device*/,
@@ -261,6 +296,9 @@ class FakeVulkanLoader : public ::goldfish::gvk::IMetaLoader {
         }
         if (fn_name == "vkEnumerateDeviceExtensionProperties") {
             return reinterpret_cast<PFN_vkVoidFunction>(&EnumerateDeviceExtensionProperties);
+        }
+        if (fn_name == "vkGetPhysicalDeviceFeatures2") {
+            return reinterpret_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceFeatures2);
         }
         if (fn_name == "vkCreateDevice") {
             return reinterpret_cast<PFN_vkVoidFunction>(&CreateDevice);

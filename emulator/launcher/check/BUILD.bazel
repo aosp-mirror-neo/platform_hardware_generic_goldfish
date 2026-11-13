@@ -5,20 +5,29 @@ cc_library(
     name = "compatibility_check",
     srcs = [
         "compatibility_check.cc",
+        "hw_gpu_check.cc",
     ],
     hdrs = [
+        "checks_internal.h",
         "compatibility_check.h",
     ],
     visibility = ["//emulator/launcher:__subpackages__"],
     deps = [
         "//emulator/launcher:avd",
         "//emulator/launcher:feature_flags",
+        "//emulator/launcher:gpu_info",
+        "//emulator/launcher:gpu_selection",
         "//emulator/launcher/cmdline",
+        "//emulator/libs/hardware_config:device_type",
         "//emulator/libs/logging:studio_log_sink",
         "//emulator/libs/metrics:metrics_reporter",
         "//emulator/libs/metrics:studio_stats_wrapper",
+        "//emulator/libs/storage",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
     ],
 )
 
@@ -29,6 +38,7 @@ cc_test(
     deps = [
         ":compatibility_check",
         "//emulator/launcher:feature_flags",
+        "//emulator/launcher:gpu_info",
         "//emulator/launcher:mock_avd",
         "//emulator/launcher/cmdline",
         "//emulator/libs/hardware_config:device_type",
@@ -42,6 +52,7 @@ cc_test(
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
     ],
