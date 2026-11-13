@@ -27,6 +27,7 @@
 namespace android::goldfish {
 
 struct AvdLockOptions {
+    bool read_only = false;
     absl::Duration snapshot_lock_timeout = absl::Seconds(10);
     absl::Duration hardware_ini_lock_timeout = absl::Seconds(2);
     absl::Duration multi_instance_lock_timeout = absl::Milliseconds(3500);
@@ -55,14 +56,15 @@ class AvdSessionLock {
     std::optional<android::base::file::ScopedFileLock> AcquireShutdownSnapshotLock() const;
 
   private:
-    AvdSessionLock(std::filesystem::path avd_content_dir,
+    AvdSessionLock(std::filesystem::path avd_content_dir, bool read_only,
                    android::base::file::FileLockOptions file_lock_options,
-                   android::base::file::ScopedFileLock hardware_ini_lock,
+                   std::optional<android::base::file::ScopedFileLock> hardware_ini_lock,
                    android::base::file::ScopedSharedFileLock multi_instance_lock);
 
     std::filesystem::path avd_content_dir_;
+    bool read_only_ = false;
     android::base::file::FileLockOptions file_lock_options_;
-    android::base::file::ScopedFileLock hardware_ini_lock_;
+    std::optional<android::base::file::ScopedFileLock> hardware_ini_lock_;
     android::base::file::ScopedSharedFileLock multi_instance_lock_;
 };
 

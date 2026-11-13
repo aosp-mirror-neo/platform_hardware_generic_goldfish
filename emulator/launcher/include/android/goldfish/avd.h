@@ -34,11 +34,13 @@ namespace fs = std::filesystem;
 
 struct AvdWritableOptions {
     bool wipe_data = false;
+    bool read_only = false;
     bool verbose = false;
 
     static AvdWritableOptions From(const AndroidOptions& opts) {
         return {
             .wipe_data = opts.wipe_data != 0,
+            .read_only = opts.read_only != 0,
             .verbose = opts.verbose != 0,
         };
     }
@@ -126,17 +128,20 @@ class Avd {
     virtual DeviceType GetDeviceType() const = 0;
 
     /**
-     * @brief Returns the path to the AVD's content directory (typically
-     * `~/.android/avd/<name>.avd`, `<ANDROID_PRODUCT_OUT>/avd.tmp`, or
-     * `-datadir`).
+     * @brief Returns the path to the AVD's content directory. Before
+     * `PrepareWritableState` this is the base AVD directory (typically
+     * ~/.android/avd/<name>.avd, <ANDROID_PRODUCT_OUT>/avd.tmp, or -datadir);
+     * when `PrepareWritableState` is called with `read_only = true`, it switches
+     * to an ephemeral shallow-copy session directory.
      */
     virtual fs::path GetContentPath() const = 0;
 
     /**
      * @brief Performs post-lock writable preparation on the AVD content
-     * directory (creating `<ANDROID_PRODUCT_OUT>/avd.tmp` if needed, applying
-     * `-wipe-data` while preserving active lock files, and writing
-     * `hardware-qemu.ini`).
+     * directory (populating an ephemeral shallow-copy directory when
+     * `options.read_only` is true, or creating `<ANDROID_PRODUCT_OUT>/avd.tmp`
+     * if needed, applying `-wipe-data` while preserving active lock files, and
+     * writing `hardware-qemu.ini`).
      */
     virtual absl::Status PrepareWritableState(const AvdWritableOptions& options) = 0;
 

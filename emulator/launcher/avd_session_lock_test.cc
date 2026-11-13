@@ -32,7 +32,6 @@
 #include "android/status/status_matcher_macros.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
-#include "goldfish/file/shared_file_lock.h"
 #include "goldfish/file/testing/auto_advancing_clock.h"
 #include "host-common/constants.h"
 
@@ -43,9 +42,7 @@ using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::android::base::TestSystem;
 using ::android::base::file::LockHolderState;
-using ::android::base::file::LockShareMode;
 using ::android::base::file::ScopedFileLock;
-using ::android::base::file::ScopedSharedFileLock;
 using ::android::base::file::testing::AutoAdvancingClock;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -53,8 +50,10 @@ using ::testing::HasSubstr;
 static_assert(std::is_nothrow_move_constructible_v<AvdSessionLock> &&
               !std::is_move_assignable_v<AvdSessionLock>);
 
-AvdLockOptions MakeTestLockOptions(AutoAdvancingClock& clock, int pid_override) {
+AvdLockOptions MakeTestLockOptions(AutoAdvancingClock& clock, int pid_override,
+                                   bool read_only = false) {
     return {
+        .read_only = read_only,
         .file_lock_options =
                 {
                     .clock = clock,
@@ -68,14 +67,14 @@ AvdLockOptions MakeTestLockOptions(AutoAdvancingClock& clock, int pid_override) 
     };
 }
 
-TEST(AvdSessionLockTest, SessionBlocksSecondSessionAndReleasesCleanly) {
+TEST(AvdSessionLockTest, WritableSessionBlocksSecondWritableSessionAndReleasesCleanly) {
     TestSystem sys("bin", "home");
     AutoAdvancingClock clock;
     const std::filesystem::path avd_dir = sys.GetTempRoot()->Path() / "Pixel_9.avd";
 
     {
         ASSERT_OK_AND_ASSIGN(
-                AvdSessionLock session1,
+                AvdSessionLock writer1,
                 AvdSessionLock::Acquire(avd_dir, "Pixel_9",
                                         MakeTestLockOptions(clock, /*pid_override=*/1001)));
         EXPECT_TRUE(android::base::file::exists(
@@ -87,43 +86,71 @@ TEST(AvdSessionLockTest, SessionBlocksSecondSessionAndReleasesCleanly) {
         EXPECT_THAT(AvdSessionLock::Acquire(avd_dir, "Pixel_9",
                                             MakeTestLockOptions(clock, /*pid_override=*/1002)),
                     StatusIs(absl::StatusCode::kUnavailable,
-                             AllOf(HasSubstr("Another emulator instance is running."),
-                                   HasSubstr("held by PID 1001"))));
+                             AllOf(HasSubstr("AVD 'Pixel_9' is already running in writable mode."),
+                                   HasSubstr("Running multiple emulators with the same AVD"),
+                                   HasSubstr("-read-only"), HasSubstr("held by PID 1001"))));
     }
 
-    // After session1 goes out of scope, a second session succeeds.
+    // After writer1 goes out of scope, a second writable session succeeds.
     ASSERT_OK_AND_ASSIGN(
-            AvdSessionLock session2,
+            AvdSessionLock writer2,
             AvdSessionLock::Acquire(avd_dir, "Pixel_9",
                                     MakeTestLockOptions(clock, /*pid_override=*/1002)));
 }
 
-TEST(AvdSessionLockTest, MultiInstanceLockContentionRollsBackHardwareIniLock) {
+TEST(AvdSessionLockTest, ConcurrentReadOnlySessionsCoexistAndBlockWritableSession) {
     TestSystem sys("bin", "home");
     AutoAdvancingClock clock;
     const std::filesystem::path avd_dir = sys.GetTempRoot()->Path() / "Pixel_9.avd";
-    ASSERT_THAT(android::base::file::mkdir_recursive(avd_dir, 0755), IsOk());
 
     {
-        auto opts = MakeTestLockOptions(clock, /*pid_override=*/2001);
-        ASSERT_OK_AND_ASSIGN(ScopedSharedFileLock external_multi_lock,
-                             ScopedSharedFileLock::Acquire(
-                                     avd_dir / MULTIINSTANCE_LOCK, LockShareMode::kSharedRead,
-                                     absl::ZeroDuration(), opts.shared_lock_options));
+        ASSERT_OK_AND_ASSIGN(
+                AvdSessionLock reader1,
+                AvdSessionLock::Acquire(
+                        avd_dir, "Pixel_9",
+                        MakeTestLockOptions(clock, /*pid_override=*/2001, /*read_only=*/true)));
+        ASSERT_OK_AND_ASSIGN(
+                AvdSessionLock reader2,
+                AvdSessionLock::Acquire(
+                        avd_dir, "Pixel_9",
+                        MakeTestLockOptions(clock, /*pid_override=*/2002, /*read_only=*/true)));
 
-        // Session must be rejected while multiinstance.lock is held externally.
+        EXPECT_FALSE(android::base::file::exists(
+                ScopedFileLock::LockPathForTarget(avd_dir / CORE_HARDWARE_INI)));
+
+        // A writable instance must be rejected while readers hold multiinstance.lock.
         EXPECT_THAT(AvdSessionLock::Acquire(avd_dir, "Pixel_9",
-                                            MakeTestLockOptions(clock, /*pid_override=*/2002)),
+                                            MakeTestLockOptions(clock, /*pid_override=*/2003)),
                     StatusIs(absl::StatusCode::kUnavailable,
-                             HasSubstr("Another emulator instance is running.")));
-        // Failed session must also roll back its hardware-qemu.ini.lock!
+                             AllOf(HasSubstr("Read-only emulator instance(s) of AVD 'Pixel_9'"),
+                                   HasSubstr("Pass -read-only to join them"))));
+        // Failed writer must also roll back its hardware-qemu.ini.lock!
         EXPECT_FALSE(android::base::file::exists(
                 ScopedFileLock::LockPathForTarget(avd_dir / CORE_HARDWARE_INI)));
     }
 
     ASSERT_THAT(AvdSessionLock::Acquire(avd_dir, "Pixel_9",
-                                        MakeTestLockOptions(clock, /*pid_override=*/2003)),
+                                        MakeTestLockOptions(clock, /*pid_override=*/2004)),
                 IsOk());
+}
+
+TEST(AvdSessionLockTest, WritableSessionBlocksReadOnlySession) {
+    TestSystem sys("bin", "home");
+    AutoAdvancingClock clock;
+    const std::filesystem::path avd_dir = sys.GetTempRoot()->Path() / "Pixel_9.avd";
+
+    ASSERT_OK_AND_ASSIGN(
+            AvdSessionLock writer,
+            AvdSessionLock::Acquire(avd_dir, "Pixel_9",
+                                    MakeTestLockOptions(clock, /*pid_override=*/3001)));
+
+    EXPECT_THAT(AvdSessionLock::Acquire(
+                        avd_dir, "Pixel_9",
+                        MakeTestLockOptions(clock, /*pid_override=*/3002, /*read_only=*/true)),
+                StatusIs(absl::StatusCode::kUnavailable,
+                         AllOf(HasSubstr("AVD 'Pixel_9' is already running in writable mode."),
+                               HasSubstr("launch all concurrent instances of 'Pixel_9' with "
+                                         "-read-only"))));
 }
 
 TEST(AvdSessionLockTest, PendingSnapshotOperationReportsTimeoutError) {
@@ -212,6 +239,20 @@ TEST(AvdSessionLockTest, SupportsNonAsciiAvdDirectory) {
             AvdSessionLock::Acquire(avd_dir, "测试_🚀_é",
                                     MakeTestLockOptions(clock, /*pid_override=*/6001)));
     EXPECT_TRUE(android::base::file::is_dir(avd_dir));
+}
+
+TEST(AvdSessionLockTest, ReadOnlyAcquireShutdownSnapshotLockIsNoOp) {
+    TestSystem sys("bin", "home");
+    AutoAdvancingClock clock;
+    const std::filesystem::path avd_dir = sys.GetTempRoot()->Path() / "Pixel_9.avd";
+
+    ASSERT_OK_AND_ASSIGN(AvdSessionLock ro_session,
+                         AvdSessionLock::Acquire(avd_dir, "Pixel_9",
+                                                 MakeTestLockOptions(clock, /*pid_override=*/7001,
+                                                                     /*read_only=*/true)));
+    EXPECT_FALSE(ro_session.AcquireShutdownSnapshotLock().has_value());
+    EXPECT_FALSE(android::base::file::exists(
+            ScopedFileLock::LockPathForTarget(avd_dir / SNAPSHOT_LOCK)));
 }
 
 TEST(AvdSessionLockTest, MoveConstructionTransfersSessionLocksIntact) {

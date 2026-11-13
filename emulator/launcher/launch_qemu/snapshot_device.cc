@@ -68,11 +68,16 @@ absl::Status SnapshotDevice::initialize(const EmulatorConfig& emulator) {
         }
     } else {
         if (strict_snapshot_load_) {
-            return absl::FailedPreconditionError(
-                    absl::StrCat("Unable to load snapshot: ", skip_load_reason));
+            return absl::FailedPreconditionError(absl::StrCat(
+                    "Unable to load snapshot '", snapshot_name_, "': ", skip_load_reason));
         }
-        LOG(WARNING) << "Snapshot load is disabled: " << skip_load_reason
-                     << ", performing cold boot.";
+        if (load_status_ == LoadStatus::kSkippedCmdline) {
+            LOG(INFO) << "Quickboot snapshot load is disabled: " << skip_load_reason
+                      << ", performing cold boot.";
+        } else {
+            LOG(WARNING) << "Snapshot load is disabled: " << skip_load_reason
+                         << ", performing cold boot.";
+        }
     }
 
     std::string skip_save_reason;
@@ -90,6 +95,8 @@ absl::Status SnapshotDevice::initialize(const EmulatorConfig& emulator) {
                          << ", and snapshot save is disabled.";
             save_status_ = SaveStatus::kDirectoryError;
         }
+    } else if (save_status_ == SaveStatus::kDisabledCmdline) {
+        LOG(INFO) << "Quickboot snapshot save on exit is disabled: " << skip_save_reason << ".";
     } else {
         LOG(WARNING) << "Snapshot save is disabled: " << skip_save_reason << ".";
     }
@@ -114,7 +121,8 @@ absl::StatusOr<bool> SnapshotDevice::prepare_vmstate_image(const SnapshotStore& 
     // snapshots.qcow2 has no backing file by design, so allow an empty backing
     // path; the default would reject (and delete) a perfectly good image on
     // every boot.
-    if (exists && ::goldfish::fsimage::IsValidQcow2Image(image, /*allow_empty_backing_path=*/true)) {
+    if (exists &&
+        ::goldfish::fsimage::IsValidQcow2Image(image, /*allow_empty_backing_path=*/true)) {
         vmstate_image_ = image;
         // An image we cannot write to (e.g. a symlink to a shared, read-only
         // copy) is attached read-only: snapshots can still be loaded from it,
@@ -190,6 +198,13 @@ bool SnapshotDevice::should_load_snapshot(const EmulatorConfig& emulator, std::s
         }
         return false;
     }
+    if (o.read_only) {
+        reason = "-read-only is set (snapshots are not copied into read-only sessions)";
+        if (status) {
+            *status = LoadStatus::kSkippedCmdline;
+        }
+        return false;
+    }
     if (o.no_snapshot) {
         reason = "-no-snapshot is set";
         if (status) {
@@ -226,6 +241,13 @@ bool SnapshotDevice::should_save_snapshot(const EmulatorConfig& emulator, std::s
         reason = "fastboot.forceColdBoot is true";
         if (status) {
             *status = SaveStatus::kDisabledAvd;
+        }
+        return false;
+    }
+    if (o.read_only) {
+        reason = "-read-only is set";
+        if (status) {
+            *status = SaveStatus::kDisabledCmdline;
         }
         return false;
     }

@@ -42,11 +42,12 @@ absl::StatusOr<LockT> MapUnavailableLockError(absl::StatusOr<LockT> lock,
 
 }  // namespace
 
-AvdSessionLock::AvdSessionLock(std::filesystem::path avd_content_dir,
+AvdSessionLock::AvdSessionLock(std::filesystem::path avd_content_dir, bool read_only,
                                android::base::file::FileLockOptions file_lock_options,
-                               android::base::file::ScopedFileLock hardware_ini_lock,
+                               std::optional<android::base::file::ScopedFileLock> hardware_ini_lock,
                                android::base::file::ScopedSharedFileLock multi_instance_lock)
         : avd_content_dir_(std::move(avd_content_dir))
+        , read_only_(read_only)
         , file_lock_options_(std::move(file_lock_options))
         , hardware_ini_lock_(std::move(hardware_ini_lock))
         , multi_instance_lock_(std::move(multi_instance_lock)) {}
@@ -69,29 +70,55 @@ absl::StatusOr<AvdSessionLock> AvdSessionLock::Acquire(const std::filesystem::pa
                                     "expired. Exiting...",
                                     avd_name)));
 
-    ASSIGN_OR_RETURN(auto hw_lock,
-                     MapUnavailableLockError(
-                             android::base::file::ScopedFileLock::Acquire(
-                                     avd_content_dir / CORE_HARDWARE_INI,
-                                     options.hardware_ini_lock_timeout, options.file_lock_options),
-                             "Another emulator instance is running. Please close it."));
+    std::optional<android::base::file::ScopedFileLock> hardware_ini_lock;
+    if (!options.read_only) {
+        ASSIGN_OR_RETURN(
+                auto hw_lock,
+                MapUnavailableLockError(
+                        android::base::file::ScopedFileLock::Acquire(
+                                avd_content_dir / CORE_HARDWARE_INI,
+                                options.hardware_ini_lock_timeout, options.file_lock_options),
+                        absl::StrFormat(
+                                "AVD '%s' is already running in writable mode. Running multiple "
+                                "emulators with the same AVD requires closing the running instance "
+                                "and restarting all instances of '%s' with -read-only "
+                                "(experimental).",
+                                avd_name, avd_name)));
+        hardware_ini_lock = std::move(hw_lock);
+    }
 
+    const auto share_mode = options.read_only ? android::base::file::LockShareMode::kSharedRead
+                                              : android::base::file::LockShareMode::kExclusiveWrite;
+    const std::string multi_lock_error =
+            options.read_only
+                    ? absl::StrFormat(
+                              "AVD '%s' is already running in writable mode. Close the running "
+                              "instance and launch all concurrent instances of '%s' with "
+                              "-read-only.",
+                              avd_name, avd_name)
+                    : absl::StrFormat(
+                              "Read-only emulator instance(s) of AVD '%s' are already running. "
+                              "Pass -read-only to join them, or close all running instances of "
+                              "'%s' first.",
+                              avd_name, avd_name);
     ASSIGN_OR_RETURN(
             auto multi_lock,
             MapUnavailableLockError(
                     android::base::file::ScopedSharedFileLock::Acquire(
-                            avd_content_dir / MULTIINSTANCE_LOCK,
-                            android::base::file::LockShareMode::kExclusiveWrite,
+                            avd_content_dir / MULTIINSTANCE_LOCK, share_mode,
                             options.multi_instance_lock_timeout, options.shared_lock_options),
-                    "Another emulator instance is running. Please close it."));
+                    multi_lock_error));
 
     // `snapshot_lock` releases `<avd>/snapshot.lock.lock` as it goes out of scope.
-    return AvdSessionLock(avd_content_dir, options.file_lock_options, std::move(hw_lock),
-                          std::move(multi_lock));
+    return AvdSessionLock(avd_content_dir, options.read_only, options.file_lock_options,
+                          std::move(hardware_ini_lock), std::move(multi_lock));
 }
 
 std::optional<android::base::file::ScopedFileLock> AvdSessionLock::AcquireShutdownSnapshotLock()
         const {
+    if (read_only_) {
+        return std::nullopt;
+    }
     auto lock = android::base::file::ScopedFileLock::Acquire(
             avd_content_dir_ / SNAPSHOT_LOCK, absl::ZeroDuration(), file_lock_options_);
     if (lock.ok()) {

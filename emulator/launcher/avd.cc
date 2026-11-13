@@ -14,6 +14,7 @@
 
 #include "android/goldfish/avd.h"
 
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -47,8 +48,11 @@
 #include "avd_keys.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/fsimage/qcow2.h"
+#include "goldfish/fsimage/shallow_copy.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "host-common/constants.h"
+#include "scoped_temp_dir.h"
 
 /* technical note on how all of this is supposed to work:
  *
@@ -355,6 +359,76 @@ DeviceType ResolveDeviceType(const BuildProp& build_prop, const IniFile& config_
     return DeviceType::kUnknown;
 }
 
+bool ShouldSkipInReadOnlyOverlay(const fs::path& filename, const fs::path& vmstate_filename) {
+    return IsAvdSessionLockFile(filename) || filename == CORE_HARDWARE_INI ||
+           filename == vmstate_filename ||
+           absl::EqualsIgnoreCase(filename.extension().string(), ".lock");
+}
+
+// Populates an ephemeral -read-only directory with stacked QCoW2 overlays and
+// copied configuration files via `ShallowCopyDirectory`, skipping locks,
+// hardware-qemu.ini, and snapshots.
+absl::Status PopulateReadOnlyOverlayDir(const fs::path& src_dir, const fs::path& dst_dir) {
+    auto wrap_error = [&](const absl::Status& s, const fs::path& base_dir) {
+        return absl::Status(
+                s.code(),
+                absl::StrFormat(
+                        "Failed to populate -read-only session directory '%s' from AVD directory "
+                        "'%s': %s. Free disk space in the temporary directory, or launch without "
+                        "-read-only (with -wipe-data if base disk overlays are corrupt).",
+                        dst_dir.string(), base_dir.string(), s.message()));
+    };
+
+    const absl::StatusOr<fs::path> abs_src_dir = base::file::make_absolute(src_dir);
+    if (!abs_src_dir.ok()) {
+        return wrap_error(abs_src_dir.status(), src_dir);
+    }
+    const fs::path norm_src_dir = abs_src_dir->lexically_normal();
+    const fs::path vmstate_filename =
+            ::goldfish::snapshot::FileSnapshotStore({}, /*snapshot_version=*/0)
+                    .VmStateImage()
+                    .filename();
+    if (const absl::Status s = ::goldfish::fsimage::ShallowCopyDirectory(
+                norm_src_dir, dst_dir,
+                [&](const fs::path& src_path, const fs::file_type type) {
+                    return type == fs::file_type::regular &&
+                           !ShouldSkipInReadOnlyOverlay(src_path.filename(), vmstate_filename);
+                });
+        !s.ok()) {
+        return wrap_error(s, norm_src_dir);
+    }
+
+    // ShallowCopyDirectory intentionally skips raw .img files and only stacks
+    // overlays onto existing .qcow2 files. However, a newly created Studio AVD
+    // (e.g., mksdcard-generated sdcard.img before first boot) or an AVD after
+    // Studio's "Wipe Data" action (which deletes .qcow2 overlays while keeping
+    // sdcard.img / userdata.img) legitimately has known mutable disk .img files
+    // with no .qcow2 yet. Wrap any such unwrapped base disk .img in a .qcow2
+    // overlay so configure_drives attaches the base image instead of ignoring
+    // sdcard.img or formatting a fresh 6 GiB userdata.img inside dst_dir.
+    constexpr std::array<Avd::ImageType, 5> kLocalMutableDisks = {
+        Avd::ImageType::USERDATA_OLD, Avd::ImageType::USERDATA, Avd::ImageType::SDCARD,
+        Avd::ImageType::SDCARD_EMU,   Avd::ImageType::CACHE,
+    };
+    for (const Avd::ImageType disk : kLocalMutableDisks) {
+        const fs::path img_name = Avd::GetImageFilename(disk);
+        const fs::path src_img = norm_src_dir / img_name;
+        if (!base::file::is_file(src_img)) {
+            continue;
+        }
+        fs::path qcow2_name = img_name;
+        qcow2_name.concat(".qcow2");
+        const fs::path dst_qcow2 = dst_dir / qcow2_name;
+        if (!base::file::exists(dst_qcow2)) {
+            if (const absl::Status s = ::goldfish::fsimage::CreateQcow2Overlay(dst_qcow2, src_img);
+                !s.ok()) {
+                return wrap_error(s, norm_src_dir);
+            }
+        }
+    }
+    return absl::OkStatus();
+}
+
 }  // namespace
 
 class FileBackedAvd : public Avd {
@@ -378,63 +452,25 @@ class FileBackedAvd : public Avd {
     const HardwareConfig& Hw() const override { return hw_cfg_; }
 
     absl::Status PrepareWritableState(const AvdWritableOptions& options) override {
-        if (!base::file::is_dir(content_path_)) {
-            if (!base::file::exists(content_path_)) {
-                if (auto s = base::file::mkdir_recursive(content_path_, 0755); !s.ok()) {
-                    return absl::InternalError(
-                            absl::StrCat("Could not create the avd path: ", content_path_.string(),
-                                         ", Status: ", s));
-                }
-            } else {
-                return absl::InvalidArgumentError(
-                        absl::StrCat("The AVD content directory exists but is not a directory: ",
-                                     content_path_.string()));
+        if (read_only_temp_dir_.has_value()) {
+            return absl::FailedPreconditionError(absl::StrFormat(
+                    "Read-only session directory '%s' is already initialized for AVD '%s'",
+                    content_path_.string(), name_));
+        }
+
+        if (options.read_only) {
+            ASSIGN_OR_RETURN(ScopedTempDir tmp_dir, ScopedTempDir::Create("android-emu-ro"));
+            fs::path target_dir = tmp_dir.Path();
+            if (base::file::is_dir(content_path_)) {
+                RETURN_IF_ERROR(PopulateReadOnlyOverlayDir(content_path_, target_dir));
             }
+            RETURN_IF_ERROR(PrepareContentDirectory(target_dir, options));
+            content_path_ = std::move(target_dir);
+            read_only_temp_dir_ = std::move(tmp_dir);
+            return absl::OkStatus();
         }
 
-        if (!base::file::can_read(content_path_)) {
-            return absl::PermissionDeniedError(
-                    absl::StrCat("The AVD content directory exists but is not readable: ",
-                                 content_path_.string()));
-        }
-
-        if (!base::file::can_write(content_path_)) {
-            return absl::PermissionDeniedError(
-                    absl::StrCat("The AVD content directory exists but is not writable: ",
-                                 content_path_.string()));
-        }
-
-        if (options.wipe_data) {
-            LOG(WARNING) << "Performing factory reset: clearing AVD for an initial cold boot";
-            for (const auto& entry : base::file::scan_dir(content_path_)) {
-                if (ShouldPreserveOnWipeData(entry.filename())) {
-                    continue;
-                }
-                if (auto s = base::file::rm_recursive(entry); !s.ok()) {
-                    LOG(ERROR) << "Factory reset failed: unable to remove AVD file "
-                               << entry.string() << " - " << s;
-                    return absl::InternalError("AVD wipe data failed");
-                }
-            }
-        }
-
-        if (options.verbose) {
-            LOG(INFO) << "Listing avd content directory (" << content_path_ << "):";
-            for (const auto& path : base::file::scan_dir_recursive(content_path_)) {
-                LOG(INFO) << "    " << path.lexically_relative(content_path_).string();
-            }
-        }
-
-        // Save to CORE_HARDWARE_INI as well; embedded UI and tools expect it.
-        const fs::path hw_path = content_path_ / CORE_HARDWARE_INI;
-        IniFile hw_config(hw_path);
-        hw_cfg_.Write(&hw_config);
-        if (!hw_config.WriteDiscardingEmpty()) {
-            return absl::InternalError(
-                    absl::StrCat("Failed to write hardware config: ", hw_path.string()));
-        }
-
-        return absl::OkStatus();
+        return PrepareContentDirectory(content_path_, options);
     }
 
     android_studio::EmulatorAvdInfo::EmulatorAvdImageKind ImageKind() const override {
@@ -680,6 +716,71 @@ class FileBackedAvd : public Avd {
     }
 
   private:
+    absl::Status PrepareContentDirectory(const fs::path& target_dir,
+                                         const AvdWritableOptions& options) {
+        const absl::string_view dir_label =
+                options.read_only ? "read-only session directory" : "AVD content directory";
+        if (!base::file::is_dir(target_dir)) {
+            if (!base::file::exists(target_dir)) {
+                if (auto s = base::file::mkdir_recursive(target_dir, 0755); !s.ok()) {
+                    return absl::Status(
+                            s.code(),
+                            absl::StrFormat("Could not create %s for AVD '%s' at '%s': %s",
+                                            dir_label, name_, target_dir.string(), s.message()));
+                }
+            } else {
+                return absl::InvalidArgumentError(
+                        absl::StrFormat("The %s for AVD '%s' exists but is not a directory: %s",
+                                        dir_label, name_, target_dir.string()));
+            }
+        }
+
+        if (!base::file::can_read(target_dir)) {
+            return absl::PermissionDeniedError(absl::StrFormat(
+                    "The %s for AVD '%s' exists but is not readable: %s. Check directory "
+                    "permissions.",
+                    dir_label, name_, target_dir.string()));
+        }
+
+        if (!base::file::can_write(target_dir)) {
+            return absl::PermissionDeniedError(absl::StrFormat(
+                    "The %s for AVD '%s' exists but is not writable: %s. Check directory "
+                    "permissions.",
+                    dir_label, name_, target_dir.string()));
+        }
+
+        if (!options.read_only && options.wipe_data) {
+            LOG(WARNING) << "Performing factory reset: clearing AVD for an initial cold boot";
+            for (const auto& entry : base::file::scan_dir(target_dir)) {
+                if (ShouldPreserveOnWipeData(entry.filename())) {
+                    continue;
+                }
+                if (auto s = base::file::rm_recursive(entry); !s.ok()) {
+                    LOG(ERROR) << "Factory reset failed: unable to remove AVD file "
+                               << entry.string() << " - " << s;
+                    return absl::InternalError("AVD wipe data failed");
+                }
+            }
+        }
+
+        if (options.verbose) {
+            LOG(INFO) << "Listing avd content directory (" << target_dir << "):";
+            for (const auto& path : base::file::scan_dir_recursive(target_dir)) {
+                LOG(INFO) << "    " << path.lexically_relative(target_dir).string();
+            }
+        }
+
+        // Save to CORE_HARDWARE_INI as well; embedded UI and tools expect it.
+        const fs::path hw_path = target_dir / CORE_HARDWARE_INI;
+        IniFile hw_config(hw_path);
+        hw_cfg_.Write(&hw_config);
+        if (!hw_config.WriteDiscardingEmpty()) {
+            return absl::InternalError(
+                    absl::StrCat("Failed to write hardware config: ", hw_path.string()));
+        }
+        return absl::OkStatus();
+    }
+
     std::string name_;  // AVD config name (`-avd <name>` / `<name>.ini`), returned by `avd name`.
     std::string id_;    // Per-launch instance ID (`-id <id>`, or `name_`), returned by `avd id`.
     CpuArchitecture arch_;
@@ -690,7 +791,9 @@ class FileBackedAvd : public Avd {
     BuildProp build_ini_;
     HardwareConfig hw_cfg_;
 
-    fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/
+    std::optional<ScopedTempDir> read_only_temp_dir_;
+    fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/ (or ephemeral -read-only dir in
+                             // read_only_temp_dir_)
 };
 
 namespace {

@@ -166,7 +166,7 @@ TEST_F(PrelaunchTest, ContendedSessionLockAbortsBeforePrepareWritableState) {
     ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
     const auto& exit = std::get<PrelaunchExit>(result);
     EXPECT_EQ(exit.exit_code, 1);
-    EXPECT_THAT(exit.studio_fatal_message, HasSubstr("Another emulator instance is running"));
+    EXPECT_THAT(exit.studio_fatal_message, HasSubstr("already running in writable mode"));
 }
 
 TEST_F(PrelaunchTest, PreparesWritableAndDatadirSessions) {
@@ -360,6 +360,46 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityC
 
     ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
     EXPECT_FALSE(observed_guest_angle);
+}
+
+TEST_F(PrelaunchTest, ReadOnlySessionAllowsConcurrentLocksAndSkipsWritingQemuVersion) {
+    ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(std::nullopt)));
+    EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
+
+    AvdWritableOptions observed_opts1;
+    AvdWritableOptions observed_opts2;
+    EXPECT_CALL(avd_, PrepareWritableState(_))
+            .WillOnce([&observed_opts1](const AvdWritableOptions& o) {
+                observed_opts1 = o;
+                return absl::OkStatus();
+            })
+            .WillOnce([&observed_opts2](const AvdWritableOptions& o) {
+                observed_opts2 = o;
+                return absl::OkStatus();
+            });
+
+    AndroidOptions opts{};
+    opts.read_only = true;
+    PrelaunchResult r1 = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+    PrelaunchResult r2 = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(r1));
+    ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(r2));
+    EXPECT_TRUE(observed_opts1.read_only);
+    EXPECT_TRUE(observed_opts2.read_only);
+    EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
 }
 
 }  // namespace

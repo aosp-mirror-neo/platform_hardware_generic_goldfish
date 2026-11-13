@@ -33,6 +33,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/synchronization/mutex.h"
@@ -54,10 +55,12 @@
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/fsimage/qcow2.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/metrics_writer.h"
 #include "goldfish/metrics/studio_file_metrics_writer.h"
 #include "goldfish/network/endpoint.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "host-common/constants.h"
 #include "launch_qemu/cpu_device.h"
 #include "launch_qemu/launch_qemu.h"
@@ -226,8 +229,8 @@ class LauncherTest : public testing::Test {
             reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
         }
         if (!avd_session_lock.has_value()) {
-            absl::StatusOr<AvdSessionLock> acquired =
-                    AvdSessionLock::Acquire(avd->GetContentPath(), avd->Name());
+            absl::StatusOr<AvdSessionLock> acquired = AvdSessionLock::Acquire(
+                    avd->GetContentPath(), avd->Name(), {.read_only = opts.read_only != 0});
             if (!acquired.ok()) {
                 return acquired.status();
             }
@@ -2167,6 +2170,166 @@ TEST_F(LauncherTest, ShutdownFallsBackToKillWhenDiscoveryDirectoryIsNotADirector
     EXPECT_EQ(RunLauncher(std::move(avd)), 0);
     trigger.join();
     log.StopCapturingLogs();
+}
+
+TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    constexpr std::string_view kAbi = "arm64-v8a";
+#else
+    constexpr std::string_view kAbi = "x86_64";
+#endif
+    const fs::path sysimg_dir = user_paths.sdk_directory / "sysimg";
+    fs::create_directories(sysimg_dir / "data");
+    std::ofstream(sysimg_dir / "data" / "empty_data_disk").close();
+    for (const char* f :
+         {"kernel-ranchu", "ramdisk.img", "system.img", "vendor.img", "encryptionkey.img",
+          "VerifiedBootParams.textproto", "advancedFeatures.ini"}) {
+        std::ofstream(sysimg_dir / f).close();
+    }
+    {
+        std::ofstream bp(sysimg_dir / "build.prop");
+        bp << "ro.system.build.version.sdk=36\nro.product.cpu.abi=" << kAbi
+           << "\nro.build.type=userdebug\n";
+    }
+
+    auto create_real_avd = [&](const std::string& name) {
+        const fs::path avd_dir = user_paths.avd_directory / (name + ".avd");
+        fs::create_directories(avd_dir);
+        {
+            std::ofstream ini(user_paths.avd_directory / (name + ".ini"));
+            ini << "path=" << avd_dir.string() << "\ntarget=android-36\n";
+        }
+        {
+            std::ofstream cfg(avd_dir / "config.ini");
+            cfg << "AvdId=" << name << "\nabi.type=" << kAbi
+                << "\nimage.sysdir.1=sysimg\nhw.sdCard=yes\nsdcard.size=64M\n"
+                   "hw.lcd.width=1080\nhw.lcd.height=2400\n";
+        }
+        return avd_dir;
+    };
+
+    opts.read_only = true;
+    char partition_size[] = "64";
+    opts.partition_size = partition_size;
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{.modem_simulator = "localhost:5678"};
+
+    // 1. Fresh unbooted AVD (config.ini only): materializes userdata + sdcard.emu in ro_temp_dir,
+    // leaving base_dir with only config.ini.
+    {
+        const fs::path base_dir = create_real_avd("fresh_ro");
+        ASSERT_OK_AND_ASSIGN(
+                auto avd, Avd::Load({.opts = opts, .user_paths = user_paths, .name = "fresh_ro"}));
+        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        const fs::path ro_dir = avd->GetContentPath();
+
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt}};
+        ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
+        EXPECT_TRUE(android::base::file::is_file(ro_dir / "userdata.img"));
+        EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(ro_dir / "userdata.img.qcow2"));
+        EXPECT_TRUE(android::base::file::is_file(ro_dir / "sdcard.emu.img"));
+        EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(ro_dir / "sdcard.emu.img.qcow2"));
+        EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(ro_dir / "snapshots.qcow2",
+                                                           /*allow_empty_backing_path=*/true));
+        EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-loadvm")));
+        EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-savevm")));
+        EXPECT_FALSE(android::base::file::exists(base_dir / "userdata.img"));
+        EXPECT_FALSE(android::base::file::exists(base_dir / "sdcard.emu.img"));
+        EXPECT_FALSE(android::base::file::exists(base_dir / CORE_HARDWARE_INI));
+    }
+
+    // 2. Studio-created / Studio-wiped AVD (userdata.img + sdcard.img, no .qcow2s): wraps both
+    // base .img files in QCoW2 overlays without creating .img files in ro_dir or mutating base_dir.
+    {
+        const fs::path base_dir = create_real_avd("studio_wiped_ro");
+        {
+            std::ofstream(base_dir / "userdata.img") << std::string(4096, 'u');
+            std::ofstream(base_dir / "sdcard.img") << std::string(4096, 's');
+        }
+        ASSERT_OK_AND_ASSIGN(
+                auto avd,
+                Avd::Load({.opts = opts, .user_paths = user_paths, .name = "studio_wiped_ro"}));
+        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        const fs::path ro_dir = avd->GetContentPath();
+
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt}};
+        ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
+        EXPECT_FALSE(android::base::file::exists(ro_dir / "userdata.img"));
+        EXPECT_FALSE(android::base::file::exists(ro_dir / "sdcard.img"));
+        EXPECT_FALSE(android::base::file::exists(ro_dir / "sdcard.emu.img"));
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "userdata.img.qcow2"),
+                    ::absl_testing::IsOkAndHolds(base_dir / "userdata.img"));
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "sdcard.img.qcow2"),
+                    ::absl_testing::IsOkAndHolds(base_dir / "sdcard.img"));
+        EXPECT_FALSE(android::base::file::exists(base_dir / "userdata.img.qcow2"));
+        EXPECT_FALSE(android::base::file::exists(base_dir / "sdcard.img.qcow2"));
+        EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-loadvm")));
+    }
+
+    // 3. Dirty AVD with Quickboot snapshot: stacks QCoW2 overlays onto base .qcow2s, isolates
+    // snapshots.qcow2, omits -loadvm/-savevm, and leaves base snapshot metadata untouched.
+    {
+        const fs::path base_dir = create_real_avd("dirty_snap_ro");
+        {
+            std::ofstream(base_dir / "userdata.img") << std::string(4096, 'u');
+            std::ofstream(base_dir / "sdcard.img") << std::string(4096, 's');
+        }
+        ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "userdata.img.qcow2",
+                                                          base_dir / "userdata.img"));
+        ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "sdcard.img.qcow2",
+                                                          base_dir / "sdcard.img"));
+        ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "encryptionkey.img.qcow2",
+                                                          sysimg_dir / "encryptionkey.img"));
+        ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "snapshots.qcow2",
+                                                          android::base::StorageCapacity(0)));
+        fs::create_directories(base_dir / "snapshots" / "default_boot");
+        std::ofstream(base_dir / "snapshots" / "default_boot" / "version.txt") << "1\n";
+
+        ASSERT_OK_AND_ASSIGN(
+                auto avd,
+                Avd::Load({.opts = opts, .user_paths = user_paths, .name = "dirty_snap_ro"}));
+        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        const fs::path ro_dir = avd->GetContentPath();
+
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt}};
+        ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "userdata.img.qcow2"),
+                    ::absl_testing::IsOkAndHolds(base_dir / "userdata.img.qcow2"));
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "sdcard.img.qcow2"),
+                    ::absl_testing::IsOkAndHolds(base_dir / "sdcard.img.qcow2"));
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "encryptionkey.img.qcow2"),
+                    ::absl_testing::IsOkAndHolds(base_dir / "encryptionkey.img.qcow2"));
+        EXPECT_FALSE(android::base::file::exists(ro_dir / "snapshots"));
+        EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-loadvm")));
+        EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-savevm")));
+    }
 }
 
 }  // namespace

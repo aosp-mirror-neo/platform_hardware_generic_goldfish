@@ -466,8 +466,7 @@ TEST_F(SnapshotDeviceTest, NoSnapshotStillAttachesExistingVmStateImage) {
     {
         // A previous session with snapshots enabled created the image.
         FakeEmulator enabled;
-        EXPECT_CALL(enabled.mock_avd(), GetContentPath())
-                .WillRepeatedly(Return(temp_dir_.Path()));
+        EXPECT_CALL(enabled.mock_avd(), GetContentPath()).WillRepeatedly(Return(temp_dir_.Path()));
         EXPECT_CALL(enabled.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
         SnapshotDevice creator;
         ASSERT_OK(creator.initialize(enabled.config()));
@@ -535,6 +534,45 @@ TEST_F(SnapshotDeviceTest, EscapesCommaAndKeepsUtf8InContentPath) {
     // The non-ASCII part is covered by ElementsAreArray() above, which compares
     // against the same path::string() encoding the device used; a UTF-8 literal
     // would not match on a Windows host whose narrow strings are not UTF-8.
+}
+
+TEST_F(SnapshotDeviceTest, ReadOnlyDisablesQuickbootLoadAndSave) {
+    WriteSnapshotVersion(kSnapshotVersion);
+
+    AndroidOptions opts{};
+    opts.read_only = true;
+    FakeEmulator emu(opts);
+    EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(temp_dir_.Path()));
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
+
+    SnapshotDevice dev;
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedCmdline);
+    EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kDisabledCmdline);
+    EXPECT_FALSE(dev.is_enabled());
+    // Runtime gRPC snapshots remain available inside the ephemeral content dir.
+    EXPECT_TRUE(dev.snapshots_enabled());
+    EXPECT_TRUE(IsVmStateImage(vmstate_image()));
+    EXPECT_THAT(dev.getQemuParameters(emu.config()), ElementsAreArray(WithVmState({})));
+}
+
+TEST_F(SnapshotDeviceTest, ReadOnlyWithStrictSnapshotLoadFails) {
+    WriteSnapshotVersion(kSnapshotVersion);
+
+    AndroidOptions opts{};
+    opts.read_only = true;
+    opts.strict_snapshot_load = true;
+    FakeEmulator emu(opts);
+    EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(temp_dir_.Path()));
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
+
+    SnapshotDevice dev;
+    EXPECT_THAT(dev.initialize(emu.config()),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         ::testing::AllOf(
+                                 ::testing::HasSubstr("Unable to load snapshot 'default_boot'"),
+                                 ::testing::HasSubstr("-read-only is set"),
+                                 ::testing::HasSubstr("snapshots are not copied into read-only"))));
 }
 
 }  // namespace android::goldfish::test

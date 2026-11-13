@@ -46,8 +46,9 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
                            << " is not compatible with this emulator. Last run QEMU version: "
                            << **last_run_qemu_version
                            << ", compatible QEMU version: " << kCompatibleQemuVersion
-                           << ". Use -wipe-data option to reset the AVD data and use this "
-                              "emulator.";
+                           << ". Use -wipe-data"
+                           << (inputs.opts.read_only ? " (without -read-only)" : "")
+                           << " option to reset the AVD data and use this emulator.";
                 return PrelaunchExit{.exit_code = 1};
             }
             VLOG(1) << "AVD last run QEMU version is compatible.";
@@ -80,6 +81,7 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         };
     }
 
+    inputs.lock_options.read_only = inputs.lock_options.read_only || (inputs.opts.read_only != 0);
     absl::StatusOr<AvdSessionLock> avd_lock = AvdSessionLock::Acquire(
             inputs.avd.GetContentPath(), inputs.avd.Name(), inputs.lock_options);
     if (!avd_lock.ok()) {
@@ -96,11 +98,13 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
     if (const absl::Status prep_status =
                 inputs.avd.PrepareWritableState(AvdWritableOptions::From(inputs.opts));
         !prep_status.ok()) {
-        LOG(ERROR) << prep_status;
+        LOG(ERROR) << "Failed to prepare "
+                   << (inputs.opts.read_only ? "read-only session" : "writable state")
+                   << " for AVD '" << inputs.avd.Name() << "': " << prep_status;
         return PrelaunchExit{.exit_code = 1};
     }
 
-    if (set_qemu_version) {
+    if (!inputs.opts.read_only && set_qemu_version) {
         LOG(INFO) << "Setting AVD last run compatible QEMU version to " << kCompatibleQemuVersion;
         if (const absl::Status s = inputs.avd.SetLastRunQemuVersion(kCompatibleQemuVersion);
             !s.ok()) {
