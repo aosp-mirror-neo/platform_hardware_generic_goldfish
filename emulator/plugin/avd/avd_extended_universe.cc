@@ -47,6 +47,7 @@
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
 #include "goldfish/vsock/clear.h"
+#include "hw_config_snapshot_props.h"
 
 // clang-format off
 // IWYU pragma: begin_keep
@@ -91,21 +92,6 @@ std::vector<VCpuEventLoop> createVCpuEventLoops() {
 std::string GetCurrentVkIcd() {
     std::string vk_icd = android::base::System::Get()->GetEnvironmentVariable("ANDROID_EMU_VK_ICD");
     return vk_icd;
-}
-
-// note: when the avd is moved to different location,
-// the path (such as disk_systemPartition_initPath, or disk_systemPartition_path)
-// will change, and that is typical use case
-// and should not invalidate snapshot; firstboot properties
-// are deprecated and not a factor to consider either.
-// in addition, the avd home or sdk root are not valid reason
-// to invalidet snapshot. we will likely add more factors to
-// ignore in the future. after the exclude, most of the properties
-// are important such as all the ones start with hw_, or size related
-bool IsExcludedProp(std::string_view name) {
-    return name.find("path") != std::string_view::npos ||
-           name.find("Path") != std::string_view::npos || name.find("firstboot") == 0 ||
-           name == "android_sdk_root" || name == "android_sdk_home" || name == "android_avd_home";
 }
 
 }  // namespace
@@ -479,57 +465,7 @@ void AvdExtendedUniverse::OnSaveProps(archive::IWriter& writer) const {
     writer << platform;
     writer << vk_icd;
 
-    class HwCfgWriterVisitor {
-      public:
-        HwCfgWriterVisitor(archive::IWriter& writer) : mWriter(writer) {}
-
-        void operator()(const char* name, bool val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, int32_t val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, const std::string& val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, double val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, const android::goldfish::StorageCapacity& val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << static_cast<uint64_t>(val.Bytes());
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val.Bytes();
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-
-      private:
-        archive::IWriter& mWriter;
-    };
-
-    HwCfgWriterVisitor visitor(writer);
-    p.hw_config.Accept(visitor);
+    SaveHwConfigProps(writer, p.hw_config);
 }
 
 void AvdExtendedUniverse::OnSavePhysicalState(archive::IWriter& writer) const {
@@ -640,101 +576,12 @@ absl::Status AvdExtendedUniverse::OnLoadProps(archive::IReader& reader) {
         }
     }
 
-    class HwCfgReaderVisitor {
-      public:
-        HwCfgReaderVisitor(archive::IReader& reader, bool& ok, bool& stream_ok)
-                : mReader(reader), mOk(ok), mStreamOk(stream_ok) {}
-
-        void operator()(const char* name, bool val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            bool loaded = false;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
+    if (stream_ok) {
+        if (const absl::Status s = VerifyHwConfigProps(reader, p.hw_config); !s.ok()) {
+            ok = false;
+            stream_ok = !absl::IsDataLoss(s);
         }
-        void operator()(const char* name, int32_t val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            int32_t loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, const std::string& val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            std::string loaded;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                // Allow `-id` (`avd_id`) to vary across runs (e.g. Gradle Managed Devices
-                // restoring a shared snapshot under per-instance `-id` values) while still
-                // reading its serialized string so the snapshot stream layout is unchanged.
-                if (std::string_view(name) == "avd_id") {
-                    return;
-                }
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, double val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            double loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, const android::goldfish::StorageCapacity& val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            uint64_t loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val.Bytes()) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val.Bytes() << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-
-      private:
-        archive::IReader& mReader;
-        bool& mOk;
-        bool& mStreamOk;
-    };
-
-    HwCfgReaderVisitor visitor(reader, ok, stream_ok);
-    p.hw_config.Accept(visitor);
+    }
 
     if (!stream_ok) {
         return absl::DataLossError("Failed to read AVD properties from snapshot stream");

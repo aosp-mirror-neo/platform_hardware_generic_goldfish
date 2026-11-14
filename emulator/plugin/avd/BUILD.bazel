@@ -49,6 +49,7 @@ cc_library(
         ":avd_universe",
         ":global_event_loop",
         ":gralloc_impl",
+        ":hw_config_snapshot_props",
         ":vcpu_event_loop",
         "//emulator/crashreport:crash_reporter",
         "//emulator/launcher:constants",
@@ -254,4 +255,32 @@ cc_library(
         "vcpu_event_loop.h",
     ],
     deps = ["@qemu//:qemu-headers-exported"],
+)
+
+cc_library(
+    name = "hw_config_snapshot_props",
+    srcs = ["hw_config_snapshot_props.cc"],
+    hdrs = ["hw_config_snapshot_props.h"],
+    deps = [
+        "//emulator/libs/archive",
+        "//emulator/libs/archive:collections",
+        "//emulator/libs/hardware_config",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+cc_test(
+    name = "hw_config_snapshot_props_test",
+    size = "small",
+    srcs = ["hw_config_snapshot_props_test.cc"],
+    deps = [
+        ":hw_config_snapshot_props",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/hardware_config",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest",
+    ],
 )
