@@ -129,8 +129,8 @@ cc_test(
     deps = [
         ":qcow2",
         ":shallow_copy",
-        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
+        "//emulator/libs/storage",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status",
