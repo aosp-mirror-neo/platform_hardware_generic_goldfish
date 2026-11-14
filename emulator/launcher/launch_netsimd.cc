@@ -14,7 +14,9 @@
 
 #include "launch_netsimd.h"
 
+#include <chrono>
 #include <filesystem>
+#include <string_view>
 #include <thread>
 
 #include "absl/log/log.h"
@@ -23,13 +25,17 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/time/time.h"
+#include "google/protobuf/empty.pb.h"
 
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
+#include "android/emulation/control/absl_status_translate.h"
 #include "android/goldfish/ini_file.h"
 #include "android/status/status_macros.h"
 #include "goldfish/async/launch_config.h"
 #include "goldfish/network/dns_resolver.h"
+#include "netsim/cell.grpc.pb.h"
+#include "netsim/frontend.grpc.pb.h"
 
 namespace android::goldfish::netsim {
 
@@ -62,6 +68,40 @@ fs::path GetNetsimDiscoveryDir() {
 #endif
 }
 
+// Verifies that the target endpoint serves the `netsimd` gRPC protocol across
+// `netsim.ini` discovery, explicit `-packet-streamer-endpoint` overrides, and
+// newly spawned `netsimd` instances (preventing false positives when a dead
+// `netsimd`'s port in `netsim.ini` is recycled to an unrelated HTTP/2 server
+// or an explicit endpoint is not a live `netsimd`). Probe `CellService::List`
+// first (`netsimd` registers it whether or not `--no-cli-ui` is passed, whereas
+// `FrontendService` is omitted under `--no-cli-ui` when `NetsimCliUi` is
+// disabled), and on `UNIMPLEMENTED` fall back to `FrontendService::GetVersion`
+// for older `netsimd` builds that predate `CellService`.
+absl::Status VerifyNetsimdGrpcServer(
+        android::emulation::control::BlockingEmulatorGrpcClient& client,
+        std::chrono::system_clock::time_point rpc_deadline) {
+    using ::android::emulation::control::GrpcStatusToAbslStatus;
+    {
+        ASSIGN_OR_RETURN(auto cell_stub, client.Stub<::netsim::cell::CellService>());
+        ASSIGN_OR_RETURN(auto context, client.NewContext());
+        context->set_deadline(rpc_deadline);
+        const ::netsim::cell::ListCellsRequest req;
+        ::netsim::cell::ListCellsResponse resp;
+        const absl::Status status =
+                GrpcStatusToAbslStatus(cell_stub->List(context.get(), req, &resp));
+        if (!absl::IsUnimplemented(status)) {
+            return status;
+        }
+    }
+
+    ASSIGN_OR_RETURN(auto stub, client.Stub<::netsim::frontend::FrontendService>());
+    ASSIGN_OR_RETURN(auto context, client.NewContext());
+    context->set_deadline(rpc_deadline);
+    const ::google::protobuf::Empty req;
+    ::netsim::frontend::VersionResponse resp;
+    return GrpcStatusToAbslStatus(stub->GetVersion(context.get(), req, &resp));
+}
+
 }  // namespace
 
 int NetsimConnector::ReadNetsimPort() {
@@ -79,6 +119,8 @@ int NetsimConnector::ReadNetsimPort() {
 absl::StatusOr<NetsimConnection_ptr> NetsimConnector::ConnectToNetsim(
         const std::string& endpoint, absl::Duration connection_deadline) {
     VLOG(1) << "Trying to connect to netsimd at: " << endpoint;
+    const auto rpc_deadline =
+            std::chrono::system_clock::now() + absl::ToChronoMilliseconds(connection_deadline);
     android::emulation::control::Endpoint endpoint_config;
     endpoint_config.set_target(endpoint);
 
@@ -86,6 +128,15 @@ absl::StatusOr<NetsimConnection_ptr> NetsimConnector::ConnectToNetsim(
                                           .WithEndpoint(endpoint_config)
                                           .BuildBlocking());
     RETURN_IF_ERROR(client->Connect(connection_deadline));
+    if (absl::Status probe = VerifyNetsimdGrpcServer(*client, rpc_deadline); !probe.ok()) {
+        const std::string detail = probe.message().empty() ? absl::StatusCodeToString(probe.code())
+                                                           : std::string(probe.message());
+        return absl::Status(probe.code(),
+                            absl::StrCat("gRPC server at '", endpoint,
+                                         "' failed the netsimd probe (CellService::List, "
+                                         "FrontendService::GetVersion): ",
+                                         detail));
+    }
     return client;
 }
 
@@ -193,8 +244,8 @@ absl::StatusOr<NetsimConnection_ptr> NetsimConnector::Run() {
                     << existing_port;
             return conn;
         }
-        LOG(WARNING) << "Existing netsimd at port " << existing_port << " is unreachable ("
-                     << conn.status()
+        LOG(WARNING) << "Existing netsimd at port " << existing_port
+                     << " is unreachable or not a netsimd server (" << conn.status()
                      << "). Assuming stale discovery file; proceeding to launch a new instance.";
     }
 

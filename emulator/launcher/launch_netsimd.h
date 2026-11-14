@@ -54,10 +54,11 @@ class NetsimConnector {
 
     absl::StatusOr<NetsimConnection_ptr> Run();
 
-  private:
-    static int ReadNetsimPort();
     static absl::StatusOr<NetsimConnection_ptr> ConnectToNetsim(const std::string& endpoint,
                                                                 absl::Duration connection_deadline);
+
+  private:
+    static int ReadNetsimPort();
 
     absl::StatusOr<int> WaitForNewPort(int stale_port, absl::Duration timeout);
 

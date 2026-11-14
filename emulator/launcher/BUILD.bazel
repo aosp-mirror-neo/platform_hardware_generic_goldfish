@@ -514,6 +514,10 @@ cc_library(
     name = "launch_netsimd",
     srcs = ["launch_netsimd.cc"],
     hdrs = ["launch_netsimd.h"],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":feature_flags",
         ":input_paths",
@@ -531,18 +535,45 @@ cc_library(
         "@abseil-cpp//absl/time",
         "@grpc//:grpc++",
     ],
+    implementation_deps = [
+        "//emulator/libs/grpc_utils:absl_translate",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@protobuf",
+    ],
 )
 
 cc_test(
     name = "launch_netsimd_test",
     size = "small",
     srcs = ["launch_netsimd_test.cc"],
+    linkopts = select({
+        "@platforms//os:macos": ["-undefined error"],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":feature_flags",
         ":launch_netsimd",
+        "//emulator/libs/file",
+        "//emulator/libs/grpc_client",
+        "//emulator/libs/ini_file",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@grpc//:grpc++",
+        "@protobuf",
     ],
 )
 
