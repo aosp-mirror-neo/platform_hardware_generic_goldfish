@@ -270,8 +270,12 @@ absl::StatusOr<SystemImagePaths> ResolveSystemImagePaths(const std::vector<fs::p
         vendor_prop.ok()) {
         paths.vendor_build_properties = *vendor_prop;
     }
-    ASSIGN_OR_RETURN(paths.advanced_features,
-                     Search(search_paths, "advancedFeatures.ini", "advanced features"));
+    // Older system images (API 26 and below) don't ship advancedFeatures.ini. Without it, no
+    // guest features are enabled, matching the classic emulator.
+    if (auto advanced_features = Search(search_paths, "advancedFeatures.ini", "advanced features");
+        advanced_features.ok()) {
+        paths.advanced_features = *advanced_features;
+    }
     if (auto verified_boot =
                 Search(search_paths, "VerifiedBootParams.textproto", "verified boot parameters");
         verified_boot.ok()) {

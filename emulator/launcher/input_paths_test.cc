@@ -201,6 +201,25 @@ TEST_F(InputPathsTest, ResolveSystemImagePathsFallsBackToKernelRanchu64) {
     }
 }
 
+TEST_F(InputPathsTest, ResolveSystemImagePathsWithoutAdvancedFeatures) {
+    // API 26 and older system images don't ship advancedFeatures.ini.
+    fs::path sysimg_dir = tmp_->Path() / "sysimg_api24";
+    tmp_->MakeSubDir("sysimg_api24");
+
+    WriteToFile(sysimg_dir / "build.prop", "");
+    WriteToFile(sysimg_dir / "kernel-ranchu", "");
+    WriteToFile(sysimg_dir / "ramdisk.img", "");
+    WriteToFile(sysimg_dir / "system.img", "");
+
+    AndroidOptions opts = {};
+    ASSERT_OK_AND_ASSIGN(auto paths,
+                         ResolveSystemImagePaths({sysimg_dir}, opts, /*android_build=*/false));
+
+    EXPECT_TRUE(paths.advanced_features.empty());
+    EXPECT_EQ(paths.build_properties, sysimg_dir / "build.prop");
+    EXPECT_EQ(paths.system_image, sysimg_dir / "system.img");
+}
+
 TEST_F(InputPathsTest, ResolveSystemImagePathsWithSkinsDir) {
     fs::path sysimg_dir = tmp_->Path() / "sysimg";
     tmp_->MakeSubDir("sysimg");
