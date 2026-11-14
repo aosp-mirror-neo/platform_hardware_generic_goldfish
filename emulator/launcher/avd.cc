@@ -1100,6 +1100,13 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
     if (opts.camera_front && *opts.camera_front) {
         hw_cfg.hw_camera_front = opts.camera_front;
     }
+    // `-sdcard <file>` attaches an SD card even when config.ini doesn't set hw.sdCard=yes, like the
+    // classic emulator. Record it in the hardware config so hardware-qemu.ini and the snapshot
+    // compatibility checks (which compare hw_sdCard) agree with the drives that are attached.
+    if (opts.sdcard != nullptr && *opts.sdcard != '\0') {
+        hw_cfg.hw_sdCard = true;
+        hw_cfg.sdcard_path = opts.sdcard;
+    }
 
     const std::string id = (opts.id != nullptr && *opts.id != '\0') ? opts.id : name;
     hw_cfg.avd_name = name;

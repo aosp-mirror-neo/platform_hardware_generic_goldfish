@@ -103,7 +103,8 @@ struct SdCardConfig {
 };
 
 absl::StatusOr<SdCardConfig> GetSdCardConfig(const Avd& avd, const AndroidOptions& opts) {
-    if (fs::path sdcard_path(opts.sdcard ? opts.sdcard : avd.Hw().sdcard_path.c_str());
+    const bool has_sdcard_option = opts.sdcard != nullptr && opts.sdcard[0] != '\0';
+    if (fs::path sdcard_path(has_sdcard_option ? opts.sdcard : avd.Hw().sdcard_path.c_str());
         !sdcard_path.empty()) {
         if (!base::file::is_file(sdcard_path)) {
             return absl::NotFoundError(

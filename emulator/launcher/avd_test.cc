@@ -304,6 +304,43 @@ TEST_F(AvdTest, FinalizeSavesConfig) {
     EXPECT_GE(hw_config->GetInt("vm.heapSize", 0), 16);
 }
 
+TEST_F(AvdTest, SdCardCommandLineOptionEnablesSdCard) {
+    auto avd_dir = CreateTestAvd("test_avd", "android-30", 30);
+    WriteToFile(avd_dir / "config.ini", "target=android-30\nimage.sysdir.1=sysimg\n");
+    const fs::path sdcard = avd_dir / "option_sdcard_测试_🚀_é.img";
+    WriteToFile(sdcard, "");
+
+    // Without -sdcard, config.ini leaves the SD card off.
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        EXPECT_FALSE(avd->Hw().hw_sdCard);
+    }
+
+    // -sdcard turns it on and records the path, including in hardware-qemu.ini.
+    std::string sdcard_str = sdcard.string();
+    opts_.sdcard = sdcard_str.data();
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        ASSERT_OK(avd->PrepareWritableState());
+        EXPECT_TRUE(avd->Hw().hw_sdCard);
+        EXPECT_EQ(avd->Hw().sdcard_path, sdcard_str);
+
+        IniFile hw_config(avd_dir / "hardware-qemu.ini");
+        ASSERT_TRUE(hw_config.Read());
+        EXPECT_TRUE(hw_config.GetBool("hw.sdCard", false));
+        EXPECT_EQ(hw_config.GetString("sdcard.path", ""), sdcard_str);
+    }
+
+    // An empty -sdcard is ignored.
+    std::string empty_sdcard;
+    opts_.sdcard = empty_sdcard.data();
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        EXPECT_FALSE(avd->Hw().hw_sdCard);
+        EXPECT_TRUE(avd->Hw().sdcard_path.empty());
+    }
+}
+
 TEST_F(AvdTest, CameraCommandLineOverride) {
     auto avd_dir = CreateTestAvd("test_avd", "android-30", 30);
     WriteToFile(avd_dir / "config.ini",

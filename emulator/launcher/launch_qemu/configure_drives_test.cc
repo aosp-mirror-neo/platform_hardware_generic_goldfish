@@ -387,6 +387,37 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPath) {
     ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
 }
 
+TEST_F(ConfigureDrivesTest, AddDrivesEmptySdCardOptionKeepsConfiguredPath) {
+    const fs::path external_sdcard_path = launcher_path_ / "configured_sdcard_测试_🚀_é.img";
+    base::file::touch(external_sdcard_path).IgnoreError();
+
+    // An empty `-sdcard ""` must not shadow the sdcard.path from config.ini.
+    std::string empty_sdcard;
+    AndroidOptions opts{.sdcard = empty_sdcard.data()};
+    FakeEmulator emu(std::move(opts));
+    hw_.hw_sdCard = true;
+    hw_.sdcard_path = external_sdcard_path.string();
+    ConfigureMockAvd(emu.mock_avd());
+
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", external_sdcard_path,
+                                                    user_dir_ / "sdcard.external.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
+    EXPECT_CALL(mock_container,
+                addBlankWritableDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                      user_dir_ / "userdata.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
+
+    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+}
+
 TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPathMissingReturnsNotFound) {
     FakeEmulator emu;
     hw_.hw_sdCard = true;
