@@ -666,7 +666,7 @@ TEST_F(LegacyConsoleBridgeTest, WelcomeMessageDoesNotRequireAuthWhenDisabled) {
     auto ctx = bridge_->CreateContext();
     auto welcome = bridge_->WelcomeMessage(*ctx);
 
-    EXPECT_EQ(welcome, "Android Console: type 'help' for a list of commands\r\n");
+    EXPECT_EQ(welcome, "Android Console: type 'help' for a list of commands\r\nOK");
 }
 
 TEST_F(LegacyConsoleBridgeTest, RotateAdvancesClockwise) {
