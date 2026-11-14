@@ -235,6 +235,11 @@ class EmulatorControllerImpl final
         return sensor_service_.getPhysicalModel(*request, reply);
     }
 
+    Status setPosture(ServerContext* /*context*/, const Posture* request,
+                      Empty* /*reply*/) override {
+        return sensor_service_.setPosture(*request);
+    }
+
     Status rotateVirtualSceneCamera(ServerContext* /*context*/, const RotationRadian* request,
                                     Empty* /*reply*/) override {
         return sensor_service_.rotateVirtualSceneCamera(*request);

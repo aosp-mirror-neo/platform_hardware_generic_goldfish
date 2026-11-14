@@ -14,6 +14,7 @@
 #include "sensor_service.h"
 
 #include <glm/trigonometric.hpp>
+#include <gmock/gmock.h>
 
 #include <chrono>
 #include <limits>
@@ -33,6 +34,7 @@ using ::goldfish::sensors::PhysicalModel;
 using ::google::protobuf::Empty;
 using ::grpc::ServerContext;
 using ::grpc::Status;
+using ::testing::HasSubstr;
 
 class SensorServiceWrapper : public EmulatorController::Service {
   public:
@@ -63,6 +65,10 @@ class SensorServiceWrapper : public EmulatorController::Service {
                                          Empty* /*reply*/) override {
         return sensor_service_.setVirtualSceneCameraVelocity(*request);
     }
+    Status setPosture(ServerContext* /*context*/, const Posture* request,
+                      Empty* /*reply*/) override {
+        return sensor_service_.setPosture(*request);
+    }
 
   private:
     SensorServiceImpl& sensor_service_;
@@ -72,6 +78,7 @@ class SensorServiceTest : public GrcpServiceTest {
   protected:
     void SetUp() override {
         hw_ = android::goldfish::FakeHardwareConfig::GetHwConfig();
+        ConfigureHardware(hw_);
         physical_model_ = std::make_unique<PhysicalModel>(hw_, virtual_clock_);
         notification_store_ = std::make_unique<NotificationStore>(&notification_channel_);
         sensor_service_ =
@@ -82,6 +89,9 @@ class SensorServiceTest : public GrcpServiceTest {
     }
 
     EmulatorController::Service* getService() override { return service_wrapper_.get(); }
+
+    // Lets fixtures customize the hardware before the physical model and gRPC server start.
+    virtual void ConfigureHardware(android::goldfish::HardwareConfig& /*hw*/) {}
 
   protected:
     android::goldfish::HardwareConfig hw_;
@@ -353,6 +363,81 @@ TEST_F(SensorServiceTest, RejectsInvalidPhysicalModelTargets) {
         EXPECT_EQ(set_status.error_code(), StatusCode::INVALID_ARGUMENT)
                 << "Expected INVALID_ARGUMENT for setPhysicalModel target=" << raw_target;
     }
+}
+
+TEST_F(SensorServiceTest, SetPostureFailsOnNonFoldableDevice) {
+    ASSERT_FALSE(physical_model_->HasFoldableModel());
+
+    Posture request;
+    request.set_value(Posture::POSTURE_CLOSED);
+    Empty reply;
+    auto context = getContextWithTimeout();
+    const Status status = mStub->setPosture(context.get(), request, &reply);
+    EXPECT_EQ(status.error_code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_THAT(status.error_message(), HasSubstr("not configured as a foldable device"));
+}
+
+class FoldableSensorServiceTest : public SensorServiceTest {
+  protected:
+    // A one-hinge foldable that supports the closed and opened postures and starts opened.
+    void ConfigureHardware(android::goldfish::HardwareConfig& hw) override {
+        hw.hw_lcd_width = 1260;
+        hw.hw_lcd_height = 2400;
+        hw.hw_sensor_hinge = true;
+        hw.hw_sensor_hinge_count = 1;
+        hw.hw_sensor_hinge_type = 0;
+        hw.hw_sensor_hinge_sub_type = 1;
+        hw.hw_sensor_hinge_ranges = "0-180";
+        hw.hw_sensor_hinge_defaults = "180";
+        hw.hw_sensor_hinge_areas = "50-10";
+        hw.hw_sensor_posture_list = "1, 3";
+        hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-180";
+    }
+
+    Status SetPosture(Posture::PostureValue value) {
+        Posture request;
+        request.set_value(value);
+        Empty reply;
+        auto context = getContextWithTimeout();
+        return mStub->setPosture(context.get(), request, &reply);
+    }
+};
+
+TEST_F(FoldableSensorServiceTest, SetPostureRejectsOutOfRangeValues) {
+    ASSERT_TRUE(physical_model_->HasFoldableModel());
+
+    for (const auto value :
+         {Posture::POSTURE_UNKNOWN, Posture::POSTURE_MAX, static_cast<Posture::PostureValue>(-1)}) {
+        const Status status = SetPosture(value);
+        EXPECT_EQ(status.error_code(), StatusCode::FAILED_PRECONDITION)
+                << "posture=" << static_cast<int>(value);
+        EXPECT_THAT(status.error_message(), HasSubstr("Unsupported PostureValue"))
+                << "posture=" << static_cast<int>(value);
+        EXPECT_EQ(physical_model_->GetFoldablePosture(),
+                  ::goldfish::sensors::FoldablePostures::kOpened);
+    }
+}
+
+TEST_F(FoldableSensorServiceTest, SetPostureUpdatesFoldablePosture) {
+    ASSERT_TRUE(physical_model_->HasFoldableModel());
+
+    ASSERT_TRUE(SetPosture(Posture::POSTURE_CLOSED).ok());
+    EXPECT_EQ(physical_model_->GetFoldablePosture(),
+              ::goldfish::sensors::FoldablePostures::kClosed);
+
+    ASSERT_TRUE(SetPosture(Posture::POSTURE_OPENED).ok());
+    EXPECT_EQ(physical_model_->GetFoldablePosture(),
+              ::goldfish::sensors::FoldablePostures::kOpened);
+}
+
+TEST_F(FoldableSensorServiceTest, SetPostureRejectsPostureMissingFromHingeConfig) {
+    ASSERT_TRUE(physical_model_->HasFoldableModel());
+
+    const Status status = SetPosture(Posture::POSTURE_TENT);
+    EXPECT_EQ(status.error_code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_THAT(status.error_message(), HasSubstr("POSTURE_TENT"));
+    EXPECT_EQ(physical_model_->GetFoldablePosture(),
+              ::goldfish::sensors::FoldablePostures::kOpened);
 }
 
 }  // namespace android::emulation::control

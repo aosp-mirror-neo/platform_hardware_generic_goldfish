@@ -48,6 +48,10 @@ class SensorServiceImpl {
 
     grpc::Status getPhysicalModel(const PhysicalModelValue& request, PhysicalModelValue* reply);
 
+    // Sets the posture of a foldable device. Returns FAILED_PRECONDITION if the posture is out of
+    // range, the AVD isn't foldable, or its hinge configuration doesn't define the posture.
+    grpc::Status setPosture(const Posture& request);
+
     grpc::Status rotateVirtualSceneCamera(const RotationRadian& request);
 
     grpc::Status setVirtualSceneCameraVelocity(const Velocity& request);

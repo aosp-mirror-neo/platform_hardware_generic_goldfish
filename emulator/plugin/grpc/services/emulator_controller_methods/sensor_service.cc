@@ -15,11 +15,13 @@
 
 #include <glm/vec3.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+
 #include "android/emulation/control/absl_status_translate.h"
 
 namespace android {
@@ -133,6 +135,25 @@ grpc::Status InvalidPhysicalParameterTargetStatus(PhysicalModelValue::PhysicalTy
                          ". Expected a supported PhysicalModelValue::PhysicalType in [0, 19]."));
 }
 
+// Maps the gRPC posture to the sensor model's posture explicitly, so the two enums can't drift.
+std::optional<::goldfish::sensors::FoldablePostures> ToFoldablePosture(
+        Posture::PostureValue posture) {
+    switch (posture) {
+    case Posture::POSTURE_CLOSED:
+        return ::goldfish::sensors::FoldablePostures::kClosed;
+    case Posture::POSTURE_HALF_OPENED:
+        return ::goldfish::sensors::FoldablePostures::kHalfOpened;
+    case Posture::POSTURE_OPENED:
+        return ::goldfish::sensors::FoldablePostures::kOpened;
+    case Posture::POSTURE_FLIPPED:
+        return ::goldfish::sensors::FoldablePostures::kFlipped;
+    case Posture::POSTURE_TENT:
+        return ::goldfish::sensors::FoldablePostures::kTent;
+    default:
+        return std::nullopt;
+    }
+}
+
 }  // namespace
 
 SensorServiceImpl::SensorServiceImpl(
@@ -193,6 +214,36 @@ grpc::Status SensorServiceImpl::setPhysicalModel(const PhysicalModelValue& reque
     // Default to Step for now.
     const auto interpolation = ::PhysicalInterpolation::kStep;
     mPhysicalModel.SetPhysicalParameterValue(*parameter, data.data(), data.size(), interpolation);
+    return Status::OK;
+}
+
+grpc::Status SensorServiceImpl::setPosture(const Posture& request) {
+    const Posture::PostureValue posture = request.value();
+    const std::optional<::goldfish::sensors::FoldablePostures> foldable_posture =
+            ToFoldablePosture(posture);
+    if (!foldable_posture.has_value()) {
+        return Status(grpc::StatusCode::FAILED_PRECONDITION,
+                      absl::StrCat("Unsupported PostureValue: ", static_cast<int>(posture),
+                                   ". Expected a value in [1, 5] (POSTURE_CLOSED..POSTURE_TENT)."));
+    }
+    const ::goldfish::sensors::FoldableConfig* config =
+            mPhysicalModel.HasFoldableModel() ? mPhysicalModel.GetFoldableConfig() : nullptr;
+    if (config == nullptr) {
+        return Status(grpc::StatusCode::FAILED_PRECONDITION,
+                      "Cannot set posture: the active AVD is not configured as a foldable device.");
+    }
+    if (std::none_of(config->angles_to_postures.begin(), config->angles_to_postures.end(),
+                     [&](const ::goldfish::sensors::AnglesToPosture& atp) {
+                         return atp.posture == *foldable_posture;
+                     })) {
+        return Status(grpc::StatusCode::FAILED_PRECONDITION,
+                      absl::StrCat("Posture ", Posture::PostureValue_Name(posture), " (",
+                                   static_cast<int>(posture),
+                                   ") is not supported by this foldable AVD's hinge "
+                                   "configuration."));
+    }
+    mPhysicalModel.SetTargetPosture(static_cast<float>(*foldable_posture),
+                                    ::PhysicalInterpolation::kStep);
     return Status::OK;
 }
 
