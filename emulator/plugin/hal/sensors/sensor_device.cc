@@ -252,8 +252,11 @@ class SensorDevice : public ISensorDevice {
         this->self_ = shared_from_this();
         // Note, the timer will be scheduled after the guest requests it.
         timer_ = loop_->CreateTimer([this] {
+            if (enabled_mask_ == 0) {
+                return false;
+            }
             Tick();
-            return true;
+            return enabled_mask_ != 0;
         });
     };
 
@@ -308,8 +311,11 @@ class SensorDevice : public ISensorDevice {
         DCHECK(loop_->IsOnLoopThread()) << "OnRestore must be called from the event loop!";
         this->self_ = shared_from_this();
         timer_ = loop_->CreateTimer([this] {
+            if (enabled_mask_ == 0) {
+                return false;
+            }
             Tick();
-            return true;
+            return enabled_mask_ != 0;
         });
         if (enabled_mask_ != 0) {
             // The guest is still waiting for reports: send one right away,

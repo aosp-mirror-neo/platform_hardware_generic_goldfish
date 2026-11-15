@@ -138,6 +138,29 @@ TEST_F(SensorDeviceTest, timeKeepsOnRolling) {
     EXPECT_THAT(CountOccurrences(test_socket_->storage, "guest-sync:"), Gt(10));
 }
 
+TEST_F(SensorDeviceTest, disablingAllSensorsDisarmsRepeatingTimer) {
+    clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set-delay:10");
+    for (const char* sensor :
+         {"acceleration", "gyroscope", "magnetic-field", "orientation", "temperature", "proximity",
+          "light", "pressure", "humidity", "magnetic-field-uncalibrated", "gyroscope-uncalibrated",
+          "hinge-angle0", "hinge-angle1", "hinge-angle2", "heart-rate", "rgbc-light", "wrist-tilt",
+          "acceleration-uncalibrated"}) {
+        Receive(absl::StrFormat("set:%s:0", sensor));
+    }
+    Clear();
+
+    // Advance well past multiple 10ms intervals: the timer must disarm without sending sync ticks.
+    client_loop_->AdvanceClock(absl::Seconds(2));
+    EXPECT_THAT(test_socket_->storage, Eq(""));
+
+    // Re-enabling a sensor resumes periodic ticks.
+    Receive("set:acceleration:1");
+    Clear();
+    client_loop_->AdvanceClock(absl::Milliseconds(10));
+    EXPECT_THAT(CountOccurrences(test_socket_->storage, "acceleration:"), Eq(1));
+}
+
 // --- Snapshots -------------------------------------------------------------
 
 class SensorDeviceSnapshotTest : public SensorDeviceTest {
