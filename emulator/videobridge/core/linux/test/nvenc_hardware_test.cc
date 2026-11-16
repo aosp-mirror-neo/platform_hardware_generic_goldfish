@@ -323,7 +323,7 @@ TEST_F(NvencHardwareTest, EncodesI420AndNv12ToValidAnnexBBitstream) {
     constexpr uint16_t kWidth = 640;
     constexpr uint16_t kHeight = 360;
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -405,7 +405,7 @@ TEST_F(NvencHardwareTest, ForcesIdrOnMidStreamKeyframeRequest) {
     constexpr uint16_t kWidth = 640;
     constexpr uint16_t kHeight = 360;
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -461,7 +461,7 @@ TEST_F(NvencHardwareTest, DynamicRateControlReconfiguration) {
     constexpr uint16_t kHeight = 720;
     constexpr int kFramesPerPhase = 15;
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -535,7 +535,7 @@ TEST_F(NvencHardwareTest, DynamicRateControlReconfiguration) {
 
 // 7. Validates re-initializing the same encoder instance across multiple resolution changes.
 TEST_F(NvencHardwareTest, ReinitializesOnResolutionChangeWithoutLeaks) {
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -733,7 +733,7 @@ TEST_F(NvencHardwareTest, PreservesSpatialQuadrantColorsAndOrientation) {
         }
     }
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
@@ -861,7 +861,7 @@ TEST_F(NvencHardwareTest, EncodesPortraitAndFoldableEmulatorResolutions) {
         {384, 384},    // Wear OS square display
     };
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -893,7 +893,7 @@ TEST_F(NvencHardwareTest, EncodesPortraitAndFoldableEmulatorResolutions) {
 //     and Release() are invoked from distinct worker threads (matching WebRTC's signaling vs
 //     EncoderQueue threading model).
 TEST_F(NvencHardwareTest, CrossThreadInitEncodeAndRelease) {
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -943,7 +943,7 @@ TEST_F(NvencHardwareTest, VerifiesZeroBFramesAndStrictDecodeOrder) {
     constexpr uint16_t kHeight = 360;
     constexpr int kNumFrames = 8;
 
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;
@@ -1011,8 +1011,8 @@ TEST_F(NvencHardwareTest, VerifiesZeroBFramesAndStrictDecodeOrder) {
 // 14. Validates multiple concurrent NvencVideoEncoder sessions encoding different display
 //     resolutions in parallel (multi-display / multi-peer isolation).
 TEST_F(NvencHardwareTest, ConcurrentEncoderSessionsForMultiDisplay) {
-    auto encoder_720p = NvencVideoEncoder::Create(shared_loader_);
-    auto encoder_480p = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder_720p = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
+    auto encoder_480p = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder_720p, nullptr);
     ASSERT_NE(encoder_480p, nullptr);
 
@@ -1053,7 +1053,7 @@ TEST_F(NvencHardwareTest, ConcurrentEncoderSessionsForMultiDisplay) {
 //     8192x8192 above NVENC H.264 4096 max) are rejected cleanly and the encoder instance
 //     recovers when subsequently initialized with valid dimensions.
 TEST_F(NvencHardwareTest, RejectsUnsupportedHardwareDimensionsAndRecovers) {
-    auto encoder = NvencVideoEncoder::Create(shared_loader_);
+    auto encoder = NvencVideoEncoder::Create(shared_loader_, webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     CapturingEncodedImageCallback callback;

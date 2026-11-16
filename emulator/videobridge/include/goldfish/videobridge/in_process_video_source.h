@@ -60,10 +60,10 @@ class InProcessVideoSource : public ManagedVideoTrackSource {
      * Constructs an in-process WebRTC video track source bound to a MultiDisplay coordinator.
      *
      * @param multidisplay Reference to the multidisplay coordinator.
-     * @param display_id Logical display index to capture (default: 0).
+     * @param display_id Logical display index to capture.
      */
     explicit InProcessVideoSource(::goldfish::display::IMultiDisplay& multidisplay,
-                                  uint32_t display_id = 0);
+                                  uint32_t display_id);
 
     ~InProcessVideoSource() override;
 

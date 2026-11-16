@@ -57,7 +57,7 @@ class TestRtcServiceImpl : public RtcServiceImpl {
 class RtcServiceImplTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        switchboard_ = std::make_shared<Switchboard>(nullptr);
+        switchboard_ = std::make_shared<Switchboard>(nullptr, nullptr);
         now_ = absl::Now();
         StartServer(std::make_unique<TestRtcServiceImpl>(switchboard_));
     }

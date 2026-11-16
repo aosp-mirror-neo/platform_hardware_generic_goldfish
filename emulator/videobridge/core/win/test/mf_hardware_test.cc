@@ -369,7 +369,7 @@ TEST_F(MFHardwareTest, EncodesI420FramesAndProducesValidAnnexBBitstream) {
     constexpr int kHeight = 720;
     constexpr int kNumFrames = 10;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -413,7 +413,7 @@ TEST_F(MFHardwareTest, ForcesMidStreamKeyFrameOnDemand) {
     constexpr int kNumFrames = 10;
     constexpr int kKeyframeIndex = 5;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -453,7 +453,7 @@ TEST_F(MFHardwareTest, HandlesDynamicBitrateAndFramerateAdjustments) {
     constexpr int kWidth = 1280;
     constexpr int kHeight = 720;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -494,7 +494,7 @@ TEST_F(MFHardwareTest, HandlesDynamicBitrateAndFramerateAdjustments) {
 
 // 6. Dynamic Resolution Change & Buffer Reallocation
 TEST_F(MFHardwareTest, HandlesDynamicResolutionChangeAndBufferReallocation) {
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -536,7 +536,7 @@ TEST_F(MFHardwareTest, HandlesNon16AlignedResolutionWithCorrectStride) {
     };
 
     for (const auto& [w, h] : non_16_resolutions) {
-        auto encoder = std::make_unique<MFVideoEncoderH264>();
+        auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
         CapturingEncodedImageCallback callback;
         ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -567,7 +567,7 @@ TEST_F(MFHardwareTest, DecodesHardwareBitstreamAndVerifiesVisualFidelity) {
     constexpr int kHeight = 720;
     constexpr int kNumFrames = 10;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -650,7 +650,7 @@ TEST_F(MFHardwareTest, PreservesSpatialQuadrantColorsAndLumaGradient) {
         }
     }
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -759,7 +759,7 @@ TEST_F(MFHardwareTest, EncodesPortraitAndFoldableAspectRatios) {
     };
 
     for (const auto& [w, h] : aspect_ratios) {
-        auto encoder = std::make_unique<MFVideoEncoderH264>();
+        auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
         CapturingEncodedImageCallback callback;
         ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -790,7 +790,7 @@ TEST_F(MFHardwareTest, SupportsEncodeOnWorkerThreadSeparateFromInitThread) {
     constexpr int kHeight = 480;
     constexpr int kNumFrames = 10;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -818,7 +818,7 @@ TEST_F(MFHardwareTest, EmitsZeroBFramesForUltraLowLatency) {
     constexpr int kHeight = 720;
     constexpr int kNumFrames = 15;
 
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback;
     ASSERT_EQ(encoder->RegisterEncodeCompleteCallback(&callback), WEBRTC_VIDEO_CODEC_OK);
 
@@ -846,14 +846,14 @@ TEST_F(MFHardwareTest, EmitsZeroBFramesForUltraLowLatency) {
 TEST_F(MFHardwareTest, SupportsConcurrentEncoderSessionsForMultiDisplay) {
     constexpr int kNumFrames = 8;
 
-    auto encoder1 = std::make_unique<MFVideoEncoderH264>();
+    auto encoder1 = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback1;
     ASSERT_EQ(encoder1->RegisterEncodeCompleteCallback(&callback1), WEBRTC_VIDEO_CODEC_OK);
     webrtc::VideoCodec codec1 = MakeDefaultH264CodecSettings(1280, 720, 2500, 30);
     webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 1, 1000000);
     ASSERT_EQ(encoder1->InitEncode(&codec1, settings), WEBRTC_VIDEO_CODEC_OK);
 
-    auto encoder2 = std::make_unique<MFVideoEncoderH264>();
+    auto encoder2 = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
     CapturingEncodedImageCallback callback2;
     ASSERT_EQ(encoder2->RegisterEncodeCompleteCallback(&callback2), WEBRTC_VIDEO_CODEC_OK);
     webrtc::VideoCodec codec2 = MakeDefaultH264CodecSettings(720, 1280, 2500, 30);
@@ -877,7 +877,7 @@ TEST_F(MFHardwareTest, SupportsConcurrentEncoderSessionsForMultiDisplay) {
 
 // 15. Graceful Failure on Invalid Parameters and Clean Recovery
 TEST_F(MFHardwareTest, FailsGracefullyOnInvalidDimensionsAndRecovers) {
-    auto encoder = std::make_unique<MFVideoEncoderH264>();
+    auto encoder = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
 
     // Null settings
     EXPECT_EQ(encoder->InitEncode(nullptr, 1, 1200), WEBRTC_VIDEO_CODEC_ERR_PARAMETER);

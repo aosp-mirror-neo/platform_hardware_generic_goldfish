@@ -50,8 +50,8 @@ class MediaTrackProvider : public MediaProvider {
      * "emulator_stream") are applied.
      */
     explicit MediaTrackProvider(
-            ::webrtc::scoped_refptr<::webrtc::VideoTrackSourceInterface> video_source = nullptr,
-            ::webrtc::scoped_refptr<::webrtc::AudioSourceInterface> audio_source = nullptr,
+            ::webrtc::scoped_refptr<::webrtc::VideoTrackSourceInterface> video_source,
+            ::webrtc::scoped_refptr<::webrtc::AudioSourceInterface> audio_source,
             std::string video_track_id = "video_track",
             std::string video_stream_id = "emulator_stream",
             std::string audio_track_id = "audio_track",

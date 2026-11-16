@@ -62,13 +62,11 @@ inline GUID H264ProfileToNvencGuid(webrtc::H264Profile profile) {
  */
 class NvencVideoEncoder : public webrtc::VideoEncoder {
   public:
-    static std::unique_ptr<NvencVideoEncoder> Create(
-            std::shared_ptr<NvencLoader> loader,
-            const webrtc::SdpVideoFormat& format = webrtc::SdpVideoFormat("H264"));
+    static std::unique_ptr<NvencVideoEncoder> Create(std::shared_ptr<NvencLoader> loader,
+                                                     const webrtc::SdpVideoFormat& format);
 
-    explicit NvencVideoEncoder(
-            std::shared_ptr<NvencLoader> loader,
-            const webrtc::SdpVideoFormat& format = webrtc::SdpVideoFormat("H264"));
+    explicit NvencVideoEncoder(std::shared_ptr<NvencLoader> loader,
+                               const webrtc::SdpVideoFormat& format);
     ~NvencVideoEncoder() override;
 
     int32_t InitEncode(const webrtc::VideoCodec* codec_settings,

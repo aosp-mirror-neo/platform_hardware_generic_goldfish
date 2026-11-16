@@ -70,7 +70,7 @@ inline constexpr char kDataChannelOffer[] =
  */
 class VirtualSwitchboard : public Switchboard {
   public:
-    VirtualSwitchboard() : Switchboard(nullptr, nullptr, MakeVirtualSubstrate()) {}
+    VirtualSwitchboard() : Switchboard(nullptr, nullptr, MakeVirtualSubstrate(), nullptr) {}
 
     // Exposed so that tests can construct a Participant directly against this
     // connection rather than going through Connect().

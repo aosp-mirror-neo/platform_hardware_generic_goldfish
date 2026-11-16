@@ -103,7 +103,7 @@ class FakeImageReader : public ::grpc::ClientReaderInterface<Image> {
 class FakeEmulatorClient : public EmulatorClient {
   public:
     explicit FakeEmulatorClient(bool is_connected = true, size_t max_frames = 3)
-            : is_connected_(is_connected), max_frames_(max_frames) {}
+            : EmulatorClient(""), is_connected_(is_connected), max_frames_(max_frames) {}
 
     bool IsConnected() const override { return is_connected_; }
     std::string TargetAddress() const override { return "fake_target_address"; }

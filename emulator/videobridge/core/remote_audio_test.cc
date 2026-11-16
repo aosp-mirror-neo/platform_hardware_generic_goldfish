@@ -306,7 +306,7 @@ double FullTonePower(size_t count) {
 
 class RemoteAudioTest : public ::testing::Test {
   protected:
-    void SetUp() override { ASSERT_TRUE(board_.Connect(kSessionId)); }
+    void SetUp() override { ASSERT_TRUE(board_.Connect(kSessionId, "")); }
 
     void TearDown() override { board_.Disconnect(kSessionId); }
 

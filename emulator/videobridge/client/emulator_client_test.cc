@@ -273,7 +273,7 @@ TEST_F(EmulatorClientTest, StreamInputEvent_SendsEvents) {
 }
 
 TEST_F(EmulatorClientTest, UnconnectedClient_StreamMethodsReturnNullptr) {
-    EmulatorClient client;
+    EmulatorClient client("");
     EXPECT_FALSE(client.IsConnected());
     EXPECT_EQ(client.TargetAddress(), "<not connected>");
 

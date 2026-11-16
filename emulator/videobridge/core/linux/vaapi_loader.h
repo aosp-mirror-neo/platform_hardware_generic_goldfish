@@ -93,7 +93,7 @@ class VaapiLoader {
     VaapiLoader(goldfish::os::DynamicLibrary lib_va, goldfish::os::DynamicLibrary lib_va_drm,
                 int drm_fd, VADisplay display, const VaapiFunctionList& fn_list);
 
-    explicit VaapiLoader(const VaapiFunctionList& fn_list, VADisplay display = nullptr);
+    explicit VaapiLoader(const VaapiFunctionList& fn_list, VADisplay display);
     ~VaapiLoader();
 
     // Move-only

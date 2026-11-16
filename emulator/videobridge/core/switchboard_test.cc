@@ -31,7 +31,7 @@ namespace goldfish::videobridge {
 namespace {
 
 TEST(SwitchboardTest, ConnectDisconnectParticipant) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
 
     // Initial state: not connected (should return deadline exceeded / not found)
     EXPECT_FALSE(board.NextMessage("user1", absl::Milliseconds(10)).ok());
@@ -56,8 +56,8 @@ TEST(SwitchboardTest, ConnectDisconnectParticipant) {
 }
 
 TEST(SwitchboardTest, NextMessageBlocksAndTimesOut) {
-    Switchboard board(nullptr);
-    EXPECT_TRUE(board.Connect("user2"));
+    Switchboard board(nullptr, nullptr);
+    EXPECT_TRUE(board.Connect("user2", ""));
 
     auto start = std::chrono::steady_clock::now();
     auto maybe_msg = board.NextMessage("user2", absl::Milliseconds(150));
@@ -72,8 +72,8 @@ TEST(SwitchboardTest, NextMessageBlocksAndTimesOut) {
 }
 
 TEST(SwitchboardTest, NextMessageBlocksAndReceives) {
-    Switchboard board(nullptr);
-    EXPECT_TRUE(board.Connect("user3"));
+    Switchboard board(nullptr, nullptr);
+    EXPECT_TRUE(board.Connect("user3", ""));
 
     std::thread t([&board]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -89,7 +89,7 @@ TEST(SwitchboardTest, NextMessageBlocksAndReceives) {
 }
 
 TEST(SwitchboardTest, ConnectAlreadyConnected) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
     // Connecting again should return true (already connected, harmless)
     EXPECT_TRUE(board.Connect("user", "{}"));
@@ -97,13 +97,13 @@ TEST(SwitchboardTest, ConnectAlreadyConnected) {
 }
 
 TEST(SwitchboardTest, DisconnectUnconnected) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     // Disconnecting a non-existent participant should not crash and return safely
     board.Disconnect("non-existent");
 }
 
 TEST(SwitchboardTest, AcceptJsepMessagesValidation) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
 
     // Send message to unconnected participant -> expect failure (NotFoundError)
     EXPECT_EQ(board.AcceptJsepMessage("user", "{}").code(), absl::StatusCode::kNotFound);
@@ -129,7 +129,7 @@ TEST(SwitchboardTest, AcceptJsepMessagesValidation) {
 // payload below a remotely triggerable abort; the assertion that matters here
 // is simply that the test process is still alive at the end.
 TEST(SwitchboardTest, SurvivesHostileJsepPayloads) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     ASSERT_TRUE(board.Connect("user", "{}"));
 
     constexpr const char* kHostilePayloads[] = {
@@ -165,7 +165,7 @@ TEST(SwitchboardTest, SurvivesHostileJsepPayloads) {
 }
 
 TEST(SwitchboardTest, NextMessageFIFOOrdering) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
 
     board.Send("user", "first");
@@ -191,7 +191,7 @@ TEST(SwitchboardTest, NextMessageFIFOOrdering) {
 }
 
 TEST(SwitchboardTest, MultipleParticipantsNoCrosstalk) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("userA", "{}"));
     EXPECT_TRUE(board.Connect("userB", "{}"));
 
@@ -211,7 +211,7 @@ TEST(SwitchboardTest, MultipleParticipantsNoCrosstalk) {
 }
 
 TEST(SwitchboardTest, DisconnectCleansUpParticipant) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
 
     // Send JSEP is valid when connected
@@ -225,7 +225,7 @@ TEST(SwitchboardTest, DisconnectCleansUpParticipant) {
 }
 
 TEST(SwitchboardTest, DisconnectCleansUpQueue) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
 
     // Send a message
@@ -239,7 +239,7 @@ TEST(SwitchboardTest, DisconnectCleansUpQueue) {
 }
 
 TEST(SwitchboardTest, NextMessageBlockedInterruptedByDisconnect) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
 
     absl::Status status = absl::OkStatus();
@@ -261,7 +261,7 @@ TEST(SwitchboardTest, NextMessageBlockedInterruptedByDisconnect) {
 }
 
 TEST(SwitchboardTest, NextMessageZeroTimeout) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     EXPECT_TRUE(board.Connect("user", "{}"));
 
     // Immediately returns deadline exceeded on empty queue
@@ -279,7 +279,7 @@ TEST(SwitchboardTest, NextMessageZeroTimeout) {
 }
 
 TEST(SwitchboardTest, ManyConcurrentParticipants) {
-    Switchboard board(nullptr);
+    Switchboard board(nullptr, nullptr);
     const int kNumParticipants = 10;
     std::vector<std::string> identities;
 

@@ -55,8 +55,8 @@ class Switchboard : public RtcConnection {
      * @param audio_device Optional audio device module that received audio plays into, for
      * callers that pull it (see GoldfishAudioDeviceModule::PullPlayout()). Null creates one.
      */
-    explicit Switchboard(std::shared_ptr<MediaProvider> media_provider = nullptr,
-                         InputSenderFactory input_sender_factory = nullptr,
+    explicit Switchboard(std::shared_ptr<MediaProvider> media_provider,
+                         InputSenderFactory input_sender_factory,
                          ::webrtc::scoped_refptr<GoldfishAudioDeviceModule> audio_device = nullptr);
 
     ~Switchboard() override;
@@ -70,7 +70,7 @@ class Switchboard : public RtcConnection {
      */
     Switchboard(std::shared_ptr<MediaProvider> media_provider,
                 InputSenderFactory input_sender_factory, NetworkSubstrate substrate,
-                ::webrtc::scoped_refptr<GoldfishAudioDeviceModule> audio_device = nullptr);
+                ::webrtc::scoped_refptr<GoldfishAudioDeviceModule> audio_device);
 
   public:
     /**
@@ -81,7 +81,7 @@ class Switchboard : public RtcConnection {
      * @param turn_config Serialized JSON string containing TURN/STUN settings.
      * @return true if connection creation was successful.
      */
-    bool Connect(const std::string& identity, const std::string& turn_config = "");
+    bool Connect(const std::string& identity, const std::string& turn_config);
 
     /**
      * @brief Disconnects the participant, purges their signaling queues, and notifies closed

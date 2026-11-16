@@ -76,7 +76,7 @@ class NvencVideoEncoderTest : public ::testing::Test {
         ASSERT_TRUE(loader_status.ok());
         loader_ = std::move(*loader_status);
 
-        encoder_ = NvencVideoEncoder::Create(loader_);
+        encoder_ = NvencVideoEncoder::Create(loader_, webrtc::SdpVideoFormat("H264"));
         ASSERT_NE(encoder_, nullptr);
 
         codec_settings_.width = 1280;
@@ -223,7 +223,8 @@ TEST_F(NvencVideoEncoderTest, InitEncodeFailsWithNullSettings) {
 
 TEST_F(NvencVideoEncoderTest, InitEncodeFailsWhenCudaContextIsNull) {
     auto null_ctx_loader = *NvencLoader::CreateForTest(driver_->CreateFunctionList(), nullptr);
-    auto encoder = NvencVideoEncoder::Create(std::move(null_ctx_loader));
+    auto encoder =
+            NvencVideoEncoder::Create(std::move(null_ctx_loader), webrtc::SdpVideoFormat("H264"));
     ASSERT_NE(encoder, nullptr);
 
     webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 1, 1000000);

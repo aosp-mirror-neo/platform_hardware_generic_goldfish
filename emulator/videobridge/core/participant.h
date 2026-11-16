@@ -86,7 +86,7 @@ class Participant : public EmptyConnectionObserver,
      * @param media_provider Injected provider to set up media tracks on connection.
      */
     Participant(RtcConnection& connection, std::string identity, nlohmann::json rtc_config,
-                std::shared_ptr<MediaProvider> media_provider = nullptr);
+                std::shared_ptr<MediaProvider> media_provider);
     ~Participant() override;
 
     /**

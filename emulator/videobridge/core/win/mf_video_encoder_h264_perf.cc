@@ -88,7 +88,7 @@ void BmPrepareInputSampleReused(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -112,7 +112,7 @@ void BmPrepareInputSamplePerFrameAllocBaseline(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to initialize Media Foundation");
         return;
@@ -168,7 +168,7 @@ void BmPrepareInputSampleNv12Direct(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -192,7 +192,7 @@ void BmPrepareInputSampleNv12ViaToI420Baseline(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -242,7 +242,7 @@ void BmAllocateOutputBuffersMftProvidesSamples(benchmark::State& state) {
     const int width = static_cast<int>(state.range(0));
     const int height = static_cast<int>(state.range(1));
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     MFVideoEncoderH264Test::ConfigureOutputStream(
             encoder, width, height, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, /*min_size=*/0);
 
@@ -260,7 +260,7 @@ void BmAllocateOutputBuffersUnconditionalBaseline(benchmark::State& state) {
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
     const uint32_t buffer_size = (nv12_bytes > 1048576U) ? nv12_bytes : 1048576U;
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
 
     for (auto _ : state) {
         ComPtr<IMFSample> sample;
@@ -294,7 +294,7 @@ void BmAllocateOutputBuffersStreamChangeReused(benchmark::State& state) {
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
     const uint32_t buffer_size = (nv12_bytes > 1048576U) ? nv12_bytes : 1048576U;
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     MFVideoEncoderH264Test::ConfigureOutputStream(encoder, width, height, /*flags=*/0,
                                                   /*min_size=*/0);
     if (FAILED(MFVideoEncoderH264Test::AllocateOutput(encoder))) {

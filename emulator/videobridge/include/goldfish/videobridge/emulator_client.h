@@ -65,7 +65,7 @@ class EmulatorClient {
      * @param discovery_file Optional absolute path to a specific emulator registration discovery
      * INI file. If empty, auto-discovery will scan the default discovery directory.
      */
-    explicit EmulatorClient(std::string discovery_file = "");
+    explicit EmulatorClient(std::string discovery_file);
     virtual ~EmulatorClient();
 
     /**

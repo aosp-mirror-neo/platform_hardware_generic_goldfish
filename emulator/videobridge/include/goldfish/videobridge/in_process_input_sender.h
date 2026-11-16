@@ -35,9 +35,8 @@ class InProcessInputSender : public InputSender {
     using V2SensorsDispatcher = std::function<absl::Status(const V2SensorsUpdateRequest&)>;
     using StopCallback = std::function<void()>;
 
-    explicit InProcessInputSender(EventDispatcher dispatcher,
-                                  V2EventDispatcher v2_dispatcher = nullptr,
-                                  V2SensorsDispatcher v2_sensors_dispatcher = nullptr,
+    explicit InProcessInputSender(EventDispatcher dispatcher, V2EventDispatcher v2_dispatcher,
+                                  V2SensorsDispatcher v2_sensors_dispatcher,
                                   StopCallback on_stop = nullptr);
     ~InProcessInputSender() override = default;
 

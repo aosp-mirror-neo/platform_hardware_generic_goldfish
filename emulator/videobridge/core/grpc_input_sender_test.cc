@@ -53,6 +53,8 @@ class FakeClientWriter : public ::grpc::ClientWriterInterface<EventT> {
 
 class FakeInputEmulatorClient : public EmulatorClient {
   public:
+    FakeInputEmulatorClient() : EmulatorClient("") {}
+
     bool IsConnected() const override { return connected_; }
 
     std::unique_ptr<::grpc::ClientWriterInterface<InputEvent>> StreamInputEvent(

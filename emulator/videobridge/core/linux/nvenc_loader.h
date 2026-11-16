@@ -121,8 +121,7 @@ class NvencLoader {
     NvencLoader(goldfish::os::DynamicLibrary lib_cuda, goldfish::os::DynamicLibrary lib_nvenc,
                 void* cuda_context, CuCtxDestroyFunc cu_ctx_destroy,
                 const NV_ENCODE_API_FUNCTION_LIST& fn_list);
-    explicit NvencLoader(const NV_ENCODE_API_FUNCTION_LIST& fn_list,
-                         void* cuda_context = reinterpret_cast<void*>(0xC0DAC0DE));
+    explicit NvencLoader(const NV_ENCODE_API_FUNCTION_LIST& fn_list, void* cuda_context);
     ~NvencLoader();
 
     // Move-only

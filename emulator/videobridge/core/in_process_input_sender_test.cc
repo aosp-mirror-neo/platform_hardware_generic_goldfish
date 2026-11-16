@@ -29,7 +29,7 @@ TEST(InProcessInputSenderTest, StartSendStopFlow) {
         return absl::OkStatus();
     };
 
-    InProcessInputSender sender(dispatcher);
+    InProcessInputSender sender(dispatcher, nullptr, nullptr);
 
     // Send before Start -> should be ignored
     InputEvent event1;
@@ -58,7 +58,7 @@ TEST(InProcessInputSenderTest, DispatcherErrorStatusHandling) {
         return absl::InternalError("Dispatch failed");
     };
 
-    InProcessInputSender sender(error_dispatcher);
+    InProcessInputSender sender(error_dispatcher, nullptr, nullptr);
     EXPECT_TRUE(sender.Start().ok());
 
     InputEvent event;
@@ -76,7 +76,7 @@ TEST(InProcessInputSenderTest, V2EventDispatching) {
         return absl::OkStatus();
     };
 
-    InProcessInputSender sender(nullptr, v2_dispatcher);
+    InProcessInputSender sender(nullptr, v2_dispatcher, nullptr);
 
     V2InputEvent event1;
     event1.mutable_pointer()->set_display_id(0);

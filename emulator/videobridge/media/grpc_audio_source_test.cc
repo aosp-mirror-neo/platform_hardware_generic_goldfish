@@ -93,7 +93,8 @@ class FakeAudioReader : public ::grpc::ClientReaderInterface<AudioPacket> {
 
 class FakeEmulatorClient : public EmulatorClient {
   public:
-    explicit FakeEmulatorClient(bool is_connected = true) : is_connected_(is_connected) {}
+    explicit FakeEmulatorClient(bool is_connected = true)
+            : EmulatorClient(""), is_connected_(is_connected) {}
 
     bool IsConnected() const override { return is_connected_; }
     std::string TargetAddress() const override { return "fake_target_address"; }

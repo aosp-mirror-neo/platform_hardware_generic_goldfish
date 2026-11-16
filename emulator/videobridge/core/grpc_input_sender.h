@@ -57,10 +57,9 @@ class GrpcInputSender : public InputSender {
      * @brief Constructs a GrpcInputSender.
      *
      * @param client The active gRPC EmulatorClient used to establish streams.
-     * @param label The DataChannelLabel this sender services (defaults to kInput).
+     * @param label The DataChannelLabel this sender services.
      */
-    explicit GrpcInputSender(std::shared_ptr<EmulatorClient> client,
-                             DataChannelLabel label = DataChannelLabel::kInput);
+    explicit GrpcInputSender(std::shared_ptr<EmulatorClient> client, DataChannelLabel label);
     ~GrpcInputSender() override;
 
     /**

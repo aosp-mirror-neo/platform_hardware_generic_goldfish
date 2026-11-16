@@ -119,7 +119,7 @@ class MFVideoEncoderH264 : public webrtc::VideoEncoder {
     static constexpr uint32_t kDefaultTargetFps = 60;
     static constexpr size_t kMaxPendingHeaderBytes = 64 * 1024;
 
-    explicit MFVideoEncoderH264(webrtc::SdpVideoFormat format = webrtc::SdpVideoFormat("H264"));
+    explicit MFVideoEncoderH264(webrtc::SdpVideoFormat format);
     ~MFVideoEncoderH264() override;
 
     int32_t InitEncode(const webrtc::VideoCodec* codec_settings, int32_t number_of_cores,

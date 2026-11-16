@@ -50,7 +50,7 @@ class DummyPeerConnectionObserver : public ::webrtc::PeerConnectionObserver {
 class MediaTrackProviderTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        board_ = std::make_unique<Switchboard>(nullptr);
+        board_ = std::make_unique<Switchboard>(nullptr, nullptr);
         board_->SignalingThread()->BlockingCall([this] {
             auto allocator = std::make_unique<::webrtc::BasicPortAllocator>(
                     ::webrtc::CreateEnvironment(), board_->GetNetworkManager(),
@@ -82,7 +82,7 @@ class MediaTrackProviderTest : public ::testing::Test {
 TEST_F(MediaTrackProviderTest, NullFactoryOrPeerConnectionReturnsInvalidArgument) {
     goldfish::display::test::FakeMultiDisplay fake_multidisplay(goldfish::avd::globalEventLoop());
     auto video_source = ::webrtc::make_ref_counted<InProcessVideoSource>(fake_multidisplay, 0);
-    MediaTrackProvider provider(video_source);
+    MediaTrackProvider provider(video_source, nullptr);
 
     EXPECT_EQ(provider.AddTracks(nullptr, nullptr).code(), absl::StatusCode::kInvalidArgument);
     EXPECT_EQ(provider.AddTracks(board_->GetPeerConnectionFactory(), nullptr).code(),
@@ -198,8 +198,8 @@ TEST(MediaTrackProviderSwitchboardTest, ConnectAndDisconnectParticipantEndToEnd)
     auto audio_source = ::webrtc::make_ref_counted<InProcessAudioSource>(48000, 2);
     auto provider = std::make_shared<MediaTrackProvider>(video_source, audio_source);
 
-    Switchboard board(provider);
-    EXPECT_TRUE(board.Connect("participant1"));
+    Switchboard board(provider, nullptr);
+    EXPECT_TRUE(board.Connect("participant1", ""));
     board.Disconnect("participant1");
 }
 

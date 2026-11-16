@@ -98,6 +98,8 @@ class EmptyAudioReader : public ::grpc::ClientReaderInterface<AudioPacket> {
 
 class IdleEmulatorClient : public EmulatorClient {
   public:
+    IdleEmulatorClient() : EmulatorClient("") {}
+
     bool IsConnected() const override { return true; }
     std::string TargetAddress() const override { return "benchmark_target"; }
 

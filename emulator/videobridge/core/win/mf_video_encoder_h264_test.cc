@@ -133,7 +133,9 @@ class NullI420VideoFrameBuffer : public webrtc::VideoFrameBuffer {
 
 class MFVideoEncoderH264Test : public ::testing::Test {
   protected:
-    void SetUp() override { encoder_ = std::make_unique<MFVideoEncoderH264>(); }
+    void SetUp() override {
+        encoder_ = std::make_unique<MFVideoEncoderH264>(webrtc::SdpVideoFormat("H264"));
+    }
 
     void CacheHeader(const std::vector<uint8_t>& header) {
         absl::MutexLock lock(&encoder_->mutex_);

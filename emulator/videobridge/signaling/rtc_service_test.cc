@@ -38,7 +38,7 @@ namespace {
 class RtcServiceTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        switchboard_ = std::make_shared<Switchboard>(nullptr);
+        switchboard_ = std::make_shared<Switchboard>(nullptr, nullptr);
         service_ = std::make_unique<RtcService>(switchboard_);
 
         ::grpc::ServerBuilder builder;

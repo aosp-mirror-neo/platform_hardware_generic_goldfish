@@ -63,16 +63,14 @@ inline VAProfile H264ProfileToVaapiProfile(webrtc::H264Profile profile) {
  */
 class VaapiVideoEncoder : public webrtc::VideoEncoder {
   public:
-    static std::unique_ptr<VaapiVideoEncoder> Create(
-            std::shared_ptr<VaapiLoader> loader,
-            const webrtc::SdpVideoFormat& format = webrtc::SdpVideoFormat("H264"));
+    static std::unique_ptr<VaapiVideoEncoder> Create(std::shared_ptr<VaapiLoader> loader,
+                                                     const webrtc::SdpVideoFormat& format);
 
     static std::unique_ptr<VaapiVideoEncoder> Create(std::shared_ptr<VaapiLoader> loader,
                                                      VAProfile profile);
 
-    explicit VaapiVideoEncoder(
-            std::shared_ptr<VaapiLoader> loader,
-            const webrtc::SdpVideoFormat& format = webrtc::SdpVideoFormat("H264"));
+    explicit VaapiVideoEncoder(std::shared_ptr<VaapiLoader> loader,
+                               const webrtc::SdpVideoFormat& format);
 
     VaapiVideoEncoder(std::shared_ptr<VaapiLoader> loader, VAProfile profile);
     ~VaapiVideoEncoder() override;
