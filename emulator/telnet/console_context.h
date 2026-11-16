@@ -85,9 +85,12 @@ struct ConsoleContext : public LineCommandHandler::Context {
         return client->Stub<android::emulation::control::SnapshotService>();
     }
 
+    absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext() {
+        return NewContext(std::chrono::system_clock::now() + kDefaultGrpcDeadline);
+    }
+
     virtual absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext(
-            std::chrono::time_point<std::chrono::system_clock> deadline =
-                    std::chrono::system_clock::now() + kDefaultGrpcDeadline) {
+            std::chrono::time_point<std::chrono::system_clock> deadline) {
         ASSIGN_OR_RETURN(auto client, Client());
         ASSIGN_OR_RETURN(auto context, client->NewContext());
         context->set_deadline(deadline);

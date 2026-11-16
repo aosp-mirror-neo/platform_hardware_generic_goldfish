@@ -485,7 +485,7 @@ MainResult RunMain(int argc, char** argv) {
     auto crash_consent = metrics_writer_config.user_upload_consent
                                  ? android::crashreport::Consent::ALWAYS
                                  : android::crashreport::Consent::NEVER;
-    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent);
+    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
 
     // This is needed for gfxstream to be able to load GL libs.
     // TODO: consider moving this to gfxstream itself via the ANDROID_EMULATOR_LIBRARY_DIR env var.

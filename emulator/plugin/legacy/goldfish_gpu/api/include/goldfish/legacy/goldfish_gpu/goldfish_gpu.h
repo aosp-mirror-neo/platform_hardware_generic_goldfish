@@ -108,7 +108,7 @@ class IGoldfishGpu {
     virtual absl::Status VerifySteadyState() = 0;
 
     // Snapshot operations.
-    virtual absl::Status Quiesce(std::string_view snapshot_name = "") = 0;
+    virtual absl::Status Quiesce(std::string_view snapshot_name) = 0;
     virtual absl::Status PreSave(std::string_view snapshot_name) = 0;
     // Returns the meta blob that `PreSave()` cached. Pure read: FAILED_PRECONDITION
     // unless `PreSave()` completed for this snapshot (empty when not started).

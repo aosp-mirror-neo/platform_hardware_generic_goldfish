@@ -779,8 +779,8 @@ TEST_F(AvdTest, VendorProperty) {
                 "ro.vendor.uwb.dev=/dev/uwb0\nro.vendor.test.key=test_val\n");
 
     ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("vendor_prop_avd"));
-    EXPECT_EQ(avd->VendorProperty("ro.vendor.uwb.dev"), "/dev/uwb0");
-    EXPECT_EQ(avd->VendorProperty("ro.vendor.test.key"), "test_val");
+    EXPECT_EQ(avd->VendorProperty("ro.vendor.uwb.dev", ""), "/dev/uwb0");
+    EXPECT_EQ(avd->VendorProperty("ro.vendor.test.key", ""), "test_val");
     EXPECT_EQ(avd->VendorProperty("non_existent_key", "default_val"), "default_val");
 }
 
@@ -813,7 +813,7 @@ TEST_F(AvdTest, ListSnapshotsWithoutInspector) {
     WriteToFile(avd_dir / "cache.img.qcow2", "dummy qcow");
 
     ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("snap_avd"));
-    auto snaps = avd->ListSnapshots();
+    auto snaps = avd->ListSnapshots(nullptr);
     ASSERT_EQ(snaps.size(), 1);
     EXPECT_EQ(snaps[0].name, "snap1");
     EXPECT_TRUE(snaps[0].has_snapshot_pb);

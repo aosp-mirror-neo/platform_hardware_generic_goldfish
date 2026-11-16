@@ -61,7 +61,7 @@ class GzipOutputStreambuf : public std::streambuf {
         return true;
     }
 
-    std::streambuf::int_type overflow(std::streambuf::int_type c = traits_type::eof()) override {
+    std::streambuf::int_type overflow(std::streambuf::int_type c) override {
         zstream_.next_in = reinterpret_cast<Bytef*>(pbase());
         zstream_.avail_in = pptr() - pbase();
         while (zstream_.avail_in > 0) {
@@ -75,7 +75,7 @@ class GzipOutputStreambuf : public std::streambuf {
     }
 
     int sync() override {
-        overflow();
+        overflow(traits_type::eof());
         if (!pptr()) return -1;
 
         zstream_.next_in = nullptr;

@@ -129,9 +129,10 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
         return absl::NotFoundError("No mock emu stub set");
     }
 
+    using ConsoleContext::NewContext;
+
     absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext(
-            std::chrono::time_point<std::chrono::system_clock> deadline =
-                    std::chrono::system_clock::now() + std::chrono::milliseconds(500)) override {
+            std::chrono::time_point<std::chrono::system_clock> deadline) override {
         auto ctx = std::make_unique<grpc::ClientContext>();
         ctx->set_deadline(deadline);
         return ctx;

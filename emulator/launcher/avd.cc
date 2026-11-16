@@ -451,7 +451,7 @@ class FileBackedAvd : public Avd {
     std::string BuildProductName() const override { return build_ini_.ProductName(); }
     std::string BuildNumber() const override { return build_ini_.Number(); }
     std::string VendorProperty(std::string_view key,
-                               std::string_view default_value = {}) const override {
+                               std::string_view default_value) const override {
         return build_ini_.VendorProperty(key, default_value);
     }
 
@@ -546,8 +546,7 @@ class FileBackedAvd : public Avd {
         return DeviceType::kUnknown;
     }
 
-    std::vector<Avd::SnapshotInfo> ListSnapshots(
-            ImageInspector inspector = nullptr) const override {
+    std::vector<Avd::SnapshotInfo> ListSnapshots(ImageInspector inspector) const override {
         std::vector<Avd::SnapshotInfo> result;
         fs::path snapshots_dir = GetContentPath() / "snapshots";
         if (!android::base::file::is_dir(snapshots_dir)) {

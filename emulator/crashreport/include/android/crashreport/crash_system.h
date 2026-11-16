@@ -109,7 +109,7 @@ class CrashSystem {
     virtual absl::flat_hash_map<std::string, CrashReportInfo> GetReportsBySession() = 0;
 
     virtual void UploadEntries(Consent consent,
-                               const absl::flat_hash_set<std::string>& retain_session_ids = {}) = 0;
+                               const absl::flat_hash_set<std::string>& retain_session_ids) = 0;
 
     /**
      * @brief Returns the default local Crashpad database directory

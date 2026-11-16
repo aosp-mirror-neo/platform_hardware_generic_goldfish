@@ -243,7 +243,7 @@ absl::Status LaunchQemu::addDevices() {
         // It should lookup the actual port number and set the property
         // "vendor.qemu.vport.<name>" to "/dev/vport8p<N>"
         // e.g. /dev/vport8p3 for bt (4th port)
-        std::string uwb_device = UseUwbVirtserialport(a.VendorProperty("ro.vendor.uwb.dev"),
+        std::string uwb_device = UseUwbVirtserialport(a.VendorProperty("ro.vendor.uwb.dev", ""),
                                                       a.BuildSdkFull(), a.BuildId())
                                          ? "virtserialport,chardev=uwb,name=uwb"
                                          : "virtconsole,chardev=uwb,name=uwb";
