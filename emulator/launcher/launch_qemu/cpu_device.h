@@ -13,11 +13,19 @@
 // limitations under the License.
 #pragma once
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "device.h"
 
 namespace android::goldfish {
+
+// Returns true for the classic emulator's `android64` CPU models, which QEMU Next doesn't define.
+bool IsLegacyAndroidCpuModel(std::string_view cpu_model);
+
+// Returns the model of the last `-cpu <model>` in the space separated `-qemu` passthrough value,
+// skipping legacy classic-emulator models, or an empty view if there is none.
+std::string_view FindQemuPassthroughCpuModel(std::string_view qemu_args);
 
 // Configures the cpu for qemu.
 class CpuDevice : public Device {
@@ -30,6 +38,12 @@ class CpuDevice : public Device {
             const EmulatorConfig& emulator) const override;
 
     const std::string& accelerator() const { return mAccelerator; }
+
+    // Splits the space separated `-qemu` passthrough value into QEMU arguments, dropping the `-cpu`
+    // arguments that CpuDevice handles: legacy classic-emulator models and, with
+    // `allow_snapshot_migration`, the model that CpuDevice pins.
+    static std::vector<std::string> FilterQemuPassthroughArgs(std::string_view qemu_args,
+                                                              bool allow_snapshot_migration);
 
     static void forceHostArch_TestOnly(Avd::CpuArchitecture arch);
 

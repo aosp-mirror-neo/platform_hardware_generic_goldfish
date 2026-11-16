@@ -30,7 +30,6 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
-#include "absl/strings/str_split.h"
 #include "grpc_device.h"
 
 #include "adb_device.h"
@@ -106,27 +105,6 @@ class VirtioIoeventfdConfig : public Device {
   private:
     const CpuDevice& cpu_device_;
 };
-
-bool IsLegacyAndroidCpuModel(std::string_view cpu_model) {
-    return cpu_model == "android64" || cpu_model == "android64-xts";
-}
-
-std::vector<std::string> FilterQemuPassthroughArgs(std::string_view qemu_args) {
-    std::vector<std::string_view> tokens = absl::StrSplit(qemu_args, ' ', absl::SkipEmpty());
-    std::vector<std::string> filtered;
-    filtered.reserve(tokens.size());
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        if (tokens[i] == "-cpu" && i + 1 < tokens.size() &&
-            IsLegacyAndroidCpuModel(tokens[i + 1])) {
-            ABSL_LOG(WARNING) << "Ignoring legacy classic-emulator CPU model '-cpu "
-                              << tokens[i + 1] << "' in -qemu; using CpuDevice CPU model.";
-            ++i;
-            continue;
-        }
-        filtered.emplace_back(tokens[i]);
-    }
-    return filtered;
-}
 
 }  // namespace
 
@@ -345,7 +323,10 @@ absl::Status LaunchQemu::addDevices() {
     }
 
     if (o.qemu) {
-        std::vector<std::string> qemu_args = FilterQemuPassthroughArgs(o.qemu);
+        std::vector<std::string> qemu_args = CpuDevice::FilterQemuPassthroughArgs(
+                o.qemu,
+                config_.feature_flags().IsEnabled(
+                        android_studio::EmulatorFeatureFlagState::ALLOW_SNAPSHOT_MIGRATION));
         if (!qemu_args.empty()) {
             addDevice<ParameterList>(std::move(qemu_args));
         }

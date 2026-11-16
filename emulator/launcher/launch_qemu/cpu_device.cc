@@ -16,15 +16,19 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 
 #include "android/base/system.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/feature_flags.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/status/status_macros.h"
 
@@ -127,6 +131,26 @@ absl::StatusOr<std::string> getCpuString(Avd::CpuArchitecture target_arch,
     }
 }
 
+// `-cpu host` (and `max`) expose every feature of the host that saves a snapshot, such as its
+// XSAVE state components, so KVM fails to restore that snapshot on a host with a different CPU
+// ("Failed to set XCRs: Invalid argument"). With `-feature AllowSnapshotMigration`, the caller
+// pins a CPU model that all of its hosts support through `-qemu -cpu <model>`, and that model
+// replaces the default one. The caller is responsible for the model's guest
+// compatibility (e.g. dropping `tsc-deadline` for x86 API < 26, see kHostCpuModelMinApiLevel).
+// Legacy classic-emulator models are ignored. Returns an empty string when the default model
+// should be used.
+std::string getSnapshotMigrationCpu(const EmulatorConfig& emulator) {
+    if (!emulator.feature_flags().IsEnabled(
+                android_studio::EmulatorFeatureFlagState::ALLOW_SNAPSHOT_MIGRATION)) {
+        return "";
+    }
+    const char* qemu_args = emulator.opts().qemu;
+    if (qemu_args == nullptr) {
+        return "";
+    }
+    return std::string(FindQemuPassthroughCpuModel(qemu_args));
+}
+
 absl::StatusOr<int> getCores(const EmulatorConfig& emulator, const HardwareConfig& hw) {
     if (auto* c = emulator.opts().cores; c != nullptr) {
         uint64_t cores;
@@ -140,6 +164,51 @@ absl::StatusOr<int> getCores(const EmulatorConfig& emulator, const HardwareConfi
 }
 
 }  // namespace
+
+bool IsLegacyAndroidCpuModel(std::string_view cpu_model) {
+    return cpu_model == "android64"sv || cpu_model == "android64-xts"sv;
+}
+
+std::string_view FindQemuPassthroughCpuModel(std::string_view qemu_args) {
+    std::string_view model;
+    std::vector<std::string_view> tokens = absl::StrSplit(qemu_args, ' ', absl::SkipEmpty());
+    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+        if (tokens[i] == "-cpu"sv) {
+            const std::string_view candidate = tokens[++i];
+            if (!IsLegacyAndroidCpuModel(candidate)) {
+                model = candidate;
+            }
+        }
+    }
+    return model;
+}
+
+// Drops the `-cpu` arguments that CpuDevice handles: legacy classic-emulator models, which QEMU
+// Next doesn't define, and, with AllowSnapshotMigration, the pinned model that CpuDevice already
+// uses.
+// static
+std::vector<std::string> CpuDevice::FilterQemuPassthroughArgs(std::string_view qemu_args,
+                                                              bool allow_snapshot_migration) {
+    std::vector<std::string_view> tokens = absl::StrSplit(qemu_args, ' ', absl::SkipEmpty());
+    std::vector<std::string> filtered;
+    filtered.reserve(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == "-cpu" && i + 1 < tokens.size()) {
+            if (IsLegacyAndroidCpuModel(tokens[i + 1])) {
+                LOG(WARNING) << "Ignoring legacy classic-emulator CPU model '-cpu " << tokens[i + 1]
+                             << "' in -qemu; using CpuDevice CPU model.";
+                ++i;
+                continue;
+            }
+            if (allow_snapshot_migration) {
+                ++i;
+                continue;
+            }
+        }
+        filtered.emplace_back(tokens[i]);
+    }
+    return filtered;
+}
 
 // static
 void CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture arch) {
@@ -161,6 +230,11 @@ absl::Status CpuDevice::initialize(const EmulatorConfig& emulator) {
         mAccelerator = "aehd";
     }
     ASSIGN_OR_RETURN(mCpu, getCpuString(target_arch, mAccelerator, avd.ApiLevel()));
+    if (auto pinned = getSnapshotMigrationCpu(emulator); !pinned.empty()) {
+        LOG(INFO) << "AllowSnapshotMigration: using -qemu CPU model '" << pinned << "' instead of '"
+                  << mCpu << "'";
+        mCpu = std::move(pinned);
+    }
     ASSIGN_OR_RETURN(mCores, getCores(emulator, avd.Hw()));
 
     return absl::OkStatus();

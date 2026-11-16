@@ -18,6 +18,7 @@
 #include <atomic>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1093,6 +1094,55 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
                                                  testing::HasSubstr("netsim_modem=true"))));
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
+}
+
+TEST_F(LauncherTest, AllowSnapshotMigrationPinsQemuPassthroughCpu) {
+    struct Case {
+        const char* qemu;
+        const char* expected_cpu;
+        std::vector<std::string> expected_passthrough;
+    };
+    const std::vector<Case> cases = {
+        {"-L /custom/share/qemu -cpu Haswell-noTSX,-pcid -smp cores=2",
+         "Haswell-noTSX,-pcid",
+         {"-L", "/custom/share/qemu", "-smp", "cores=2"}},
+        {"-cpu Haswell -smp 2 -cpu android64-xts", "Haswell", {"-smp", "2"}},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.qemu);
+        auto avd = CreateMockAvd();
+        opts.qemu = const_cast<char*>(c.qemu);
+        feature_flags.SetEnabledOverride(
+                android_studio::EmulatorFeatureFlagState::ALLOW_SNAPSHOT_MIGRATION, true);
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        ChardevEndpoints chardev_endpoints;
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt}};
+
+        auto launch_config = emulator.launch_config();
+        opts.qemu = nullptr;
+        ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+        const auto& args = launch_config->args;
+        EXPECT_EQ(std::count(args.begin(), args.end(), "-cpu"), 1);
+        auto cpu = std::find(args.begin(), args.end(), "-cpu");
+        ASSERT_NE(cpu, args.end());
+        ASSERT_NE(std::next(cpu), args.end());
+        EXPECT_EQ(*std::next(cpu), c.expected_cpu);
+        EXPECT_THAT(args, testing::Not(testing::Contains("android64-xts")));
+        // The rest of the -qemu passthrough follows the launcher's own arguments.
+        ASSERT_GE(args.size(), c.expected_passthrough.size());
+        EXPECT_THAT(
+                std::vector<std::string>(args.end() - c.expected_passthrough.size(), args.end()),
+                testing::ElementsAreArray(c.expected_passthrough));
+    }
 }
 
 TEST_F(LauncherTest, Sdk372UsesVirtserialportUwbWithoutVendorProperty) {

@@ -250,6 +250,22 @@ TEST(FeatureFlagsTest, OverridePrecedenceOrder) {
     EXPECT_THAT(flags.GetEnabled(), ElementsAre(S::MINIGBM, S::FORCE_LAVAPIPE));
 }
 
+TEST(FeatureFlagsTest, AllowSnapshotMigrationCliOverrideIsHonored) {
+    base::TestSystem sys("bin", "myhome");
+    const fs::path dir = sys.GetTempRoot()->Path();
+    const fs::path host_ini = dir / "host.ini";
+    WriteTextFile(host_ini, "AllowSnapshotMigration = off\n");
+
+    const std::vector<std::string> cli_flags = {"AllowSnapshotMigration"};
+    ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                       .host_ini_path = host_ini,
+                                                       .cli_feature_flags = cli_flags,
+                                                   }));
+
+    EXPECT_TRUE(flags.IsEnabled(S::ALLOW_SNAPSHOT_MIGRATION));
+    EXPECT_TRUE(flags.IsOverridden(S::ALLOW_SNAPSHOT_MIGRATION));
+}
+
 TEST(FeatureFlagsTest, UserIniDefaultResetsToBaseline) {
     base::TestSystem sys("bin", "myhome");
     const fs::path dir = sys.GetTempRoot()->Path();

@@ -204,6 +204,7 @@ cc_library(
     visibility = ["//emulator/launcher:__pkg__"],
     deps = [
         ":device",
+        "//emulator/launcher:feature_flags",
         "//emulator/libs/cpu",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
