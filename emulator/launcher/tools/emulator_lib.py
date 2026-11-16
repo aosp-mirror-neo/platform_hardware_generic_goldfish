@@ -28,10 +28,42 @@ import sys
 import tempfile
 from pathlib import Path
 
+import psutil
 from python.runfiles import Runfiles
 from process_monitor import ProcessTreeMonitor
 
 logging.basicConfig(stream=sys.stderr, encoding="utf-8", level=logging.DEBUG)
+
+DEFAULT_TERMINATE_TIMEOUT_SEC = 10.0
+DEFAULT_ESCALATE_TIMEOUT_SEC = 5.0
+DEFAULT_DESCENDANT_WAIT_TIMEOUT_SEC = 5.0
+DEFAULT_STREAM_DRAIN_TIMEOUT_SEC = 1.0
+
+
+def _current_descendants(pid):
+    """Returns current descendant psutil.Process handles for `pid`."""
+    if not pid:
+        return []
+    try:
+        return psutil.Process(pid).children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return []
+
+
+def _kill_and_wait_processes(procs, timeout):
+    """Force-kills any still-running processes in `procs` and waits for exit."""
+    alive = []
+    for child in procs:
+        try:
+            if child.is_running():
+                child.kill()
+                alive.append(child)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if not alive:
+        return []
+    _, still_alive = psutil.wait_procs(alive, timeout=timeout)
+    return still_alive
 
 
 def find_available_port(start_port=8085, host="127.0.0.1", max_attempts=100):
@@ -389,6 +421,9 @@ class EmulatorRunner:
         device_hub_exec=None,
         device_hub_protocol="v1",
         serial_port=None,
+        terminate_timeout=DEFAULT_TERMINATE_TIMEOUT_SEC,
+        escalate_timeout=DEFAULT_ESCALATE_TIMEOUT_SEC,
+        descendant_wait_timeout=DEFAULT_DESCENDANT_WAIT_TIMEOUT_SEC,
     ):
         self.command = command
         self.aquarium_exec = aquarium_exec
@@ -398,6 +433,9 @@ class EmulatorRunner:
         self.env = env
         self.http_port = http_port
         self.http_address = http_address
+        self._terminate_timeout = terminate_timeout
+        self._escalate_timeout = escalate_timeout
+        self._descendant_wait_timeout = descendant_wait_timeout
         self.process = None
         self.aquarium = None
         self.device_hub = None
@@ -498,16 +536,103 @@ class EmulatorRunner:
 
         for proc, name in [(self.process, "emulator")] + self.auxiliary_processes:
             if proc and proc.returncode is None:
-                logging.info("--- Terminating %s process... ---", name)
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=10)
-                except asyncio.TimeoutError:
+                await self._terminate_single_process(proc, name)
+
+    async def _signal_and_wait(self, proc, timeout):
+        """Sends terminate() to `proc` and waits up to `timeout` seconds for exit."""
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            await proc.wait()
+            return True
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def _reap_descendants(self, descendants, name):
+        """Force-kills surviving descendants and waits for them to exit."""
+        if not descendants:
+            return
+        still_alive = await asyncio.to_thread(
+            _kill_and_wait_processes, descendants, self._descendant_wait_timeout
+        )
+        if still_alive:
+            pids = ", ".join(str(p.pid) for p in still_alive)
+            logging.warning(
+                "--- %d descendant process(es) of %s did not exit within %.1fs "
+                "after force kill (PIDs: %s). ---",
+                len(still_alive),
+                name,
+                self._descendant_wait_timeout,
+                pids,
+            )
+
+    async def _terminate_single_process(self, proc, name):
+        """Terminates `proc` cleanly, escalating without orphaning descendants."""
+        drain_task = None
+        if proc is self.process and isinstance(proc.stdout, asyncio.StreamReader):
+            # Keep draining stdout/stderr during teardown so the launcher and
+            # QEMU cannot stall on a full pipe buffer and the transport closes
+            # cleanly before the event loop shuts down.
+            drain_task = asyncio.create_task(self._pump_stream(proc.stdout, tag=name))
+        try:
+            logging.info("--- Terminating %s process... ---", name)
+            if platform.system() == "Windows":
+                # On Windows, terminate() calls TerminateProcess() immediately
+                # without invoking launcher signal handlers; collect current
+                # descendants first so detached children (e.g. QEMU) are reaped.
+                descendants = _current_descendants(proc.pid)
+                if not await self._signal_and_wait(proc, self._terminate_timeout):
                     logging.warning(
-                        "--- %s did not terminate gracefully. Forcing kill. ---", name
+                        "--- %s did not exit within %.1fs after terminate. ---",
+                        name,
+                        self._terminate_timeout,
                     )
-                    proc.kill()
-                    await proc.wait()
+                await self._reap_descendants(descendants, name)
+                return
+
+            if await self._signal_and_wait(proc, self._terminate_timeout):
+                return
+
+            # A second SIGTERM instructs the goldfish launcher to SIGKILL and
+            # reap QEMU immediately before running its own shutdown sequence.
+            logging.warning(
+                "--- %s did not terminate gracefully within %.1fs; "
+                "sending second SIGTERM to abort shutdown. ---",
+                name,
+                self._terminate_timeout,
+            )
+            if await self._signal_and_wait(proc, self._escalate_timeout):
+                return
+
+            # Collect current descendants before SIGKILL so detached children
+            # remain discoverable after the launcher is killed and reparenting
+            # occurs.
+            descendants = _current_descendants(proc.pid)
+            logging.warning(
+                "--- %s did not exit after second SIGTERM (%.1fs). "
+                "Forcing kill (with %d descendant(s)). ---",
+                name,
+                self._escalate_timeout,
+                len(descendants),
+            )
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            await self._reap_descendants(descendants, name)
+        finally:
+            if drain_task is not None:
+                try:
+                    await asyncio.wait_for(
+                        drain_task, timeout=DEFAULT_STREAM_DRAIN_TIMEOUT_SEC
+                    )
+                except asyncio.TimeoutError:
+                    drain_task.cancel()
+                    await asyncio.gather(drain_task, return_exceptions=True)
 
     async def _on_emulator_line(self, line):
         discovery_match = self._discovery_line.search(line)

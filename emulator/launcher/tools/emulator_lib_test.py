@@ -16,10 +16,18 @@
 """Unit tests for emulator_lib."""
 
 import asyncio
+import os
 from pathlib import Path
+import platform
+import shutil
+import signal
 import socket
+import sys
+import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import psutil
 
 from emulator_lib import EmulatorLocator, EmulatorRunner, find_available_port
 
@@ -445,6 +453,309 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_subprocess.call_count, 2)
         self.assertIsNotNone(runner.aquarium)
         self.assertIsNotNone(runner.device_hub)
+
+
+_CHILD_WRITER_CODE = """
+import sys
+from pathlib import Path
+
+gfx_dir = (
+    Path(sys.argv[1])
+    / "phone.avd"
+    / "snapshots"
+    / "default_boot"
+    / "renderer.tmp"
+    / "gfxstream"
+)
+i = 0
+while True:
+    try:
+        gfx_dir.mkdir(parents=True, exist_ok=True)
+        (gfx_dir / f"f_{i % 64}.bin").write_bytes(b"x" * 16)
+        i += 1
+    except OSError:
+        pass
+"""
+
+_FAKE_LAUNCHER_CODE = """
+import platform
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+avd_dir = Path(sys.argv[1])
+pid_file = Path(sys.argv[2])
+mode = sys.argv[3]
+child_code = sys.argv[4]
+
+popen_kwargs = {}
+if platform.system() == "Windows":
+    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+else:
+    popen_kwargs["start_new_session"] = True
+
+child = subprocess.Popen(
+    [sys.executable, "-c", child_code, str(avd_dir)],
+    **popen_kwargs,
+)
+pid_file.write_text(str(child.pid), encoding="utf-8")
+
+ready_file = (
+    avd_dir
+    / "phone.avd"
+    / "snapshots"
+    / "default_boot"
+    / "renderer.tmp"
+    / "gfxstream"
+    / "f_0.bin"
+)
+deadline = time.monotonic() + 10.0
+while not ready_file.exists() and child.poll() is None and time.monotonic() < deadline:
+    time.sleep(0.01)
+
+if platform.system() != "Windows":
+    shutdown_requested = False
+
+    def on_term(signum, frame):
+        global shutdown_requested
+        if mode == "launcher_escalates":
+            if shutdown_requested:
+                print(
+                    "Signal 15 received while already shutting down; "
+                    "sending SIGKILL to emulator",
+                    flush=True,
+                )
+                child.kill()
+                child.wait()
+                sys.exit(0)
+            print(
+                "Signal received, sending shutdown command to emulator: 15",
+                flush=True,
+            )
+            shutdown_requested = True
+
+    signal.signal(signal.SIGTERM, on_term)
+
+print("Boot completed in 100 ms", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+_VERBOSE_SHUTDOWN_CODE = """
+import signal
+import sys
+import time
+
+def on_term(signum, frame):
+    # Write >64 KB to stdout during shutdown to verify teardown drains the pipe.
+    for i in range(2048):
+        print(f"shutdown-log-line-{i:04d}-" + ("x" * 100), flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+print("Boot completed in 100 ms", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+
+class EmulatorRunnerTeardownTest(unittest.IsolatedAsyncioTestCase):
+    """Tests for EmulatorRunner process teardown and descendant cleanup."""
+
+    async def _run_fake_launcher_teardown(
+        self,
+        mode,
+        terminate_timeout,
+        escalate_timeout,
+        descendant_wait_timeout=5.0,
+    ):
+        child_pid = None
+        avd_tmp = tempfile.TemporaryDirectory()
+        try:
+            with tempfile.TemporaryDirectory() as meta_dir:
+                pid_file = Path(meta_dir) / "child.pid"
+                runner = EmulatorRunner(
+                    command=[
+                        sys.executable,
+                        "-c",
+                        _FAKE_LAUNCHER_CODE,
+                        avd_tmp.name,
+                        str(pid_file),
+                        mode,
+                        _CHILD_WRITER_CODE,
+                    ],
+                    aquarium_exec=None,
+                    env=os.environ.copy(),
+                    terminate_timeout=terminate_timeout,
+                    escalate_timeout=escalate_timeout,
+                    descendant_wait_timeout=descendant_wait_timeout,
+                )
+                status = await runner.launch_and_wait(
+                    timeout=15, target_log="Boot completed in"
+                )
+                self.assertTrue(status)
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                self.assertFalse(
+                    psutil.pid_exists(child_pid),
+                    f"Detached child process {child_pid} survived teardown",
+                )
+                gfx_dir = (
+                    Path(avd_tmp.name)
+                    / "phone.avd"
+                    / "snapshots"
+                    / "default_boot"
+                    / "renderer.tmp"
+                    / "gfxstream"
+                )
+                self.assertTrue(
+                    gfx_dir.is_dir(),
+                    "Child writer did not populate the gfxstream directory",
+                )
+                avd_tmp.cleanup()
+                return runner.process.returncode
+        finally:
+            if child_pid and psutil.pid_exists(child_pid):
+                try:
+                    psutil.Process(child_pid).kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            shutil.rmtree(avd_tmp.name, ignore_errors=True)
+
+    @patch("platform.system", return_value="Linux")
+    @patch("emulator_lib._kill_and_wait_processes")
+    @patch("emulator_lib._current_descendants")
+    async def test_terminate_graceful_exit_does_not_escalate(
+        self, mock_descendants, mock_kill_wait, mock_system
+    ):
+        mock_proc = MagicMock()
+        mock_proc.pid = 12345
+        mock_proc.returncode = None
+        mock_proc.stdout = None
+        mock_proc.wait = AsyncMock(return_value=0)
+
+        runner = EmulatorRunner(
+            command=["emulator"],
+            aquarium_exec=None,
+            env={},
+            terminate_timeout=1.0,
+            escalate_timeout=1.0,
+        )
+        runner.process = mock_proc
+
+        await runner._terminate_process()
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_not_called()
+        mock_descendants.assert_not_called()
+        mock_kill_wait.assert_not_called()
+
+    @patch("platform.system", return_value="Windows")
+    async def test_terminate_windows_collects_descendants_before_terminate(
+        self, mock_system
+    ):
+        events = []
+        fake_descendant = MagicMock()
+        fake_descendant.pid = 67890
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 12345
+        mock_proc.returncode = None
+        mock_proc.stdout = None
+        mock_proc.terminate.side_effect = lambda: events.append("terminate")
+
+        async def fake_wait():
+            events.append("wait")
+            return 0
+
+        mock_proc.wait = AsyncMock(side_effect=fake_wait)
+
+        def fake_descendants(pid):
+            events.append(("descendants", pid))
+            return [fake_descendant]
+
+        def fake_kill_wait(procs, timeout):
+            events.append(("reap", [p.pid for p in procs], timeout))
+            return []
+
+        runner = EmulatorRunner(
+            command=["emulator.exe"],
+            aquarium_exec=None,
+            env={},
+            terminate_timeout=1.0,
+            descendant_wait_timeout=3.0,
+        )
+        runner.process = mock_proc
+
+        with (
+            patch("emulator_lib._current_descendants", side_effect=fake_descendants),
+            patch(
+                "emulator_lib._kill_and_wait_processes", side_effect=fake_kill_wait
+            ),
+        ):
+            await runner._terminate_process()
+
+        self.assertEqual(
+            events,
+            [
+                ("descendants", 12345),
+                "terminate",
+                "wait",
+                ("reap", [67890], 3.0),
+            ],
+        )
+        mock_proc.kill.assert_not_called()
+
+    @unittest.skipIf(platform.system() == "Windows", "POSIX SIGTERM escalation")
+    async def test_terminate_escalates_with_second_sigterm_before_sigkill(self):
+        with self.assertLogs(level="INFO") as logs:
+            returncode = await self._run_fake_launcher_teardown(
+                mode="launcher_escalates",
+                terminate_timeout=0.3,
+                escalate_timeout=5.0,
+            )
+        self.assertEqual(returncode, 0)
+        joined = "\n".join(logs.output)
+        self.assertIn("sending second SIGTERM", joined)
+        self.assertIn("Signal 15 received while already shutting down", joined)
+
+    @unittest.skipIf(platform.system() == "Windows", "POSIX SIGKILL fallback")
+    async def test_terminate_sigkill_fallback_reaps_detached_descendants(self):
+        returncode = await self._run_fake_launcher_teardown(
+            mode="ignores_sigterm",
+            terminate_timeout=0.2,
+            escalate_timeout=0.2,
+        )
+        self.assertEqual(returncode, -signal.SIGKILL)
+
+    @unittest.skipUnless(
+        platform.system() == "Windows",
+        "Windows real TerminateProcess child-reaping test",
+    )
+    async def test_terminate_windows_real_subprocess_reaps_child_writer(self):
+        await self._run_fake_launcher_teardown(
+            mode="windows_terminate",
+            terminate_timeout=5.0,
+            escalate_timeout=5.0,
+        )
+
+    @unittest.skipIf(platform.system() == "Windows", "POSIX SIGTERM pipe drain test")
+    async def test_terminate_drains_shutdown_output_without_blocking(self):
+        runner = EmulatorRunner(
+            command=[sys.executable, "-c", _VERBOSE_SHUTDOWN_CODE],
+            aquarium_exec=None,
+            env=os.environ.copy(),
+            terminate_timeout=5.0,
+            escalate_timeout=2.0,
+        )
+        with self.assertLogs(level="INFO") as logs:
+            status = await runner.launch_and_wait(
+                timeout=15, target_log="Boot completed in"
+            )
+        self.assertTrue(status)
+        self.assertEqual(runner.process.returncode, 0)
+        self.assertIn("shutdown-log-line-2047", "\n".join(logs.output))
 
 
 if __name__ == "__main__":
