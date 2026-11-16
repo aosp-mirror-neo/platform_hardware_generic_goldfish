@@ -120,7 +120,7 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
     }
 
     std::unique_ptr<MockConsoleContext> CreateContext(int port = 5554) {
-        return std::make_unique<MockConsoleContext>(port);
+        return std::make_unique<MockConsoleContext>(port, ConsoleContext::ClientProvider{});
     }
 
     void WriteToken(const std::string& token) {
@@ -138,7 +138,7 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
 };
 
 TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth valid_token_123", ctx);
@@ -149,7 +149,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth wrong_token", ctx);
@@ -162,7 +162,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
 
     auto result_before = (*bridge_)("help", ctx);
     ASSERT_TRUE(result_before.ok());
@@ -177,7 +177,7 @@ TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, PingFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("ping", ctx);
@@ -200,7 +200,7 @@ TEST_F(LegacyConsoleBridgeTest, PingSucceedsAndReturnsAlive) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 12.3 45.6", ctx);
@@ -210,7 +210,7 @@ TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWithInvalidCoordinates) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 200.0 45.6", ctx);  // Invalid longitude
@@ -317,7 +317,7 @@ TEST_F(LegacyConsoleBridgeTest, FingerRemoveSendsGrpcRequest) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -328,7 +328,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -357,7 +357,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatSucceedsAndReturnsStatus) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, NameFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd name", ctx);

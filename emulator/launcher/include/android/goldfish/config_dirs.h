@@ -88,7 +88,7 @@ struct ConfigDirs {
      * @param verbose Whether to print verbose log messages.
      * @return fs::path The path to the Android SDK root directory.
      */
-    static fs::path GetSdkRootDirectoryByPath(const fs::path& launcher_dir, bool verbose = false);
+    static fs::path GetSdkRootDirectoryByPath(const fs::path& launcher_dir, bool verbose);
 
     /**
      * @brief Returns the default installation path to the root of the Android SDK if it is valid.
@@ -112,7 +112,7 @@ struct ConfigDirs {
      * @param verbose Whether to print verbose log messages.
      * @return fs::path The path to the Android SDK root directory.
      */
-    static fs::path GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose = false);
+    static fs::path GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose);
 
   private:
     // Check if the specified path is a valid AVD root path.
@@ -122,7 +122,7 @@ struct ConfigDirs {
     // Check if the specified path is a valid SDK root path.
     // It is considered valid if it has a 'platforms' subdirectory
     // and a 'platform-tools' subdirectory.
-    static bool IsValidSdkRoot(const fs::path& root_path, bool verbose = false);
+    static bool IsValidSdkRoot(const fs::path& root_path, bool verbose);
 
     static fs::path GetAvdRootDirectoryWithPrefsRoot(const fs::path& path);
 };

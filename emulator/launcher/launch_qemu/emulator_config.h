@@ -50,7 +50,7 @@ class EmulatorConfig {
                    const EmulatorPaths& emulator_paths, const Avd& avd, const AndroidOptions& opts,
                    const FeatureFlags& feature_flags,
                    const ::goldfish::gpu::GpuSelection& gpu_selection,
-                   std::optional<std::string> host_timezone = std::nullopt)
+                   std::optional<std::string> host_timezone)
             : mPorts(ports)
             , mChardevEndpoints(chardev_endpoints)
             , mMetricsConfig(std::move(metrics_config))

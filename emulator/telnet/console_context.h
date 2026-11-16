@@ -50,7 +50,7 @@ struct ConsoleContext : public LineCommandHandler::Context {
     using ClientProvider = std::function<absl::StatusOr<
             std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>()>;
 
-    explicit ConsoleContext(int port, ClientProvider client_provider = {})
+    explicit ConsoleContext(int port, ClientProvider client_provider)
             : port_(port), client_provider_(std::move(client_provider)) {}
 
     static absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>

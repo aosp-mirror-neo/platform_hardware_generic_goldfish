@@ -45,13 +45,13 @@ class BreadcrumbProcessor {
      * @param format The desired output format.
      * @return A formatted string containing the forensic report.
      */
-    static std::string Process(
-            const std::vector<std::vector<uint8_t>>& buffers, uint64_t crashing_thread_id,
-            TraceRendererFactory::RenderFormat format = TraceRendererFactory::RenderFormat::kText,
-            bool use_color = true, const absl::flat_hash_map<uint64_t, uint64_t>& tid_map = {},
-            google_breakpad::SourceLineResolverInterface* resolver = nullptr,
-            const google_breakpad::CodeModules* modules = nullptr,
-            std::string_view looper_registrations = {});
+    static std::string Process(const std::vector<std::vector<uint8_t>>& buffers,
+                               uint64_t crashing_thread_id,
+                               TraceRendererFactory::RenderFormat format, bool use_color,
+                               const absl::flat_hash_map<uint64_t, uint64_t>& tid_map,
+                               google_breakpad::SourceLineResolverInterface* resolver,
+                               const google_breakpad::CodeModules* modules,
+                               std::string_view looper_registrations);
 
     static std::string Process(
             const std::vector<uint8_t>& buffer, uint64_t crashing_thread_id,

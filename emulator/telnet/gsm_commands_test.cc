@@ -15,7 +15,7 @@ namespace {
 class GsmCommandsTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        builder_ = std::make_unique<CommandRegistryBuilder>("/dummy/token");
+        builder_ = std::make_unique<CommandRegistryBuilder>("/dummy/token", nullptr);
         auto gsm = builder_->Command("gsm", "GSM commands");
         RegisterGsmCommands(gsm);
         registry_ = builder_->Build();
@@ -26,7 +26,7 @@ class GsmCommandsTest : public ::testing::Test {
 };
 
 TEST_F(GsmCommandsTest, GsmListReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm list", ctx);
@@ -37,7 +37,7 @@ TEST_F(GsmCommandsTest, GsmListReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmStatusReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm status", ctx);
@@ -48,7 +48,7 @@ TEST_F(GsmCommandsTest, GsmStatusReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmCallReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm call 1234567", ctx);
@@ -59,7 +59,7 @@ TEST_F(GsmCommandsTest, GsmCallReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmCancelReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm cancel 1234567", ctx);
@@ -70,7 +70,7 @@ TEST_F(GsmCommandsTest, GsmCancelReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmDataReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm data roaming", ctx);
@@ -81,7 +81,7 @@ TEST_F(GsmCommandsTest, GsmDataReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmSignalReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm signal 15", ctx);
@@ -92,7 +92,7 @@ TEST_F(GsmCommandsTest, GsmSignalReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmBusyReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm busy 1234567", ctx);
@@ -103,7 +103,7 @@ TEST_F(GsmCommandsTest, GsmBusyReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmHoldReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm hold 1234567", ctx);
@@ -114,7 +114,7 @@ TEST_F(GsmCommandsTest, GsmHoldReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmAcceptReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm accept 1234567", ctx);
@@ -125,7 +125,7 @@ TEST_F(GsmCommandsTest, GsmAcceptReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmVoiceReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm voice roaming", ctx);
@@ -136,7 +136,7 @@ TEST_F(GsmCommandsTest, GsmVoiceReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmSignalProfileReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*registry_)("gsm signal-profile 3", ctx);
@@ -147,7 +147,7 @@ TEST_F(GsmCommandsTest, GsmSignalProfileReturnsUnimplemented) {
 }
 
 TEST_F(GsmCommandsTest, GsmMeterReturnsUnimplemented) {
-    ConsoleContext ctx(5554);
+    ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result_on = (*registry_)("gsm meter on", ctx);

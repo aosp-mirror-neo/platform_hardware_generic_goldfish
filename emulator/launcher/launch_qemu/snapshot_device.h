@@ -93,9 +93,9 @@ class SnapshotDevice : public Device {
 
   private:
     static bool should_load_snapshot(const EmulatorConfig& emulator, std::string& reason,
-                                     LoadStatus* status = nullptr);
+                                     LoadStatus* status);
     static bool should_save_snapshot(const EmulatorConfig& emulator, std::string& reason,
-                                     SaveStatus* status = nullptr);
+                                     SaveStatus* status);
     // Sets vmstate_image_ to <avd>/snapshots.qcow2. Creates the image if
     // missing, replacing anything there that is not a qcow2 image, and returns
     // true when an existing file was replaced, in which case every snapshot of

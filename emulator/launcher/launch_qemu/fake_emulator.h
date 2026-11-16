@@ -37,7 +37,7 @@ class FakeEmulator {
 
         mEmulatorConfig = std::make_unique<EmulatorConfig>(
                 mPorts, mChardevEndpoints, mMetricsConfig, mUserPaths, mEmulatorPaths, *mMockAvd,
-                mOpts, mFeatureFlags, mGpuSelection);
+                mOpts, mFeatureFlags, mGpuSelection, std::nullopt);
     }
 
     explicit FakeEmulator(AndroidOptions opts) : FakeEmulator(EmulatorPorts{}, std::move(opts)) {}

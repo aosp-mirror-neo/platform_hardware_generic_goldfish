@@ -23,8 +23,7 @@ namespace android::goldfish {
 
 class GrpcDevice : public Device {
   public:
-    explicit GrpcDevice(bool netsim_cellular = false)
-            : Device("grpc"), mNetsimCellular(netsim_cellular) {}
+    explicit GrpcDevice(bool netsim_cellular) : Device("grpc"), mNetsimCellular(netsim_cellular) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override;
     std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;

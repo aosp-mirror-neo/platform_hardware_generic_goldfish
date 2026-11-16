@@ -34,7 +34,7 @@ class AnsiRenderer : public TraceRenderer {
      *
      * @param use_color Whether to include ANSI escape codes for coloring.
      */
-    explicit AnsiRenderer(bool use_color = true) : use_color_(use_color) {}
+    explicit AnsiRenderer(bool use_color) : use_color_(use_color) {}
 
     /**
      * @brief Renders a structured trace into a color-coded or plain string.

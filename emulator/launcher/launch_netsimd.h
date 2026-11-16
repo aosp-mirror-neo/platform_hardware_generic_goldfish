@@ -48,7 +48,7 @@ class NetsimConnector {
     using PortReaderFn = std::function<int()>;
 
     NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop, const std::atomic<bool>& shutting_down,
-                    std::optional<std::string> force_existing_netsimd_endpoint = std::nullopt,
+                    std::optional<std::string> force_existing_netsimd_endpoint,
                     ConnectFn connect_fn = ConnectToNetsim,
                     PortReaderFn port_reader_fn = ReadNetsimPort);
 

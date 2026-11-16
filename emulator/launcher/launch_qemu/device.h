@@ -107,7 +107,7 @@ class PciDevice : public Device {
      * @param id Unique ID of the device.
      * @param addr PCI slot and optional function number (e.g., "06.0")
      */
-    explicit PciDevice(std::string id, std::string addr = "") : Device(id), mAddr(addr) {}
+    explicit PciDevice(std::string id, std::string addr) : Device(id), mAddr(addr) {}
 
     /**
      * @brief Returns the PCI address, specifying slot and function number.

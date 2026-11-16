@@ -140,7 +140,7 @@ class TelnetAuth {
      *
      * @return The current @ref AuthStatus.
      */
-    static AuthStatus GetStatus(const std::filesystem::path& token_path = GetTokenPath());
+    static AuthStatus GetStatus(const std::filesystem::path& token_path);
 
     /**
      * @brief Reads the authentication token from the filesystem.
@@ -156,8 +156,7 @@ class TelnetAuth {
      * @retval absl::ResourceExhaustedError if the file exceeds 1KB (1024 bytes).
      * @retval absl::UnavailableError if the file cannot be opened or read (e.g. locked).
      */
-    static absl::StatusOr<Token> ReadToken(
-            const std::filesystem::path& token_path = GetTokenPath());
+    static absl::StatusOr<Token> ReadToken(const std::filesystem::path& token_path);
 
     /**
      * @brief Ensures a valid authentication token exists and returns its value.
@@ -189,8 +188,8 @@ class TelnetAuth {
      * @retval absl::InvalidArgumentError if @p entropy is 0 when generating a new token.
      * @retval absl::Status Any error encountered during generation or disk I/O.
      */
-    static absl::StatusOr<Token> LoadOrCreateToken(
-            size_t entropy = 16, const std::filesystem::path& token_path = GetTokenPath());
+    static absl::StatusOr<Token> LoadOrCreateToken(size_t entropy,
+                                                   const std::filesystem::path& token_path);
 };
 
 }  // namespace goldfish::telnet

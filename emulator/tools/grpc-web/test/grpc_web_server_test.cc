@@ -115,7 +115,8 @@ class GrpcWebServerTest : public ::testing::Test {
 TEST_F(GrpcWebServerTest, EndToEndCorsPreflight) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -167,7 +168,7 @@ TEST_F(GrpcWebServerTest, RejectsCorsOriginNotInAllowlist) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
         return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_,
-                                     "http://trusted.com");
+                                     "http://trusted.com", nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -216,7 +217,7 @@ TEST_F(GrpcWebServerTest, RejectsCorsPostWithUnauthorizedOrigin) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
         return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_,
-                                     "http://trusted.com");
+                                     "http://trusted.com", nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -267,7 +268,8 @@ TEST_F(GrpcWebServerTest, RejectsCorsPostWithUnauthorizedOrigin) {
 TEST_F(GrpcWebServerTest, RejectsMalformedGrpcMethodPath) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -317,7 +319,8 @@ TEST_F(GrpcWebServerTest, RejectsMalformedGrpcMethodPath) {
 TEST_F(GrpcWebServerTest, RejectsInvalidContentType) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -365,7 +368,8 @@ TEST_F(GrpcWebServerTest, RejectsInvalidContentType) {
 TEST_F(GrpcWebServerTest, RejectsUnsupportedMethod) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -420,7 +424,8 @@ bool IsChunkedResponseComplete(std::string_view resp) {
 TEST_F(GrpcWebServerTest, EndToEndGrpcEchoCall) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -518,7 +523,8 @@ TEST_F(GrpcWebServerTest, EndToEndGrpcEchoCall) {
 TEST_F(GrpcWebServerTest, TextModeBase64EchoCall) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -600,7 +606,8 @@ TEST_F(GrpcWebServerTest, TextModeBase64EchoCall) {
 TEST_F(GrpcWebServerTest, TextModeMultiChunkOddByteStreaming) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -761,7 +768,7 @@ TEST_F(GrpcWebServerTest, EndToEndGrpcCallWithConnectionClose) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
         return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_,
-                                     "http://localhost:3000");
+                                     "http://localhost:3000", nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -838,7 +845,8 @@ TEST_F(GrpcWebServerTest, EndToEndGrpcCallWithConnectionClose) {
 TEST_F(GrpcWebServerTest, HttpKeepAliveMultipleRequests) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -899,7 +907,8 @@ TEST_F(GrpcWebServerTest, HttpKeepAliveMultipleRequests) {
 TEST_F(GrpcWebServerTest, ClientDisconnectCancelsActiveStreamingCall) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -1097,7 +1106,8 @@ TEST_F(GrpcWebServerTest, AccessLoggingCallbackInvoked) {
 TEST_F(GrpcWebServerTest, RejectsTrailingGarbageFrame) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -1148,7 +1158,8 @@ TEST_F(GrpcWebServerTest, RejectsTrailingGarbageFrame) {
 TEST_F(GrpcWebServerTest, RejectsCompressedIngressFrame) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -1199,7 +1210,8 @@ TEST_F(GrpcWebServerTest, RejectsCompressedIngressFrame) {
 TEST_F(GrpcWebServerTest, RejectsInvalidBase64BinaryMetadata) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);
@@ -1251,7 +1263,8 @@ TEST_F(GrpcWebServerTest, RejectsInvalidBase64BinaryMetadata) {
 TEST_F(GrpcWebServerTest, DrainsActiveReactorsOnServerStop) {
     auto endpoint = network::ToEndpoint(network::ToIpAddress("127.0.0.1").value(), 0);
     auto server_or = PostAndWait([&]() {
-        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_);
+        return GrpcWebServer::Create(raw_loop_, socket_factory_, endpoint, grpc_channel_, "*",
+                                     nullptr);
     });
     ASSERT_TRUE(server_or.ok());
     auto server = std::move(*server_or);

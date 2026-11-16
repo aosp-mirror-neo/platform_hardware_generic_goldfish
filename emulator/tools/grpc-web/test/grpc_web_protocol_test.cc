@@ -26,7 +26,7 @@ TEST(GrpcWebProtocolTest, PackAndUnpackFrame) {
     EXPECT_EQ(packed.size(), kFrameHeaderSize + payload.size());
     EXPECT_EQ(static_cast<uint8_t>(packed[0]), kFrameData);
 
-    auto frame_opt = Protocol::UnpackFrame(packed);
+    auto frame_opt = Protocol::UnpackFrame(packed, nullptr);
     ASSERT_TRUE(frame_opt.has_value());
     EXPECT_EQ(frame_opt->flag, kFrameData);
     EXPECT_EQ(frame_opt->payload, payload);
@@ -36,7 +36,7 @@ TEST(GrpcWebProtocolTest, PackAndUnpackEmptyPayload) {
     std::string packed = Protocol::PackFrame(kFrameTrailer, "");
     EXPECT_EQ(packed.size(), kFrameHeaderSize);
 
-    auto frame_opt = Protocol::UnpackFrame(packed);
+    auto frame_opt = Protocol::UnpackFrame(packed, nullptr);
     ASSERT_TRUE(frame_opt.has_value());
     EXPECT_EQ(frame_opt->flag, kFrameTrailer);
     EXPECT_EQ(frame_opt->payload, "");
@@ -46,21 +46,22 @@ TEST(GrpcWebProtocolTest, UnpackIncompleteFrameFails) {
     std::string packed = Protocol::PackFrame(kFrameData, "abcdef");
 
     // Less than header size
-    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, 3)).has_value());
+    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, 3), nullptr).has_value());
 
     // Truncated payload
-    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, kFrameHeaderSize + 2)).has_value());
+    EXPECT_FALSE(
+            Protocol::UnpackFrame(packed.substr(0, kFrameHeaderSize + 2), nullptr).has_value());
 }
 
 TEST(GrpcWebProtocolTest, UnpackRejectsInvalidFlag) {
     std::string invalid_flag_frame = std::string("\x42\x00\x00\x00\x03", 5) + "abc";
-    EXPECT_FALSE(Protocol::UnpackFrame(invalid_flag_frame).has_value());
+    EXPECT_FALSE(Protocol::UnpackFrame(invalid_flag_frame, nullptr).has_value());
 }
 
 TEST(GrpcWebProtocolTest, UnpackRejectsExcessiveLength) {
     // 5-byte header with length exceeding kMaxFramePayloadSize (e.g. 128 MiB = 0x08000000)
     std::string frame = std::string("\x00\x08\x00\x00\x00", 5) + "abc";
-    EXPECT_FALSE(Protocol::UnpackFrame(frame).has_value());
+    EXPECT_FALSE(Protocol::UnpackFrame(frame, nullptr).has_value());
 }
 
 TEST(GrpcWebProtocolTest, PercentEncoding) {
@@ -171,8 +172,8 @@ TEST(GrpcWebProtocolTest, UnpackFrameValueObject) {
     EXPECT_EQ(consumed, kFrameHeaderSize + payload.size());
 
     // Incomplete data returns nullopt
-    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, 3)).has_value());
-    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, packed.size() - 1)).has_value());
+    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, 3), nullptr).has_value());
+    EXPECT_FALSE(Protocol::UnpackFrame(packed.substr(0, packed.size() - 1), nullptr).has_value());
 }
 
 TEST(GrpcWebProtocolTest, StreamingBase64EncoderPartialChunks) {
@@ -245,7 +246,7 @@ TEST(GrpcWebProtocolTest, StreamingBase64EncoderAlignedAndUnalignedLargeChunks) 
             encoded.append(chunk);
             offset += n;
         }
-        encoded.append(encoder.Finalize());
+        encoded.append(encoder.Finalize(""));
         EXPECT_EQ(encoder.RemainderSize(), 0U);
         EXPECT_EQ(encoded, absl::Base64Escape(original));
     }

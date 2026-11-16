@@ -342,8 +342,9 @@ TEST(TrampolineDeathTest, trampolineToQemu2ArgsForwarded) {
     fs::copy_file(mock_src, dest, fs::copy_options::overwrite_existing);
     fs::permissions(dest, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec);
 
-    EXPECT_EXIT(android::goldfish::TrampolineToQemu2(launcher_dir, {"foo", "bar"}).IgnoreError(),
-                ::testing::ExitedWithCode(43), "");
+    EXPECT_EXIT(
+            android::goldfish::TrampolineToQemu2(launcher_dir, {"foo", "bar"}, [] {}).IgnoreError(),
+            ::testing::ExitedWithCode(43), "");
 }
 
 TEST(TrampolineTest, trampolineToQemu2BinaryNotExists) {

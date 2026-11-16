@@ -385,7 +385,8 @@ class LauncherTest : public testing::Test {
                                            *avd,
                                            opts,
                                            feature_flags,
-                                           gpu_selection}};
+                                           gpu_selection,
+                                           std::nullopt}};
 
         auto launch_config = emulator.launch_config();
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -850,7 +851,8 @@ TEST_F(LauncherTest, LogcatOutputAllowedOnEngBuild) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _, testing::HasSubstr("-logcat-output")))
@@ -881,7 +883,8 @@ TEST_F(LauncherTest, LogcatOutputLogsErrorAndSkipsFileChardevOnUserBuild) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _,
@@ -1078,7 +1081,8 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1121,7 +1125,8 @@ TEST_F(LauncherTest, Api36UsesModemSimulatorEvenWithNetsim) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1178,7 +1183,8 @@ TEST_F(LauncherTest, FallbackConfigUsesModemSimulatorWhenNoNetsimModem) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1203,7 +1209,8 @@ TEST_F(LauncherTest, EmptyNetsimEndpointLogsWarningAndSkipsNetsimDevices) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(
@@ -1575,7 +1582,8 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
                                            *avd,
                                            opts,
                                            feature_flags,
-                                           gpu_selection}};
+                                           gpu_selection,
+                                           std::nullopt}};
 
         auto launch_config = emulator.launch_config();
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1617,7 +1625,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1640,7 +1649,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                            *avd,
                                            opts,
                                            feature_flags,
-                                           gpu_selection}};
+                                           gpu_selection,
+                                           std::nullopt}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
@@ -1674,7 +1684,8 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1698,7 +1709,8 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                                            *avd,
                                            opts,
                                            feature_flags,
-                                           gpu_selection}};
+                                           gpu_selection,
+                                           std::nullopt}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
     EXPECT_THAT(arm_launch_config->args,
@@ -1725,7 +1737,8 @@ TEST_F(LauncherTest, FiltersLegacyAndroidCpuModelsFromQemuPassthroughArgs) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1749,7 +1762,8 @@ TEST_F(LauncherTest, KeepsOtherQemuPassthroughArgsAroundLegacyAndroidCpuModel) {
                                        *avd,
                                        opts,
                                        feature_flags,
-                                       gpu_selection}};
+                                       gpu_selection,
+                                       std::nullopt}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();

@@ -32,7 +32,7 @@ TEST(Grpc, DefaultPort) {
     EmulatorPorts ports{.serial_number = 5560};
     FakeEmulator emu(std::move(ports), {});
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 testing::ElementsAre(
@@ -44,7 +44,7 @@ TEST(Grpc, CustomPort) {
     AndroidOptions opts{.grpc = "1000"};
     FakeEmulator emu(std::move(opts));
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 testing::ElementsAre(
@@ -56,7 +56,7 @@ TEST(Grpc, CustomPortWithToken) {
     AndroidOptions opts{.grpc = "1000", .grpc_use_token = true};
     FakeEmulator emu(std::move(opts));
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 testing::ElementsAre(
@@ -68,7 +68,7 @@ TEST(Grpc, CustomPortWithJwt) {
     AndroidOptions opts{.grpc = "1000", .grpc_use_jwt = true};
     FakeEmulator emu(std::move(opts));
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 testing::ElementsAre(
@@ -80,7 +80,7 @@ TEST(Grpc, DefaultAllowlist) {
     EmulatorPorts ports{.serial_number = 5560};
     FakeEmulator emu(std::move(ports), {});
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 testing::ElementsAre(
@@ -107,7 +107,7 @@ TEST(Grpc, CustomAllowlist) {
     AndroidOptions opts{.grpc_allowlist = allowlist_vec.data()};
     FakeEmulator emu(std::move(opts));
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(
             dev.getQemuParameters(emu.config()),
@@ -128,7 +128,7 @@ TEST(Grpc, EscapesCommasInPaths) {
     emu.user_paths().discovery_directory = "/home/Doe, Jane/.android/avd/running";
     emu.emulator_paths().launcher_directory = "/opt/Android, SDK/emulator";
 
-    GrpcDevice dev;
+    GrpcDevice dev(/*netsim_cellular=*/false);
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(
             dev.getQemuParameters(emu.config()),

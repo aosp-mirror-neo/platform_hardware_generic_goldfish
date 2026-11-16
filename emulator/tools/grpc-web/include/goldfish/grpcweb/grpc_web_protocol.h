@@ -73,8 +73,7 @@ class Protocol {
      * payload).
      * @return FrameView on success, or std::nullopt if the frame is incomplete or invalid.
      */
-    static std::optional<FrameView> UnpackFrame(std::string_view data,
-                                                size_t* bytes_consumed = nullptr);
+    static std::optional<FrameView> UnpackFrame(std::string_view data, size_t* bytes_consumed);
 
     /**
      * @brief Percent-encodes a string according to RFC 3986 for grpc-message headers.
@@ -126,7 +125,7 @@ class StreamingBase64Encoder {
      * @brief Emits any remaining buffered bytes along with optional final data, applying
      *        standard Base64 trailing padding ('=').
      */
-    std::string Finalize(std::string_view final_data = "");
+    std::string Finalize(std::string_view final_data);
 
     /**
      * @brief Returns the number of unencoded remainder bytes currently buffered.

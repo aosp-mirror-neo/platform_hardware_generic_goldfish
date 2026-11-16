@@ -40,7 +40,7 @@ class TraceRendererFactory {
      * @param use_color Preference for ANSI coloring (only applicable to TEXT).
      * @return A unique pointer to the instantiated renderer.
      */
-    static std::unique_ptr<TraceRenderer> Create(RenderFormat format, bool use_color = true);
+    static std::unique_ptr<TraceRenderer> Create(RenderFormat format, bool use_color);
 };
 
 }  // namespace android::crashreport::breadcrumbs

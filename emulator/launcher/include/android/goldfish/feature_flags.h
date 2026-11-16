@@ -114,7 +114,7 @@ class FeatureFlags {
         bool is_enabled_by_guest = false;
     };
 
-    void ApplyOverrides(std::string_view overrides, std::string_view source = "");
+    void ApplyOverrides(std::string_view overrides, std::string_view source);
     void ApplyFeatureAction(std::string_view name, bool enable);
     void ApplyFeaturePatterns();
 

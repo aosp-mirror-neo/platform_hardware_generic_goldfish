@@ -26,7 +26,7 @@ std::string_view GetMimeType(std::string_view path);
 
 // Resolves the path to the directory containing Aquarium static web assets.
 // Checks custom_dir, Bazel runfiles, and local development candidate directories.
-std::filesystem::path LocateStaticDir(const std::string& custom_dir = "");
+std::filesystem::path LocateStaticDir(const std::string& custom_dir);
 
 // Serves a static file from base_dir or falls back to index.html for SPA routing.
 goldfish::http::HttpResponse ServeStaticFile(const std::filesystem::path& base_dir,

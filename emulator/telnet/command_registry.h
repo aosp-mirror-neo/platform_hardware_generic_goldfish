@@ -113,7 +113,7 @@ class CommandRegistry : public LineCommandHandler {
 
     explicit CommandRegistry(Passkey, std::filesystem::path token_path,
                              std::vector<std::unique_ptr<Entry>> root_commands,
-                             CommandObserver command_observer = nullptr);
+                             CommandObserver command_observer);
 
     static bool Matches(const Entry& entry, std::string_view name);
     static std::string_view GetCanonicalName(std::string_view names);
@@ -142,7 +142,7 @@ class CommandRegistry : public LineCommandHandler {
 class CommandRegistryBuilder {
   public:
     explicit CommandRegistryBuilder(std::filesystem::path token_path,
-                                    CommandRegistry::CommandObserver command_observer = nullptr);
+                                    CommandRegistry::CommandObserver command_observer);
 
     /**
      * @brief Helper to configure a specific command node.

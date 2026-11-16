@@ -173,7 +173,7 @@ std::vector<std::string> GetQemuParametersWithMetrics(MetricsConfig metrics_conf
     const AndroidOptions opts{};
     const EmulatorConfig config(ports, chardev_endpoints, std::move(metrics_config), user_paths,
                                 emu.emulator_paths(), emu.mock_avd(), opts, emu.feature_flags(),
-                                emu.gpu_selection());
+                                emu.gpu_selection(), std::nullopt);
 
     AvdInfoDevice dev(/*factory_boot=*/false);
     EXPECT_THAT(dev.initialize(config), absl_testing::IsOk());

@@ -988,7 +988,7 @@ TEST_F(NetsimIniDiscoveryTest,
                 }
                 return absl::OkStatus();
             },
-            shutting_down);
+            shutting_down, std::nullopt);
 
     auto conn = connector.Run();
     ASSERT_OK(conn);
@@ -1015,7 +1015,7 @@ TEST_F(NetsimIniDiscoveryTest, PostLaunchUnrelatedGrpcServerFailsWithoutSecondLa
                 }
                 return absl::OkStatus();
             },
-            shutting_down);
+            shutting_down, std::nullopt);
 
     auto conn = connector.Run();
     EXPECT_THAT(conn,
@@ -1039,7 +1039,7 @@ TEST_F(NetsimIniDiscoveryTest, ReusesResponsiveNetsimdOnIniPortWithoutRelaunchin
                 ++launch_count;
                 return absl::InternalError("Should not launch when netsimd is alive");
             },
-            shutting_down);
+            shutting_down, std::nullopt);
 
     auto conn = connector.Run();
     ASSERT_OK(conn);

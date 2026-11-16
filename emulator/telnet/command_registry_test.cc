@@ -10,7 +10,7 @@ using ArgStream = goldfish::parsing::ArgStream;
 class CommandRegistryTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        builder_ = std::make_unique<CommandRegistryBuilder>("/tmp/test_token");
+        builder_ = std::make_unique<CommandRegistryBuilder>("/tmp/test_token", nullptr);
     }
 
     std::unique_ptr<CommandRegistry> Build() { return builder_->Build(); }
