@@ -200,8 +200,9 @@ TEST(AdbShellRunnerOwnedLoopTest, DestructionWithOwnedLoopStopsTheWorker) {
                 },
                 std::shared_ptr<async::EventLoop>(
                         async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create())));
-        runner.Run({"a"}, AdbShellRunner::RetryPolicy{.attempts = 100,
-                                                      .delay = absl::Milliseconds(20)});
+        runner.Run({"a"},
+                   AdbShellRunner::RetryPolicy{.attempts = 100, .delay = absl::Milliseconds(20)},
+                   "", nullptr);
         absl::SleepFor(absl::Milliseconds(50));
     }
     const size_t after_destruction = [&] {

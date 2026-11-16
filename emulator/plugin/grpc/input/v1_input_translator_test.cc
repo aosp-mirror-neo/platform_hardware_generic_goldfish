@@ -152,7 +152,7 @@ class V1InputTranslatorTest : public ::testing::Test {
 
     std::unique_ptr<TestEventLoop> loop_ = TestEventLoop::Create("qemu");
     FoldableMultiDisplay multi_display_{loop_.get()};
-    V1InputTranslator translator_{multi_display_};
+    V1InputTranslator translator_{multi_display_, /*has_hinge=*/false};
 };
 
 TEST_F(V1InputTranslatorTest, TranslateTouchNormalizesCoordinatesPressureSizeAndOrientation) {
@@ -1127,7 +1127,7 @@ class StudioProtocolBGoldenTest : public V1InputTranslatorTest,
     void SendV1(const ::android::emulation::control::InputEvent& v1_event) {
         translator_.SyncResetTracker(session_->ResetTracker());
         for (const InputEvent& v2_event : translator_.TranslateInputEvent(v1_event)) {
-            session_->Dispatch(v2_event);
+            session_->Dispatch(v2_event, nullptr);
         }
         loop_->RunAll();
         SyncReports();
@@ -1556,7 +1556,7 @@ TEST_F(V1InputTranslatorTest, StudioSingleStreamMultiDisplaySimultaneousDragAndR
         mouse->set_buttons(buttons);
         translator_.SyncResetTracker(session.ResetTracker());
         for (const InputEvent& v2_event : translator_.TranslateInputEvent(ev)) {
-            session.Dispatch(v2_event);
+            session.Dispatch(v2_event, nullptr);
         }
         loop_->RunAll();
         sync_guests();

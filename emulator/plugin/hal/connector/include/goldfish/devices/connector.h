@@ -90,7 +90,7 @@ struct Connector : public cable::IPlug {
      */
     Connector(cable::SocketPtr socket, std::shared_ptr<PingTopic> ping_topic,
               const DeviceEntry* devices_entries, size_t devices_entries_size,
-              std::string registry_id = {});
+              std::string registry_id);
 
     /**
      * @brief Re-creates a `Connector` saved by `SaveStateToSnapshot`.

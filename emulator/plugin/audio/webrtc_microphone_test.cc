@@ -168,7 +168,8 @@ class WebRtcMicrophoneTest : public ::testing::Test {
         std::vector<std::unique_ptr<QemuAudioInject>> agents;
         for (int i = 0; i < kMaxConcurrentMicrophoneStreams; ++i) {
             agents.push_back(std::make_unique<QemuAudioInject>(
-                    ConstantFrames(0), AudioStreamConfig{}, nullptr, backend_));
+                    ConstantFrames(0), AudioStreamConfig{}, nullptr, backend_,
+                    MicrophoneSourceMetadata{}));
             EXPECT_TRUE(agents.back()->Start().ok());
         }
         return agents;

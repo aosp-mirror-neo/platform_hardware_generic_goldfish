@@ -54,8 +54,7 @@ SelectedRenderer ParseRendererBackend(std::string_view env_value);
 // "<FeatureName>:enabled|disabled" entries.
 // `egl_on_egl` is the ANDROID_EGL_ON_EGL=1 switch.
 absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl,
-                             gfxstream::host::FeatureSet* features,
-                             uint32_t guest_api_level = kMaxGoldfishGpuVulkanApiLevel);
+                             gfxstream::host::FeatureSet* features, uint32_t guest_api_level);
 
 // Parses the ANDROID_EMU_GOLDFISH_GPU_VERIFY override ("off", "log", "enforce",
 // "strict", or 0-3). An empty or unknown value keeps `default_mode`.

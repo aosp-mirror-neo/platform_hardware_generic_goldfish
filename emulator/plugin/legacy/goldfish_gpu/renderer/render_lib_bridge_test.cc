@@ -117,7 +117,7 @@ TEST_F(RenderLibBridgeTest, MemoryOpsForwardAndReportFailure) {
 TEST_F(RenderLibBridgeTest, ConfigureInstallsEverythingOnTheRenderLib) {
     RenderLibBridge::Install(&host_);
     MockRenderLib lib(std::make_shared<MockRenderer>());
-    RenderLibBridge::Configure(&lib, 30, SELECTED_RENDERER_ANGLE_INDIRECT);
+    RenderLibBridge::Configure(&lib, 30, SELECTED_RENDERER_ANGLE_INDIRECT, 0, 0);
     EXPECT_EQ(lib.api_level, 30);
     EXPECT_EQ(lib.gralloc, GOLDFISH_GRALLOC);
     EXPECT_EQ(lib.selected_renderer, SELECTED_RENDERER_ANGLE_INDIRECT);
@@ -212,7 +212,7 @@ TEST_F(RenderLibBridgeTest, ConfigureInstallsDisplayTableAndPrePopulatesFoldable
     EXPECT_EQ(w, 2076U);
     EXPECT_EQ(h, 2152U);
 
-    RenderLibBridge::Configure(&lib, 36, SELECTED_RENDERER_ANGLE_INDIRECT);
+    RenderLibBridge::Configure(&lib, 36, SELECTED_RENDERER_ANGLE_INDIRECT, 0, 0);
     EXPECT_FALSE(lib.display_ops.is_pixel_fold());
     EXPECT_FALSE(lib.display_ops.is_multi_display_enabled());
 }

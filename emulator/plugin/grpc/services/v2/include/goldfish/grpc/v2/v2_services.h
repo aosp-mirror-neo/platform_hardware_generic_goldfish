@@ -29,6 +29,6 @@ namespace goldfish::grpc::v2 {
  */
 std::vector<std::shared_ptr<::grpc::Service>> CreateV2Services(
         ::goldfish::avd::AvdUniverse& avd_universe,
-        ::android::goldfish::VmOperations* vm_operations = nullptr);
+        ::android::goldfish::VmOperations* vm_operations);
 
 }  // namespace goldfish::grpc::v2

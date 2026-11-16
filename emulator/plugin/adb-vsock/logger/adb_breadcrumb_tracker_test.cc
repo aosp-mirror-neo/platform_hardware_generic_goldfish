@@ -558,7 +558,7 @@ TEST(AdbBreadcrumbTrackerTest, ExplicitDisableDoesNotCapturePayloadSnippets) {
 }
 
 TEST(AdbBreadcrumbTrackerTest, DefaultCapturesPayloadSnippets) {
-    AdbBreadcrumbTracker tracker;  // Defaults to capture_snippets = true
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     APacket packet;
     packet.message.command = kAdbWrte;
     packet.message.arg0 = 201;

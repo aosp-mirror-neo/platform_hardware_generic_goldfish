@@ -107,7 +107,8 @@ void ctrl_set_inject_enabled(Object* obj, bool enabled, Error** errp) {
                 return max_frames;
             },
             cfg,
-            [state](bool active) { state->guest_active.store(active, std::memory_order_release); });
+            [state](bool active) { state->guest_active.store(active, std::memory_order_release); },
+            nullptr, MicrophoneSourceMetadata{});
 
     absl::Status status = injector->Start();
     if (!status.ok()) {
@@ -150,7 +151,7 @@ bool ctrl_get_duplicate_rejected(Object* obj, Error** /*errp*/) {
 }
 
 bool ctrl_get_host_mic_muted(Object* /*obj*/, Error** /*errp*/) {
-    const std::shared_ptr<AudioInputMux> mux = ResolveTargetAudioInputMux();
+    const std::shared_ptr<AudioInputMux> mux = ResolveTargetAudioInputMux(nullptr);
     return mux == nullptr || mux->GetStateSnapshot().microphone_inputs.at(0).muted;
 }
 

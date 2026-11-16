@@ -90,7 +90,7 @@ class HalPlugFactory {
     static PlugPtr Connect(int port, const HalDeviceFactory& hal_factory, EventLoop* client_loop,
                            EventLoop* qemu_loop,
                            cable::ISocket::OnFlowControlEvent on_flow_control_event,
-                           const SnifferFactory& data_sniffer_factory = nullptr);
+                           const SnifferFactory& data_sniffer_factory);
 
     /**
      * @brief Listens for incoming vsock connections on a specified port.

@@ -111,7 +111,7 @@ TEST(OperationsServiceImplTest, WaitOperationWakesImmediatelyOnCompletion) {
 
     Snapshot result;
     result.set_snapshot_id("async_snap");
-    service.CompleteOperation(started.name(), result);
+    service.CompleteOperation(started.name(), result, nullptr);
 
     waiter.join();
     ASSERT_TRUE(wait_status.ok());
@@ -215,9 +215,9 @@ TEST(OperationsServiceImplTest, EvictsOldestCompletedOperationsWhileRetainingInF
     const Operation done_2 = service.StartOperation("snapshot/create", meta);
     const Operation done_3 = service.StartOperation("snapshot/create", meta);
 
-    service.CompleteOperation(done_1.name(), result);
-    service.CompleteOperation(done_2.name(), result);
-    service.CompleteOperation(done_3.name(), result);
+    service.CompleteOperation(done_1.name(), result, nullptr);
+    service.CompleteOperation(done_2.name(), result, nullptr);
+    service.CompleteOperation(done_3.name(), result, nullptr);
 
     auto get_status = [&](std::string_view name) {
         GetOperationRequest req;
@@ -248,7 +248,8 @@ TEST(OperationsServiceImplTest, DoesNotResurrectOrClobberCancelledOrDeletedOpera
     ServerContext cancel_ctx;
     ASSERT_TRUE(service.CancelOperation(&cancel_ctx, &cancel_req, &empty).ok());
 
-    const Operation completed_on_cancelled = service.CompleteOperation(op_cancel.name(), result);
+    const Operation completed_on_cancelled =
+            service.CompleteOperation(op_cancel.name(), result, nullptr);
     EXPECT_TRUE(completed_on_cancelled.done());
     EXPECT_TRUE(completed_on_cancelled.has_error());
     EXPECT_EQ(completed_on_cancelled.error().code(),
@@ -256,7 +257,7 @@ TEST(OperationsServiceImplTest, DoesNotResurrectOrClobberCancelledOrDeletedOpera
     EXPECT_FALSE(completed_on_cancelled.has_response());
 
     const Operation failed_on_cancelled =
-            service.FailOperation(op_cancel.name(), absl::InternalError("Late failure"));
+            service.FailOperation(op_cancel.name(), absl::InternalError("Late failure"), nullptr);
     EXPECT_TRUE(failed_on_cancelled.done());
     EXPECT_TRUE(failed_on_cancelled.has_error());
     EXPECT_EQ(failed_on_cancelled.error().code(), static_cast<int>(absl::StatusCode::kCancelled));
@@ -268,7 +269,8 @@ TEST(OperationsServiceImplTest, DoesNotResurrectOrClobberCancelledOrDeletedOpera
     ServerContext del_ctx;
     ASSERT_TRUE(service.DeleteOperation(&del_ctx, &del_req, &empty).ok());
 
-    const Operation completed_on_deleted = service.CompleteOperation(op_delete.name(), result);
+    const Operation completed_on_deleted =
+            service.CompleteOperation(op_delete.name(), result, nullptr);
     EXPECT_TRUE(completed_on_deleted.done());
 
     GetOperationRequest get_req;
@@ -279,7 +281,7 @@ TEST(OperationsServiceImplTest, DoesNotResurrectOrClobberCancelledOrDeletedOpera
               StatusCode::NOT_FOUND);
 
     const Operation failed_on_deleted =
-            service.FailOperation(op_delete.name(), absl::InternalError("Late failure"));
+            service.FailOperation(op_delete.name(), absl::InternalError("Late failure"), nullptr);
     EXPECT_TRUE(failed_on_deleted.done());
 
     ServerContext get_ctx2;

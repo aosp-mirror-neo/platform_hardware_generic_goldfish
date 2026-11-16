@@ -389,7 +389,9 @@ class AudioServiceTest : public ::testing::Test {
 // ============================================================================
 
 TEST_F(AudioServiceTest, SpeakerWriterStreamsPcm16WithMonotonicTimestamps) {
-    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>();
+    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
     EXPECT_EQ(test_has_active_capture(), 1);
 
     const std::array<int16_t, 4> samples = {1000, -1000, 2000, -2000};
@@ -442,7 +444,9 @@ TEST_F(AudioServiceTest, SpeakerWriterConvertsPcm16ToFloat32WhenRequested) {
 }
 
 TEST_F(AudioServiceTest, SpeakerWriterBoundsQueueUnderClientBackpressure) {
-    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>();
+    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
 
     // Enqueue 150 chunks without calling OnWriteDone(true); 1 chunk is in-flight
     // and at most kMaxPendingSpeakerChunks remain queued.
@@ -472,7 +476,9 @@ TEST_F(AudioServiceTest, SpeakerWriterBoundsQueueUnderClientBackpressure) {
 
 TEST_F(AudioServiceTest, SpeakerWriterFinishesWithErrorWhenQemuCaptureStartFails) {
     test_set_fail_add_capture(1);
-    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>();
+    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
 
     EXPECT_TRUE(writer->finish_called);
     EXPECT_EQ(writer->finish_status.error_code(), StatusCode::INTERNAL);
@@ -487,7 +493,9 @@ TEST_F(AudioServiceTest, SpeakerWriterFinishesWithErrorWhenQemuCaptureStartFails
 // ============================================================================
 
 TEST_F(AudioServiceTest, ConcurrentAudioCallbacksAndCancellationAreRaceFree) {
-    auto* writer = service_->CreateSpeakerAudioWriter<ThreadSafeFakeWriteReactor<AudioChunk>>();
+    auto* writer = service_->CreateSpeakerAudioWriter<ThreadSafeFakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
     std::atomic<bool> start{false};
 
     std::vector<std::thread> producers;
@@ -969,7 +977,7 @@ TEST_F(AudioServiceTest, StreamMicrophoneAudioFeedsBoundedPullBufferAndReconfigu
     opts.microphone_sink = nullptr;
     RecreateService(std::move(opts));
 
-    auto* reader = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>();
+    auto* reader = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>("");
     ASSERT_FALSE(reader->finish_called);
     EXPECT_FALSE(host_input_.IsHostActive());
 
@@ -1042,7 +1050,7 @@ TEST_F(AudioServiceTest, StreamMicrophoneAudioClientCancelReleasesMicrophoneImme
     opts.microphone_sink = nullptr;
     RecreateService(std::move(opts));
 
-    auto* first = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>();
+    auto* first = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>("");
     ASSERT_FALSE(first->finish_called);
     EXPECT_FALSE(host_input_.IsHostActive());
     AudioChunk chunk;
@@ -1058,7 +1066,7 @@ TEST_F(AudioServiceTest, StreamMicrophoneAudioClientCancelReleasesMicrophoneImme
     EXPECT_TRUE(host_input_.IsHostActive());
 
     // The microphone is free for the next client even before the old reactor's OnDone runs.
-    auto* second = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>();
+    auto* second = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>("");
     EXPECT_FALSE(second->finish_called) << second->finish_status.error_message();
     EXPECT_FALSE(host_input_.IsHostActive());
 
@@ -1087,7 +1095,8 @@ TEST_F(AudioServiceTest, StreamMicrophoneAudioReleasesMicrophoneBeforeFinishing)
 
     // Client half-close (WritesDone): Finish(OK) lets the client start its next stream, so the
     // previous injector must already be gone or that stream fails with ALREADY_EXISTS.
-    auto* eof_reader = service_->CreateMicrophoneAudioReader<FinishOrderReadReactor<AudioChunk>>();
+    auto* eof_reader =
+            service_->CreateMicrophoneAudioReader<FinishOrderReadReactor<AudioChunk>>("");
     eof_reader->probe = [this]() { return host_input_.IsHostActive(); };
     ASSERT_FALSE(host_input_.IsHostActive());
     eof_reader->OnReadDone(false);
@@ -1096,7 +1105,8 @@ TEST_F(AudioServiceTest, StreamMicrophoneAudioReleasesMicrophoneBeforeFinishing)
     eof_reader->OnDone();
 
     // An invalid chunk ends the stream with an error; the same ordering applies.
-    auto* bad_reader = service_->CreateMicrophoneAudioReader<FinishOrderReadReactor<AudioChunk>>();
+    auto* bad_reader =
+            service_->CreateMicrophoneAudioReader<FinishOrderReadReactor<AudioChunk>>("");
     bad_reader->probe = [this]() { return host_input_.IsHostActive(); };
     ASSERT_FALSE(host_input_.IsHostActive());
     AudioChunk invalid;
@@ -1138,7 +1148,7 @@ TEST_F(AudioServiceTest, ConcurrentMicrophoneInjectionsAreMixedUpToTheLimit) {
         Status clip_status = service_->InjectAudioClip(&clip_context, &chunk, &clip_reply);
         EXPECT_TRUE(clip_status.ok()) << clip_status.error_message();
     }
-    auto* agent_stream = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>();
+    auto* agent_stream = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>("");
     agent_stream->DeliverMessage(chunk);
     ASSERT_FALSE(agent_stream->finish_called);
     EXPECT_EQ(input_count(), 3U);  // host, person, agent stream.
@@ -1156,7 +1166,8 @@ TEST_F(AudioServiceTest, ConcurrentMicrophoneInjectionsAreMixedUpToTheLimit) {
     // Once every slot is taken, one more injection is rejected.
     std::vector<std::unique_ptr<QemuAudioInject>> fillers;
     while (input_count() < 1 + static_cast<size_t>(kMaxConcurrentMicrophoneStreams)) {
-        fillers.push_back(std::make_unique<QemuAudioInject>(pass_through, AudioStreamConfig{}));
+        fillers.push_back(std::make_unique<QemuAudioInject>(
+                pass_through, AudioStreamConfig{}, nullptr, nullptr, MicrophoneSourceMetadata{}));
         ASSERT_TRUE(fillers.back()->Start().ok());
     }
     {
@@ -1889,7 +1900,7 @@ TEST_F(AudioServiceTest, QemuAudioCleanupDuringActiveStreamsEndsThemCleanly) {
     ASSERT_EQ(state_writer->written_messages.size(), 1U);
     state_writer->OnWriteDone(true);
 
-    auto* reader = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>();
+    auto* reader = service_->CreateMicrophoneAudioReader<FakeReadReactor<AudioChunk>>("");
     ASSERT_FALSE(reader->finish_called);
     AudioChunk pcm16_chunk;
     pcm16_chunk.set_sample_rate_hz(16000);

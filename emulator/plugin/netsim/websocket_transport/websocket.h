@@ -79,7 +79,7 @@ struct FrameHeader {
  * @return Serialized FrameHeader.
  */
 FrameHeader EncodeHeader(Opcode opcode, uint64_t payload_size, std::optional<MaskKey> mask,
-                         bool fin = true);
+                         bool fin);
 
 /**
  * @brief Applies an in-place 4-byte XOR mask to `data` (RFC 6455 section 5.3).

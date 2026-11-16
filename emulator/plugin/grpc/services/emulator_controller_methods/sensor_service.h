@@ -36,9 +36,9 @@ using grpc::Status;
  */
 class SensorServiceImpl {
   public:
-    explicit SensorServiceImpl(::goldfish::sensors::PhysicalModel& pm,
-                               ::goldfish::avd_universe::grpc::GrpcNotificationEventSource*
-                                       notification_channel = nullptr);
+    explicit SensorServiceImpl(
+            ::goldfish::sensors::PhysicalModel& pm,
+            ::goldfish::avd_universe::grpc::GrpcNotificationEventSource* notification_channel);
 
     grpc::Status setSensor(const SensorValue& request);
 

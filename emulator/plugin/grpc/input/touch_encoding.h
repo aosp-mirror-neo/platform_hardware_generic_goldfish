@@ -80,7 +80,7 @@ void AppendContactDownOrMove(const ::android::emulation::v2::PointerEvent::Point
  * @param clear_stylus_keys Whether to reset `BTN_TOOL_RUBBER` and `BTN_STYLUS`.
  */
 void AppendContactUp(int slot, ::android::emulation::control::EvDevEvents& events,
-                     bool clear_stylus_keys = false);
+                     bool clear_stylus_keys);
 
 /**
  * @brief Appends the two-report event sequence cancelling the contact in

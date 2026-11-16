@@ -42,7 +42,7 @@ constexpr int kDefaultJpegQuality = 85;
  * @return True if encoding succeeded, false if any argument is invalid or libjpeg fails.
  */
 bool WriteJpeg(unsigned int n_channels, unsigned int width, unsigned int height, const void* pixels,
-               std::string* out_data, int quality = kDefaultJpegQuality, size_t row_stride = 0);
+               std::string* out_data, int quality, size_t row_stride);
 
 /**
  * @brief Encodes an RGB24 (`n_channels == 3`) or RGBX/RGBA8888 (`n_channels == 4`) pixel

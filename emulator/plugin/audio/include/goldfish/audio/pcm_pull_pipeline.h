@@ -98,7 +98,7 @@ class PcmPullPipeline {
      * adds nothing.
      */
     void MixInto(size_t target_frames, float* mix, const PullSourceFn& pull_source,
-                 bool input_muted = false, float input_gain = 1.0F);
+                 bool input_muted, float input_gain);
 
     const AudioStreamConfig& source_config() const { return source_config_; }
     const GuestAudioConfig& target_config() const { return target_config_; }

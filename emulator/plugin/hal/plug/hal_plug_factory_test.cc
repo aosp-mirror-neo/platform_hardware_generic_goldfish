@@ -122,7 +122,7 @@ TEST_F(HalPlugFactoryTest, ConnectSuccess) {
     });
 
     auto plug = HalPlugFactory::Connect(5678, factory, mClientLoop.get(), mQemuLoop.get(),
-                                        onFlowControlEvent);
+                                        onFlowControlEvent, nullptr);
 
     EXPECT_TRUE(factoryCalled);
     EXPECT_TRUE(connectCalled);
@@ -153,7 +153,7 @@ TEST_F(HalPlugFactoryTest, ConnectFailure) {
     });
 
     auto plug = HalPlugFactory::Connect(5678, factory, mClientLoop.get(), mQemuLoop.get(),
-                                        onFlowControlEvent);
+                                        onFlowControlEvent, nullptr);
 
     EXPECT_TRUE(factoryCalled);
     EXPECT_TRUE(connectCalled);

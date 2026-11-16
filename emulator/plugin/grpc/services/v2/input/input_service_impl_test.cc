@@ -495,7 +495,7 @@ class InputServiceImplTest : public ::testing::Test {
     // Types the sentinel through a session of its own, from `source_id`.
     void DispatchSentinel(int32_t source_id = kSentinelSource) {
         DispatcherSession sentinel(dispatcher_, {.source_id = source_id});
-        sentinel.Dispatch(Text(std::string(kSentinel)));
+        sentinel.Dispatch(Text(std::string(kSentinel)), nullptr);
     }
 
     // Waits until everything dispatched so far was delivered. @return The
@@ -1061,7 +1061,7 @@ TEST_F(InputServiceImplTest, StreamInputActivitySeesInputOfOtherDispatcherSessio
     // Another client of the dispatcher, such as a WebRTC v2 channel.
     {
         DispatcherSession web_rtc(dispatcher_, {.human = true, .source_id = 0});
-        web_rtc.Dispatch(Touch(PointerAction::POINTER_ACTION_DOWN, {0}));
+        web_rtc.Dispatch(Touch(PointerAction::POINTER_ACTION_DOWN, {0}), nullptr);
     }
 
     std::vector<std::string> described;

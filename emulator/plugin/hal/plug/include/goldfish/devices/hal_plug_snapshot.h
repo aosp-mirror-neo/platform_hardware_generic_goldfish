@@ -71,8 +71,7 @@ class HalPlugSnapshotRegistry {
     void Register(std::string device, Entry entry) ABSL_LOCKS_EXCLUDED(mutex_);
 
     /// Removes `device` (if `owner` is non-null, only when owned by `owner`).
-    void Unregister(std::string_view device, const void* owner = nullptr)
-            ABSL_LOCKS_EXCLUDED(mutex_);
+    void Unregister(std::string_view device, const void* owner) ABSL_LOCKS_EXCLUDED(mutex_);
 
     std::optional<Entry> Find(std::string_view device) const ABSL_LOCKS_EXCLUDED(mutex_);
 

@@ -50,7 +50,7 @@ class QemuAudioSource : public ::goldfish::videobridge::InProcessAudioSource {
      * @param sample_rate Ingestion and WebRTC streaming sample rate in Hz (default: 48000).
      * @param channels Number of audio channels (default: 2 for stereo).
      */
-    explicit QemuAudioSource(AudioBackend* audio_backend = nullptr, uint32_t sample_rate = 48000,
+    explicit QemuAudioSource(AudioBackend* audio_backend, uint32_t sample_rate = 48000,
                              uint32_t channels = 2);
     ~QemuAudioSource() override;
 

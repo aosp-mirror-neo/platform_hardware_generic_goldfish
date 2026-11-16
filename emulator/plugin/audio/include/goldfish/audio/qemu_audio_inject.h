@@ -75,9 +75,8 @@ class QemuAudioInject {
      * @param audio_backend Optional explicit QEMU `AudioBackend`; defaults to `"mainaudiodev"`.
      * @param metadata Optional virtual microphone mixer `source_id` and `kind`.
      */
-    QemuAudioInject(ReadCallback read_cb, AudioStreamConfig config,
-                    ActiveCallback active_cb = nullptr, AudioBackend* audio_backend = nullptr,
-                    MicrophoneSourceMetadata metadata = {});
+    QemuAudioInject(ReadCallback read_cb, AudioStreamConfig config, ActiveCallback active_cb,
+                    AudioBackend* audio_backend, MicrophoneSourceMetadata metadata);
     ~QemuAudioInject();
 
     QemuAudioInject(const QemuAudioInject&) = delete;
@@ -102,7 +101,7 @@ class QemuAudioInject {
      * Mute and gain are preserved. When not running, the values are stored for the next `Start()`.
      */
     absl::Status Reconfigure(AudioStreamConfig new_config,
-                             std::optional<std::string_view> new_source_id = std::nullopt)
+                             std::optional<std::string_view> new_source_id)
             ABSL_LOCKS_EXCLUDED(mutex_);
 
     /**
@@ -144,7 +143,7 @@ class QemuAudioInject {
  * default `AudioBackend` when @p explicit_backend is null). Returns `nullptr` if no
  * `GoldfishAudioBackend` is registered.
  */
-std::shared_ptr<AudioInputMux> ResolveTargetAudioInputMux(AudioBackend* explicit_backend = nullptr);
+std::shared_ptr<AudioInputMux> ResolveTargetAudioInputMux(AudioBackend* explicit_backend);
 
 /**
  * Applies @p mutation to @p mux while holding the QEMU BQL (`RecursiveScopedVmLock`).

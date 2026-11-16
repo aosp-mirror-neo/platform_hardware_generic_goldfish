@@ -43,10 +43,8 @@ inline constexpr bool kDefaultCaptureGrpcPayload = false;
  */
 class BreadcrumbInterceptor : public grpc::experimental::Interceptor {
   public:
-    explicit BreadcrumbInterceptor(const ClientRpcInfo* info,
-                                   bool capture_payload = kDefaultCaptureGrpcPayload);
-    explicit BreadcrumbInterceptor(const ServerRpcInfo* info,
-                                   bool capture_payload = kDefaultCaptureGrpcPayload);
+    explicit BreadcrumbInterceptor(const ClientRpcInfo* info, bool capture_payload);
+    explicit BreadcrumbInterceptor(const ServerRpcInfo* info, bool capture_payload);
     ~BreadcrumbInterceptor() override;
 
     void Intercept(InterceptorBatchMethods* methods) override;

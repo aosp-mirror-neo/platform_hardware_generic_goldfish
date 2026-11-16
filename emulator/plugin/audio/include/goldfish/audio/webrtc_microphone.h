@@ -64,7 +64,7 @@ class WebRtcMicrophone : public std::enable_shared_from_this<WebRtcMicrophone> {
      * @param audio_backend Optional QEMU `AudioBackend`; defaults to `"mainaudiodev"`.
      */
     static std::shared_ptr<WebRtcMicrophone> Create(async::EventLoop& loop, PullFn pull,
-                                                    AudioBackend* audio_backend = nullptr);
+                                                    AudioBackend* audio_backend);
 
     ~WebRtcMicrophone();
 

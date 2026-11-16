@@ -69,8 +69,8 @@ class RenderLibBridge {
     // `is_pixel_fold` and pre-populates display 6 so `setPostCallback(..., 6)`
     // can allocate a dedicated readback buffer at renderer startup.
     static void Configure(gfxstream::RenderLib* render_lib, uint32_t guest_api_level,
-                          SelectedRenderer renderer, uint32_t secondary_width = 0,
-                          uint32_t secondary_height = 0);
+                          SelectedRenderer renderer, uint32_t secondary_width,
+                          uint32_t secondary_height);
 
     // Resets secondary displays (1..10) and transient state on display 0
     // before a snapshot load recreates the saved display entries.

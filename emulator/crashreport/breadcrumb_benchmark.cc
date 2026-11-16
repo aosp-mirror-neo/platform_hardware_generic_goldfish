@@ -381,7 +381,7 @@ static void BM_AdbMessageLogger_Observe_Pipeline(benchmark::State& state) {
 
     for (auto _ : state) {
         AdbMessageLogger logger(">> ", false, false);  // verbose = false
-        AdbBreadcrumbTracker tracker;
+        AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
         logger.SetCallback(&tracker);
 
         size_t offset = 0;

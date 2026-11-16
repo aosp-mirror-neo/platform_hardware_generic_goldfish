@@ -478,7 +478,7 @@ void BM_VsockGuestToHostHalPlugAdapter(benchmark::State& state) {
             ->PostAndWait([&]() {
                 HalPlugFactory::Connect(
                         kAdbGuestPort, [hal_plug]() { return hal_plug; }, client_loop.get(),
-                        qemu_loop.get(), [](bool) {});
+                        qemu_loop.get(), [](bool) {}, nullptr);
                 host_port = backend.AcceptLastConnectionRequest();
             })
             .IgnoreError();
@@ -523,7 +523,7 @@ void BM_VsockHostToGuestHalPlugMarshalling(benchmark::State& state) {
             ->PostAndWait([&]() {
                 HalPlugFactory::Connect(
                         kAdbGuestPort, [hal_plug]() { return hal_plug; }, client_loop.get(),
-                        qemu_loop.get(), [](bool) {});
+                        qemu_loop.get(), [](bool) {}, nullptr);
                 host_port = backend.AcceptLastConnectionRequest();
             })
             .IgnoreError();

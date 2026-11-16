@@ -105,8 +105,9 @@ TEST(Connector, incomplete_request) {
     {
         std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
         TestSocket testSocket;
-        testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                      kDeviceEntries, kDeviceEntriesSize);
+        testSocket.plug =
+                std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic, kDeviceEntries,
+                                            kDeviceEntriesSize, std::string{});
         EXPECT_TRUE(testSocket.send("incom"sv));
         EXPECT_TRUE(testSocket.send("plete"sv));
         EXPECT_TRUE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -124,8 +125,8 @@ TEST(Connector, oversized_partial_request_is_an_error) {
     DequeArchive archive;
     std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
     TestSocket testSocket;
-    testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                  kDeviceEntries, kDeviceEntriesSize);
+    testSocket.plug = std::make_shared<Connector>(
+            SocketPtr(&testSocket), ping_topic, kDeviceEntries, kDeviceEntriesSize, std::string{});
     const std::string max_chunk(Connector::kMaxSnapshotBufferSize, 'a');
     EXPECT_TRUE(testSocket.send(max_chunk));
     EXPECT_FALSE(testSocket.send("b"sv));
@@ -141,8 +142,8 @@ TEST(Connector, bad_request) {
 
     std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
     TestSocket testSocket;
-    testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                  kDeviceEntries, kDeviceEntriesSize);
+    testSocket.plug = std::make_shared<Connector>(
+            SocketPtr(&testSocket), ping_topic, kDeviceEntries, kDeviceEntriesSize, std::string{});
     EXPECT_FALSE(testSocket.send("bad\0"sv));
     EXPECT_FALSE(testSocket.send("pipe:TestDevice:correct but ignored\0"sv));
     EXPECT_FALSE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -158,8 +159,8 @@ TEST(Connector, unknown_device) {
 
     std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
     TestSocket testSocket;
-    testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                  kDeviceEntries, kDeviceEntriesSize);
+    testSocket.plug = std::make_shared<Connector>(
+            SocketPtr(&testSocket), ping_topic, kDeviceEntries, kDeviceEntriesSize, std::string{});
     EXPECT_FALSE(testSocket.send("pipe:unknown:args\0"sv));
     EXPECT_FALSE(testSocket.send("more data"sv));
     EXPECT_FALSE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -175,8 +176,8 @@ TEST(Connector, unknown_qemud_device) {
 
     std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
     TestSocket testSocket;
-    testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                  kDeviceEntries, kDeviceEntriesSize);
+    testSocket.plug = std::make_shared<Connector>(
+            SocketPtr(&testSocket), ping_topic, kDeviceEntries, kDeviceEntriesSize, std::string{});
     EXPECT_FALSE(testSocket.send("pipe:qemud:unknown:args\0"sv));
     EXPECT_FALSE(testSocket.send("more data"sv));
     EXPECT_FALSE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -197,8 +198,9 @@ TEST(Connector, qemud_TestDevice_args_unconsumed) {
     {
         std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
         TestSocket testSocket;
-        testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                      kDeviceEntries, kDeviceEntriesSize);
+        testSocket.plug =
+                std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic, kDeviceEntries,
+                                            kDeviceEntriesSize, std::string{});
         EXPECT_TRUE(testSocket.send("pipe:qemud:TestDe"sv));
         EXPECT_TRUE(testSocket.send("vice:args\0unconsumed"sv));
         EXPECT_TRUE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -223,8 +225,9 @@ TEST(Connector, qemud_TestDevice_unconsumed) {
     {
         std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
         TestSocket testSocket;
-        testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                      kDeviceEntries, kDeviceEntriesSize);
+        testSocket.plug =
+                std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic, kDeviceEntries,
+                                            kDeviceEntriesSize, std::string{});
         EXPECT_TRUE(testSocket.send("pipe:qemud:TestDe"sv));
         EXPECT_TRUE(testSocket.send("vice\0unconsumed"sv));
         EXPECT_TRUE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -249,8 +252,9 @@ TEST(Connector, TestDevice_args_unconsumed) {
     {
         std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
         TestSocket testSocket;
-        testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                      kDeviceEntries, kDeviceEntriesSize);
+        testSocket.plug =
+                std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic, kDeviceEntries,
+                                            kDeviceEntriesSize, std::string{});
         EXPECT_TRUE(testSocket.send("pipe:TestDe"sv));
         EXPECT_TRUE(testSocket.send("vice:args\0unconsumed"sv));
         EXPECT_TRUE(SavePlugToSnapshot(*testSocket.plug, archive));
@@ -275,8 +279,9 @@ TEST(Connector, TestDevice_unconsumed) {
     {
         std::shared_ptr<PingTopic> ping_topic = PingTopic::Create();
         TestSocket testSocket;
-        testSocket.plug = std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic,
-                                                      kDeviceEntries, kDeviceEntriesSize);
+        testSocket.plug =
+                std::make_shared<Connector>(SocketPtr(&testSocket), ping_topic, kDeviceEntries,
+                                            kDeviceEntriesSize, std::string{});
         EXPECT_TRUE(testSocket.send("pipe:TestDe"sv));
         EXPECT_TRUE(testSocket.send("vice\0unconsumed"sv));
         EXPECT_TRUE(SavePlugToSnapshot(*testSocket.plug, archive));

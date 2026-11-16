@@ -95,15 +95,15 @@ class AdbShellRunner {
      * @param coalesce_key If non-empty, replaces queued or running jobs with the same key.
      * @param on_done Optional, called on the worker with the job's final status.
      */
-    void Run(std::vector<std::string> commands, RetryPolicy retry, std::string coalesce_key = "",
-             DoneFn on_done = nullptr);
+    void Run(std::vector<std::string> commands, RetryPolicy retry, std::string coalesce_key,
+             DoneFn on_done);
 
     /**
      * @brief Same as Run() with commands produced right before each attempt (a distinct name:
      * a braced list of string literals would otherwise be ambiguous between the two).
      */
-    void RunDeferred(std::vector<CommandFn> commands, RetryPolicy retry,
-                     std::string coalesce_key = "", DoneFn on_done = nullptr);
+    void RunDeferred(std::vector<CommandFn> commands, RetryPolicy retry, std::string coalesce_key,
+                     DoneFn on_done);
 
   private:
     struct Job {

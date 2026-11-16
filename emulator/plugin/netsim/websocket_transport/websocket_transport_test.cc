@@ -404,7 +404,7 @@ TEST(WebSocketTransportTest, SimProfileAndNullLoopValidation) {
     PacketQueue received;
 
     auto null_loop_transport =
-            CreateWebSocketTransport(nullptr, peer.Options(), received.Callback());
+            CreateWebSocketTransport(nullptr, peer.Options(), received.Callback(), nullptr);
     EXPECT_EQ(null_loop_transport->initialize({.kind = ChipKind::kBluetooth}).code(),
               absl::StatusCode::kInvalidArgument);
 

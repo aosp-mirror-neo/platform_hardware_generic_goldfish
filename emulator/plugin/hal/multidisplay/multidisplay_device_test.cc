@@ -92,7 +92,7 @@ TEST(MultiDisplayDeviceTest, BindDispatchesVirtioGpuReadbackOntoQemuLoopNotClien
     auto qemu_loop = TestEventLoop::Create("qemu");
     TestConnectorRegistry registry;
 
-    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get());
+    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get(), nullptr);
     MultiDisplayDevice::RegisterDevice(device, &registry, client_loop.get(), qemu_loop.get());
     auto* constructed = registry.ConstructHalDevice<MultiDisplayDevice>();
     ASSERT_EQ(constructed, device.get());

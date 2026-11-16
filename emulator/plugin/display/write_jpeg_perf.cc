@@ -178,7 +178,7 @@ void BmWriteJpeg(benchmark::State& state) {
     std::string out;
     EncodeScreenshotPerIteration(state, [&out](const uint8_t* pixels) {
         const bool encoded = WriteJpeg(kRgbaChannels, kFrameWidth, kFrameHeight, pixels, &out,
-                                       kDefaultJpegQuality);
+                                       kDefaultJpegQuality, 0);
         benchmark::DoNotOptimize(out);
         return encoded;
     });

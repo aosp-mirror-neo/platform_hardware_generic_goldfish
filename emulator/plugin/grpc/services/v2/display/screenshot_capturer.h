@@ -52,9 +52,7 @@ absl::StatusOr<::android::emulation::v2::ImageFormat> ResolveImageFormat(
  */
 class ScreenshotCapturer {
   public:
-    explicit ScreenshotCapturer(
-            int32_t default_density_dpi = 420,
-            const system::SteadyClock& clock = system::SteadyClock::GetRealClock());
+    explicit ScreenshotCapturer(int32_t default_density_dpi, const system::SteadyClock& clock);
     ~ScreenshotCapturer();
 
     ScreenshotCapturer(const ScreenshotCapturer&) = delete;

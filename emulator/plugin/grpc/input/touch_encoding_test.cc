@@ -245,7 +245,7 @@ TEST(TouchEncodingTest, TiltedFingerOmitsTilt) {
 
 TEST(TouchEncodingTest, ContactUpSelectsSlotResetsPerSlotAxesAndClearsTrackingId) {
     EvDevEvents events;
-    AppendContactUp(7, events);
+    AppendContactUp(7, events, false);
     EXPECT_THAT(events, ElementsAre(EvDevEvent{EV_ABS, ABS_MT_SLOT, 7},
                                     EvDevEvent{EV_ABS, ABS_MT_POSITION_X, 0},
                                     EvDevEvent{EV_ABS, ABS_MT_POSITION_Y, 0},

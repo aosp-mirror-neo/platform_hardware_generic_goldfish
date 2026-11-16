@@ -107,26 +107,31 @@ class QemuAudioInjectTest : public ::testing::Test {
 };
 
 TEST_F(QemuAudioInjectTest, RejectsInvalidArguments) {
-    QemuAudioInject empty_cb(nullptr, AudioStreamConfig{});
+    QemuAudioInject empty_cb(nullptr, AudioStreamConfig{}, nullptr, nullptr,
+                             MicrophoneSourceMetadata{});
     EXPECT_EQ(empty_cb.Start().code(), absl::StatusCode::kInvalidArgument);
 
     QemuAudioInject zero_rate([](void*, size_t) -> size_t { return 0; },
-                              AudioStreamConfig{.sample_rate_hz = 0, .channels = 1});
+                              AudioStreamConfig{.sample_rate_hz = 0, .channels = 1}, nullptr,
+                              nullptr, MicrophoneSourceMetadata{});
     EXPECT_EQ(zero_rate.Start().code(), absl::StatusCode::kInvalidArgument);
 
     QemuAudioInject zero_channels([](void*, size_t) -> size_t { return 0; },
-                                  AudioStreamConfig{.sample_rate_hz = 48000, .channels = 0});
+                                  AudioStreamConfig{.sample_rate_hz = 48000, .channels = 0},
+                                  nullptr, nullptr, MicrophoneSourceMetadata{});
     EXPECT_EQ(zero_channels.Start().code(), absl::StatusCode::kInvalidArgument);
 
     QemuAudioInject too_many_channels([](void*, size_t) -> size_t { return 0; },
-                                      AudioStreamConfig{.sample_rate_hz = 48000, .channels = 17});
+                                      AudioStreamConfig{.sample_rate_hz = 48000, .channels = 17},
+                                      nullptr, nullptr, MicrophoneSourceMetadata{});
     EXPECT_EQ(too_many_channels.Start().code(), absl::StatusCode::kInvalidArgument);
 }
 
 TEST_F(QemuAudioInjectTest, ReturnsUnavailableWhenMuxIsNotRegistered) {
     UnregisterAudioInputMux(default_be_);
 
-    QemuAudioInject inject([](void*, size_t) -> size_t { return 0; }, AudioStreamConfig{});
+    QemuAudioInject inject([](void*, size_t) -> size_t { return 0; }, AudioStreamConfig{}, nullptr,
+                           nullptr, MicrophoneSourceMetadata{});
     absl::Status status = inject.Start();
     EXPECT_EQ(status.code(), absl::StatusCode::kUnavailable);
     EXPECT_FALSE(inject.IsRunning());
@@ -159,7 +164,8 @@ TEST_F(QemuAudioInjectTest, PullsInjectedSamplesAndNotifiesActiveState) {
                 return max_frames;
             },
             AudioStreamConfig{.sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kS16},
-            [&active_notifications](bool active) { active_notifications.push_back(active); });
+            [&active_notifications](bool active) { active_notifications.push_back(active); },
+            nullptr, MicrophoneSourceMetadata{});
 
     ASSERT_TRUE(inject.Start().ok());
     EXPECT_TRUE(inject.IsRunning());
@@ -203,12 +209,14 @@ TEST_F(QemuAudioInjectTest, InjectorsRunConcurrentlyButNotUnderTheSameSourceId) 
 
 TEST_F(QemuAudioInjectTest, SurvivesAudioCleanupBeforeInjectorDestruction) {
     auto inject = std::make_unique<QemuAudioInject>([](void*, size_t n) -> size_t { return n; },
-                                                    AudioStreamConfig{});
+                                                    AudioStreamConfig{}, nullptr, nullptr,
+                                                    MicrophoneSourceMetadata{});
     ASSERT_TRUE(inject->Start().ok());
 
     // Starting against a shut-down mux that is still registered returns FailedPrecondition.
     mux_->Shutdown();
-    QemuAudioInject late_start([](void*, size_t n) -> size_t { return n; }, AudioStreamConfig{});
+    QemuAudioInject late_start([](void*, size_t n) -> size_t { return n; }, AudioStreamConfig{},
+                               nullptr, nullptr, MicrophoneSourceMetadata{});
     EXPECT_EQ(late_start.Start().code(), absl::StatusCode::kFailedPrecondition);
 
     // Simulate QEMU's audio_cleanup() running before deletable_cleanup().
@@ -226,7 +234,7 @@ TEST_F(QemuAudioInjectTest, ConcurrentStartAndStopIsThreadSafe) {
                 std::memset(dst, 0, n * sizeof(int16_t));
                 return n;
             },
-            AudioStreamConfig{});
+            AudioStreamConfig{}, nullptr, nullptr, MicrophoneSourceMetadata{});
     ScopedVmUnlock unlock;
     auto registered = [this] {
         return mux_->GetStateSnapshot().microphone_inputs.size() == 2;  // host + inject.
@@ -284,7 +292,7 @@ TEST_F(QemuAudioInjectTest, ConcurrentStartAndStopIsThreadSafe) {
 }
 
 TEST_F(QemuAudioInjectTest, ReconfiguresFormatAndSourceIdInPlaceWhilePreservingMixerGain) {
-    ASSERT_EQ(ResolveTargetAudioInputMux(), mux_);
+    ASSERT_EQ(ResolveTargetAudioInputMux(nullptr), mux_);
 
     QemuAudioInject reserved_host([](void*, size_t n) -> size_t { return n; }, AudioStreamConfig{},
                                   nullptr, nullptr, MicrophoneSourceMetadata{.source_id = "host"});

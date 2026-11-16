@@ -93,7 +93,7 @@ class OperationsServiceImpl final : public ::google::longrunning::Operations::Se
      */
     ::google::longrunning::Operation CompleteOperation(
             std::string_view name, const ::google::protobuf::Message& response,
-            const ::google::protobuf::Message* final_metadata = nullptr)
+            const ::google::protobuf::Message* final_metadata)
             ABSL_LOCKS_EXCLUDED(operations_mutex_);
 
     /**
@@ -108,7 +108,7 @@ class OperationsServiceImpl final : public ::google::longrunning::Operations::Se
      */
     ::google::longrunning::Operation FailOperation(
             std::string_view name, const absl::Status& status,
-            const ::google::protobuf::Message* final_metadata = nullptr)
+            const ::google::protobuf::Message* final_metadata)
             ABSL_LOCKS_EXCLUDED(operations_mutex_);
 
     /**

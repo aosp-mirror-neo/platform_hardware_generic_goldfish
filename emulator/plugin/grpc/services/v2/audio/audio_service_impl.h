@@ -265,7 +265,7 @@ class AudioServiceImpl final : public AudioServiceBase {
      * Constructs a client-streaming microphone reader reactor (templated for hermetic testing).
      */
     template <typename Reactor = ::grpc::ServerReadReactor<AudioChunk>>
-    Reactor* CreateMicrophoneAudioReader(absl::string_view client_source_id = "") {
+    Reactor* CreateMicrophoneAudioReader(absl::string_view client_source_id) {
         MicrophoneStreamStart started = StartMicrophoneStream(client_source_id);
         if (!started.status.ok()) {
             return new ErrorMicrophoneReader<Reactor>(std::move(started.status));
@@ -282,9 +282,8 @@ class AudioServiceImpl final : public AudioServiceBase {
      * Constructs a SpeakerAudioWriter for streaming AudioChunk messages.
      */
     template <typename Reactor = ::grpc::ServerWriteReactor<AudioChunk>>
-    auto* CreateSpeakerAudioWriter(int32_t sample_rate_hz = kDefaultSpeakerSampleRateHz,
-                                   int32_t channel_count = kDefaultSpeakerChannelCount,
-                                   SampleFormat format = kDefaultSpeakerFormat) {
+    auto* CreateSpeakerAudioWriter(int32_t sample_rate_hz, int32_t channel_count,
+                                   SampleFormat format) {
         return new SpeakerAudioWriter<Reactor>(sample_rate_hz, channel_count, format,
                                                options_.audio_backend, clock_);
     }

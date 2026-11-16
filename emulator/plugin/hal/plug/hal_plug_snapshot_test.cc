@@ -153,7 +153,7 @@ class HalPlugSnapshotTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        HalPlugSnapshotRegistry::Get().Unregister(kDevice);
+        HalPlugSnapshotRegistry::Get().Unregister(kDevice, nullptr);
         client_loop_->RunAll();
         qemu_loop_->RunAll();
     }
@@ -303,7 +303,7 @@ TEST_F(HalPlugSnapshotTest, LoaderHandsSocketBackWhenDeviceIsNotRegistered) {
     archive::DequeArchive archive;
     ASSERT_TRUE(cable::SavePlugToSnapshot(*adapter, archive));
 
-    HalPlugSnapshotRegistry::Get().Unregister(kDevice);
+    HalPlugSnapshotRegistry::Get().Unregister(kDevice, nullptr);
 
     auto record2 = std::make_shared<SocketRecord>();
     cable::PlugOrSocket loaded = cable::LoadPlugFromSnapshot(MakeSocket(record2), archive);
@@ -394,9 +394,9 @@ TEST_F(HalPlugSnapshotTest, RegistryReplacesAndUnregisters) {
     entry->factory("");
     EXPECT_EQ(which, 2);
 
-    registry.Unregister("x");
+    registry.Unregister("x", nullptr);
     EXPECT_FALSE(registry.Find("x").has_value());
-    registry.Unregister("x");  // idempotent
+    registry.Unregister("x", nullptr);  // idempotent
 }
 
 // Lock order: the vsock layer calls SaveStateToSnapshot() *and* ISocket::SendAsync()

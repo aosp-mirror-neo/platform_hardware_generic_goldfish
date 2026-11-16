@@ -79,10 +79,9 @@ class DisplayServiceImpl final
             avd::AvdUniverse& universe,
             const system::SteadyClock& clock = system::SteadyClock::GetRealClock());
 
-    explicit DisplayServiceImpl(
-            display::IMultiDisplay& multi_display, sensors::PhysicalModel* physical_model = nullptr,
-            Options options = {},
-            const system::SteadyClock& clock = system::SteadyClock::GetRealClock());
+    explicit DisplayServiceImpl(display::IMultiDisplay& multi_display,
+                                sensors::PhysicalModel* physical_model, Options options,
+                                const system::SteadyClock& clock);
 
     ~DisplayServiceImpl() override;
 

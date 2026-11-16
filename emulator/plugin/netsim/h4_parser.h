@@ -51,8 +51,7 @@ class H4Parser {
     enum State { HCI_TYPE, HCI_PREAMBLE, HCI_PAYLOAD, HCI_RECOVERY };
 
     H4Parser(PacketReadCallback command_cb, PacketReadCallback event_cb, PacketReadCallback acl_cb,
-             PacketReadCallback sco_cb, PacketReadCallback iso_cb,
-             bool enable_recovery_state = false);
+             PacketReadCallback sco_cb, PacketReadCallback iso_cb, bool enable_recovery_state);
 
     // Consumes the given number of bytes, returns true on success.
     bool Consume(const uint8_t* buffer, int32_t bytes);

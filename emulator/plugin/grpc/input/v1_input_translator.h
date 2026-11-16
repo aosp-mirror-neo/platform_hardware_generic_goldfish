@@ -73,8 +73,7 @@ class V1InputTranslator {
     static constexpr int32_t kPenPointerId = 10;
     static constexpr size_t kMaxBufferedAndroidEvents = 256;
 
-    explicit V1InputTranslator(::goldfish::display::IMultiDisplay& multi_display,
-                               bool has_hinge = false);
+    explicit V1InputTranslator(::goldfish::display::IMultiDisplay& multi_display, bool has_hinge);
     V1InputTranslator(::goldfish::display::IMultiDisplay& multi_display, bool has_hinge,
                       std::unique_ptr<MouseEventTranslator> mouse_translator);
 

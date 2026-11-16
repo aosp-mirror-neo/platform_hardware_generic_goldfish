@@ -473,15 +473,19 @@ TEST(PcmPullPipelineTest, MixIntoSumsSourcesOfDifferentFormats) {
     std::vector<float> mix(kFrames * 2, 0.0F);
     size_t pulled = 0;
 
-    mono_s16.MixInto(kFrames, mix.data(), ConstantS16(8192, &pulled));  // 0.25 on both channels.
-    stereo_f32.MixInto(kFrames, mix.data(), [](void* dst, size_t max_frames) -> size_t {
-        auto* samples = static_cast<float*>(dst);
-        for (size_t i = 0; i < max_frames; ++i) {
-            samples[2 * i] = 0.5F;
-            samples[2 * i + 1] = -0.5F;
-        }
-        return max_frames;
-    });
+    mono_s16.MixInto(kFrames, mix.data(), ConstantS16(8192, &pulled), false,
+                     1.0F);  // 0.25 on both channels.
+    stereo_f32.MixInto(
+            kFrames, mix.data(),
+            [](void* dst, size_t max_frames) -> size_t {
+                auto* samples = static_cast<float*>(dst);
+                for (size_t i = 0; i < max_frames; ++i) {
+                    samples[2 * i] = 0.5F;
+                    samples[2 * i + 1] = -0.5F;
+                }
+                return max_frames;
+            },
+            false, 1.0F);
 
     EXPECT_EQ(pulled, kFrames);
     for (size_t i = 0; i < kFrames; ++i) {
@@ -516,7 +520,8 @@ TEST(PcmPullPipelineTest, MutedMixIntoAdvancesSourceAndResamplerButAddsNothing) 
     std::vector<float> mix(160, 0.125F);
     size_t pulled = 0;
 
-    pipeline.MixInto(mix.size(), mix.data(), ConstantS16(20000, &pulled), /*input_muted=*/true);
+    pipeline.MixInto(mix.size(), mix.data(), ConstantS16(20000, &pulled), /*input_muted=*/true,
+                     1.0F);
 
     EXPECT_GT(pulled, 0U);
     EXPECT_THAT(mix, ::testing::Each(0.125F));

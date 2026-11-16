@@ -57,15 +57,12 @@ class AdbQemudPipePlug final : public devices::HalPlug,
     static constexpr std::string_view kReplyOk = "ok";
     static constexpr std::string_view kReplyKo = "ko";
 
-    static uint16_t ParseAdbPort(std::string_view args,
-                                 uint16_t default_port = AdbQemudService::kDefaultAdbPort);
+    static uint16_t ParseAdbPort(std::string_view args, uint16_t default_port);
 
-    static std::shared_ptr<AdbQemudPipePlug> Create(
-            std::shared_ptr<AdbQemudService> service,
-            uint16_t guest_port = AdbQemudService::kDefaultAdbPort);
+    static std::shared_ptr<AdbQemudPipePlug> Create(std::shared_ptr<AdbQemudService> service,
+                                                    uint16_t guest_port);
 
-    AdbQemudPipePlug(Private, std::shared_ptr<AdbQemudService> service,
-                     uint16_t guest_port = AdbQemudService::kDefaultAdbPort);
+    AdbQemudPipePlug(Private, std::shared_ptr<AdbQemudService> service, uint16_t guest_port);
     ~AdbQemudPipePlug() override;
 
     AdbQemudPipePlug(const AdbQemudPipePlug&) = delete;

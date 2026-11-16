@@ -49,7 +49,7 @@ TEST(RendererConfigTest, RendererBackendAngleAndOff) {
 
 TEST(RendererConfigTest, FeatureSetGoldfishDefaults) {
     gfxstream::host::FeatureSet features;
-    ASSERT_OK(BuildFeatureSet("", /*egl_on_egl=*/false, &features));
+    ASSERT_OK(BuildFeatureSet("", /*egl_on_egl=*/false, &features, kMaxGoldfishGpuVulkanApiLevel));
     EXPECT_TRUE(features.Vulkan.enabled());
     EXPECT_TRUE(features.HostComposition.enabled());
     EXPECT_TRUE(features.HwcMultiConfigs.enabled());
@@ -69,7 +69,7 @@ TEST(RendererConfigTest, FeatureSetGoldfishDefaults) {
 TEST(RendererConfigTest, FeatureSetAppliesOverridesAndEglOnEgl) {
     gfxstream::host::FeatureSet features;
     ASSERT_OK(BuildFeatureSet("GlAsyncSwap:disabled;RefCountPipe:disabled;YuvCache:enabled",
-                              /*egl_on_egl=*/true, &features));
+                              /*egl_on_egl=*/true, &features, kMaxGoldfishGpuVulkanApiLevel));
     EXPECT_FALSE(features.GlAsyncSwap.enabled());
     EXPECT_FALSE(features.RefCountPipe.enabled());
     EXPECT_TRUE(features.YuvCache.enabled());
@@ -80,10 +80,10 @@ TEST(RendererConfigTest, FeatureSetAppliesOverridesAndEglOnEgl) {
 
 TEST(RendererConfigTest, FeatureSetPinsUnsupportedVulkanModesOff) {
     gfxstream::host::FeatureSet features;
-    ASSERT_OK(BuildFeatureSet(
-            "Vulkan:enabled,VulkanSnapshots:enabled;GuestVulkanOnly:enabled;"
-            "VulkanNativeSwapchain:enabled",
-            /*egl_on_egl=*/false, &features));
+    ASSERT_OK(
+            BuildFeatureSet("Vulkan:enabled,VulkanSnapshots:enabled;GuestVulkanOnly:enabled;"
+                            "VulkanNativeSwapchain:enabled",
+                            /*egl_on_egl=*/false, &features, kMaxGoldfishGpuVulkanApiLevel));
     EXPECT_TRUE(features.Vulkan.enabled());
     EXPECT_FALSE(features.VulkanSnapshots.enabled());
     EXPECT_FALSE(features.GuestVulkanOnly.enabled());
@@ -91,7 +91,7 @@ TEST(RendererConfigTest, FeatureSetPinsUnsupportedVulkanModesOff) {
 
     gfxstream::host::FeatureSet no_vk_features;
     ASSERT_OK(BuildFeatureSet("Vulkan:disabled,VulkanSnapshots:enabled", /*egl_on_egl=*/false,
-                              &no_vk_features));
+                              &no_vk_features, kMaxGoldfishGpuVulkanApiLevel));
     EXPECT_FALSE(no_vk_features.Vulkan.enabled());
     EXPECT_FALSE(no_vk_features.VulkanSnapshots.enabled());
 }
@@ -120,9 +120,10 @@ TEST(RendererConfigTest, FeatureSetGatesVulkanBetweenApi31AndApi36Inclusive) {
 
 TEST(RendererConfigTest, FeatureSetRejectsMalformedEntry) {
     gfxstream::host::FeatureSet features;
-    EXPECT_THAT(BuildFeatureSet("NotAFeature:enabled", false, &features),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(BuildFeatureSet("GlAsyncSwap", false, &features),
+    EXPECT_THAT(
+            BuildFeatureSet("NotAFeature:enabled", false, &features, kMaxGoldfishGpuVulkanApiLevel),
+            StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(BuildFeatureSet("GlAsyncSwap", false, &features, kMaxGoldfishGpuVulkanApiLevel),
                 StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

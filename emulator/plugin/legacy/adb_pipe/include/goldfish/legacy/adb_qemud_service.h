@@ -72,13 +72,12 @@ class AdbQemudService {
             HostAdbNotifyFn host_adb_notify_fn = DefaultHostAdbNotify,
             ServerFactory server_factory = DefaultServerFactory);
 
-    AdbQemudService(Private, async::EventLoop* client_loop, uint16_t adb_port = kDefaultAdbPort,
-                    HostAdbNotifyFn host_adb_notify_fn = DefaultHostAdbNotify,
-                    ServerFactory server_factory = DefaultServerFactory);
+    AdbQemudService(Private, async::EventLoop* client_loop, uint16_t adb_port,
+                    HostAdbNotifyFn host_adb_notify_fn, ServerFactory server_factory);
 
     AdbQemudService(Private, async::EventLoop* client_loop, uint16_t adb_port, int serial_number,
-                    bool monitor_adb, HostAdbNotifyFn host_adb_notify_fn = DefaultHostAdbNotify,
-                    ServerFactory server_factory = DefaultServerFactory);
+                    bool monitor_adb, HostAdbNotifyFn host_adb_notify_fn,
+                    ServerFactory server_factory);
 
     ~AdbQemudService();
 

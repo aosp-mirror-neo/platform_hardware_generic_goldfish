@@ -33,7 +33,7 @@ using grpc::Status;
 class StatusServiceImpl {
   public:
     StatusServiceImpl(GuestStatus& guest_status, const AvdProperties& avd_properties,
-                      const ::goldfish::avd::AvdUniverse* avd_universe = nullptr);
+                      const ::goldfish::avd::AvdUniverse* avd_universe);
 
     Status getStatus(EmulatorStatus* reply);
 

@@ -63,7 +63,8 @@ class StatusServiceTest : public GrcpServiceTest {
         avd_properties_.avd_api_str = "15.0 (V) - API 35";
         avd_properties_.avd_display_name = "Fake AVD";
         avd_properties_.avd_id = "fake-avd-id";
-        status_service_ = std::make_unique<StatusServiceImpl>(guest_status_, avd_properties_);
+        status_service_ =
+                std::make_unique<StatusServiceImpl>(guest_status_, avd_properties_, nullptr);
         service_wrapper_ = std::make_unique<StatusServiceWrapper>(*status_service_);
 
         GrcpServiceTest::SetUp();

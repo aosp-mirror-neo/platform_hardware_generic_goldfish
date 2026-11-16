@@ -238,7 +238,7 @@ TEST(InProcessRtcServiceTest, InputSenderDispatchesKeyEvent) {
             ::goldfish::avd::globalEventLoop());
     TestAvdUniverse universe(&fake_multidisplay, *::goldfish::avd::globalEventLoop());
     auto dispatcher = std::make_shared<RecordingInputDispatcher>();
-    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher);
+    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher, nullptr, {});
     auto sender = factory(DataChannelLabel::kInput);
     ASSERT_NE(sender, nullptr);
     EXPECT_TRUE(sender->Start().ok());
@@ -267,7 +267,7 @@ TEST(InProcessRtcServiceTest, InputSenderDispatchesTouchAndMouseEvent) {
             ::goldfish::avd::globalEventLoop());
     TestAvdUniverse universe(&fake_multidisplay, *::goldfish::avd::globalEventLoop());
     auto dispatcher = std::make_shared<RecordingInputDispatcher>();
-    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher);
+    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher, nullptr, {});
     auto sender = factory(DataChannelLabel::kInput);
     ASSERT_NE(sender, nullptr);
     EXPECT_TRUE(sender->Start().ok());
@@ -324,7 +324,7 @@ TEST(InProcessRtcServiceTest, MultipleWebRtcPeersIsolatePointerZeroAndReleaseOnC
             [](const ::android::emulation::v2::KeyEvent& key) {
                 return keyboard::dom_code_to_evdev(key.dom_code());
             });
-    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher);
+    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher, nullptr, {});
 
     auto count_active_slots = [&]() {
         int active_slots = 0;
@@ -402,7 +402,7 @@ TEST(InProcessRtcServiceTest, InputSenderV2DispatchesToAHumanSessionClosedWithTh
             ::goldfish::avd::globalEventLoop());
     TestAvdUniverse universe(&fake_multidisplay, *::goldfish::avd::globalEventLoop());
     auto dispatcher = std::make_shared<RecordingInputDispatcher>();
-    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher);
+    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher, nullptr, {});
     auto sender = factory(DataChannelLabel::kInputV2);
     ASSERT_NE(sender, nullptr);
     EXPECT_TRUE(sender->Start().ok());
@@ -443,7 +443,7 @@ TEST(InProcessRtcServiceTest, InputSenderV2DropsInvalidEventsBeforeDispatch) {
             ::goldfish::avd::globalEventLoop());
     TestAvdUniverse universe(&fake_multidisplay, *::goldfish::avd::globalEventLoop());
     auto dispatcher = std::make_shared<RecordingInputDispatcher>();
-    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher);
+    auto factory = CreateInProcessInputSenderFactory(fake_multidisplay, dispatcher, nullptr, {});
     auto sender = factory(DataChannelLabel::kInputV2);
     ASSERT_NE(sender, nullptr);
     EXPECT_TRUE(sender->Start().ok());

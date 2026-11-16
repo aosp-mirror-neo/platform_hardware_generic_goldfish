@@ -49,8 +49,7 @@ std::string WebSocketPath(const ChipConfig& chip, const TransportOptions& option
  */
 std::unique_ptr<PacketTransport> CreateWebSocketTransport(
         goldfish::async::EventLoop* loop, TransportOptions options,
-        PacketTransport::RecvCallback recv_cb,
-        goldfish::async::AsyncSocketFactory* socket_factory = nullptr);
+        PacketTransport::RecvCallback recv_cb, goldfish::async::AsyncSocketFactory* socket_factory);
 
 /**
  * @brief Creates a WebSocket `PacketTransport` with default `TransportOptions`

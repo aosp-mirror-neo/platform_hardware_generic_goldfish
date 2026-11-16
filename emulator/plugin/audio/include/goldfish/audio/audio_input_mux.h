@@ -197,7 +197,7 @@ class AudioInputMux {
      */
     absl::StatusOr<std::string> RegisterInjector(const void* owner, const AudioStreamConfig& config,
                                                  ReadCallback read_cb, ActiveCallback active_cb,
-                                                 MicrophoneSourceMetadata metadata = {});
+                                                 MicrophoneSourceMetadata metadata);
 
     /**
      * Changes @p owner's format and optionally its `source_id` (empty keeps it). Mute and gain are
@@ -205,7 +205,7 @@ class AudioInputMux {
      * with `FailedPreconditionError` if @p owner is not registered.
      */
     absl::Status ReconfigureInjector(const void* owner, const AudioStreamConfig& config,
-                                     std::optional<std::string_view> new_source_id = std::nullopt);
+                                     std::optional<std::string_view> new_source_id);
 
     /**
      * Unregisters @p owner if it is registered. Its `ReadCallback` is never called again.

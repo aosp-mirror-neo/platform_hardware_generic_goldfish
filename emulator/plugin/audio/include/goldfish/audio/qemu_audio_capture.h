@@ -58,7 +58,7 @@ class QemuAudioCapture {
      * backend (default or "mainaudiodev") is resolved automatically during construction.
      */
     QemuAudioCapture(AudioCallback callback, uint32_t sample_rate_hz, uint32_t channels,
-                     AudioBackend* audio_backend = nullptr);
+                     AudioBackend* audio_backend);
 
     ~QemuAudioCapture();
 

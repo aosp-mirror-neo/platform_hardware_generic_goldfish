@@ -290,7 +290,7 @@ TEST_F(AudioInputMuxTest, HotSwapsMidStreamBetweenHostMicAndPacedInjector) {
                 std::fill(out, out + max_frames, static_cast<int16_t>(7777));
                 return max_frames;
             },
-            [&active_events](bool active) { active_events.push_back(active); });
+            [&active_events](bool active) { active_events.push_back(active); }, {});
     ASSERT_TRUE(source_id.ok()) << source_id.status();
     EXPECT_EQ(*source_id, "stream-1");
     // The guest was already recording, so registration reports it immediately.
@@ -349,18 +349,18 @@ TEST_F(AudioInputMuxTest, PacesSilenceWhenHostHasNoPhysicalMicAndUpgradesToInjec
     // Attach injector mid-stream -> delivers injected samples.
     guest_received.clear();
     int owner_tag = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner_tag,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 16000, .channels = 1, .format = SampleFormat::kS16},
-                       [](void* dst, size_t max_frames) -> size_t {
-                           auto* out = static_cast<int16_t*>(dst);
-                           std::fill(out, out + max_frames, static_cast<int16_t>(4242));
-                           return max_frames;
-                       },
-                       nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner_tag,
+                                     AudioStreamConfig{.sample_rate_hz = 16000,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kS16},
+                                     [](void* dst, size_t max_frames) -> size_t {
+                                         auto* out = static_cast<int16_t*>(dst);
+                                         std::fill(out, out + max_frames,
+                                                   static_cast<int16_t>(4242));
+                                         return max_frames;
+                                     },
+                                     nullptr, {})
+                        .ok());
 
     host.AdvanceTime(absl::Milliseconds(10));
     mux.OnTimerTick();
@@ -476,8 +476,10 @@ TEST_F(AudioInputMuxTest, MixedSumsAreClampedWhenEncoded) {
     AudioInputMux mux(&host);
     int owner_a = 1;
     int owner_b = 2;
-    ASSERT_TRUE(mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(30000), nullptr).ok());
-    ASSERT_TRUE(mux.RegisterInjector(&owner_b, kMono48kS16, ConstantSource(30000), nullptr).ok());
+    ASSERT_TRUE(
+            mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(30000), nullptr, {}).ok());
+    ASSERT_TRUE(
+            mux.RegisterInjector(&owner_b, kMono48kS16, ConstantSource(30000), nullptr, {}).ok());
     RecordingVoice voice(mux, host);
 
     EXPECT_THAT(voice.Tick(), Each(32767));
@@ -516,11 +518,13 @@ TEST_F(AudioInputMuxTest, UnregisteringOneInjectorKeepsTheOthersFlowing) {
     AudioInputMux mux(&host);
     int owner_a = 1;
     int owner_b = 2;
-    ASSERT_TRUE(mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(1000), nullptr).ok());
+    ASSERT_TRUE(
+            mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(1000), nullptr, {}).ok());
     RecordingVoice voice(mux, host);
     EXPECT_THAT(voice.Tick(), Each(1000));
 
-    ASSERT_TRUE(mux.RegisterInjector(&owner_b, kMono48kS16, ConstantSource(2000), nullptr).ok());
+    ASSERT_TRUE(
+            mux.RegisterInjector(&owner_b, kMono48kS16, ConstantSource(2000), nullptr, {}).ok());
     EXPECT_THAT(voice.Tick(), Each(3000));
 
     mux.UnregisterInjector(&owner_a);
@@ -548,7 +552,7 @@ TEST_F(AudioInputMuxTest, ReconfiguringOneInjectorLeavesTheOthersConverterAlone)
                                }
                                return frames;
                            },
-                           nullptr)
+                           nullptr, {})
                         .ok());
     // The agent's 16 kHz stream runs through a resampler. Rebuilding its converter would restart
     // the resampler's delay line, and the mix would dip while it refills.
@@ -556,7 +560,7 @@ TEST_F(AudioInputMuxTest, ReconfiguringOneInjectorLeavesTheOthersConverterAlone)
                                      AudioStreamConfig{.sample_rate_hz = 16000,
                                                        .channels = 1,
                                                        .format = SampleFormat::kS16},
-                                     ConstantSource(2000), nullptr)
+                                     ConstantSource(2000), nullptr, {})
                         .ok());
     RecordingVoice voice(mux, host);
     for (int i = 0; i < 5; ++i) {
@@ -565,9 +569,11 @@ TEST_F(AudioInputMuxTest, ReconfiguringOneInjectorLeavesTheOthersConverterAlone)
     ASSERT_THAT(voice.Tick(), Each(AllOf(Ge(2995), Le(3005))));
 
     person_sends_float = true;
-    ASSERT_TRUE(mux.ReconfigureInjector(&person, AudioStreamConfig{.sample_rate_hz = 48000,
-                                                                   .channels = 1,
-                                                                   .format = SampleFormat::kF32})
+    ASSERT_TRUE(mux.ReconfigureInjector(&person,
+                                        AudioStreamConfig{.sample_rate_hz = 48000,
+                                                          .channels = 1,
+                                                          .format = SampleFormat::kF32},
+                                        std::nullopt)
                         .ok());
 
     EXPECT_THAT(voice.Tick(), Each(AllOf(Ge(2995), Le(3005))));
@@ -580,8 +586,8 @@ TEST_F(AudioInputMuxTest, MixSurvivesVmPauseResumeAndAGuestReopen) {
     AudioInputMux mux(&host);
     int person = 1;
     int agent = 2;
-    ASSERT_TRUE(mux.RegisterInjector(&person, kMono48kS16, ConstantSource(1000), nullptr).ok());
-    ASSERT_TRUE(mux.RegisterInjector(&agent, kMono48kS16, ConstantSource(2000), nullptr).ok());
+    ASSERT_TRUE(mux.RegisterInjector(&person, kMono48kS16, ConstantSource(1000), nullptr, {}).ok());
+    ASSERT_TRUE(mux.RegisterInjector(&agent, kMono48kS16, ConstantSource(2000), nullptr, {}).ok());
     RecordingVoice voice(mux, host);
     ASSERT_THAT(voice.Tick(), Each(3000));
 
@@ -612,16 +618,15 @@ TEST_F(AudioInputMuxTest, InjectorChurnBesideALongLivedInjectorIsRaceFree) {
     std::atomic<size_t> person_frames{0};
     absl::Notification person_pulled;
     int person = 0;
-    ASSERT_TRUE(mux.RegisterInjector(
-                           &person, kMono48kS16,
-                           [&person_frames, &person_pulled](void* dst, size_t frames) {
-                               std::fill_n(static_cast<int16_t*>(dst), frames, 0);
-                               if (person_frames.fetch_add(frames) == 0 && frames > 0) {
-                                   person_pulled.Notify();
-                               }
-                               return frames;
-                           },
-                           nullptr)
+    ASSERT_TRUE(mux.RegisterInjector(&person, kMono48kS16,
+                                     [&person_frames, &person_pulled](void* dst, size_t frames) {
+                                         std::fill_n(static_cast<int16_t*>(dst), frames, 0);
+                                         if (person_frames.fetch_add(frames) == 0 && frames > 0) {
+                                             person_pulled.Notify();
+                                         }
+                                         return frames;
+                                     },
+                                     nullptr, {})
                         .ok());
     RecordingVoice voice(mux, host);
 
@@ -654,7 +659,7 @@ TEST_F(AudioInputMuxTest, InjectorChurnBesideALongLivedInjectorIsRaceFree) {
                                        std::fill_n(static_cast<int16_t*>(dst), frames, 0);
                                        return frames;
                                    },
-                                   nullptr)
+                                   nullptr, {})
                                 .ok());
         }
         {
@@ -683,16 +688,16 @@ TEST_F(AudioInputMuxTest, RegistrationRejectsDuplicateSourceIdsAndInjectorsBeyon
     std::vector<int> owners(kMaxConcurrentMicrophoneStreams + 1);
     for (int i = 0; i < kMaxConcurrentMicrophoneStreams; ++i) {
         absl::StatusOr<std::string> id =
-                mux.RegisterInjector(&owners[i], kMono48kS16, ConstantSource(0), nullptr);
+                mux.RegisterInjector(&owners[i], kMono48kS16, ConstantSource(0), nullptr, {});
         ASSERT_TRUE(id.ok()) << id.status();
         EXPECT_EQ(*id, absl::StrCat("stream-", i + 1));
     }
 
     absl::StatusOr<std::string> again =
-            mux.RegisterInjector(&owners[0], kMono48kS16, ConstantSource(0), nullptr);
+            mux.RegisterInjector(&owners[0], kMono48kS16, ConstantSource(0), nullptr, {});
     ASSERT_TRUE(again.ok());
     EXPECT_EQ(*again, "stream-1");
-    EXPECT_EQ(mux.RegisterInjector(&owners.back(), kMono48kS16, ConstantSource(0), nullptr)
+    EXPECT_EQ(mux.RegisterInjector(&owners.back(), kMono48kS16, ConstantSource(0), nullptr, {})
                       .status()
                       .code(),
               absl::StatusCode::kResourceExhausted);
@@ -705,7 +710,7 @@ TEST_F(AudioInputMuxTest, RegistrationRejectsDuplicateSourceIdsAndInjectorsBeyon
               absl::StatusCode::kAlreadyExists);
     // Generated ids skip ones a caller picked.
     absl::StatusOr<std::string> generated =
-            mux.RegisterInjector(&owners.back(), kMono48kS16, ConstantSource(0), nullptr);
+            mux.RegisterInjector(&owners.back(), kMono48kS16, ConstantSource(0), nullptr, {});
     ASSERT_TRUE(generated.ok());
     EXPECT_EQ(*generated, absl::StrCat("stream-", kMaxConcurrentMicrophoneStreams + 1));
 
@@ -771,12 +776,12 @@ TEST_F(AudioInputMuxTest, AnActiveCallbackThatUnregistersAnotherInjectorSilences
     int owner_a = 1;
     int owner_b = 2;
     std::vector<bool> events_b;
-    ASSERT_TRUE(
-            mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(0), [&mux, &owner_b](bool) {
-                   mux.UnregisterInjector(&owner_b);
-               }).ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner_a, kMono48kS16, ConstantSource(0),
+                                     [&mux, &owner_b](bool) { mux.UnregisterInjector(&owner_b); },
+                                     {})
+                        .ok());
     ASSERT_TRUE(mux.RegisterInjector(&owner_b, kMono48kS16, ConstantSource(0),
-                                     [&events_b](bool active) { events_b.push_back(active); })
+                                     [&events_b](bool active) { events_b.push_back(active); }, {})
                         .ok());
 
     RecordingVoice voice(mux, host);
@@ -799,13 +804,12 @@ TEST_F(AudioInputMuxTest, VmRunStateAndShutdownHandleSnapshotJumpAndLateInjector
     mux.SetVoiceActive(voice, true);
 
     int owner = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kS16},
-                       [](void*, size_t n) -> size_t { return n; }, nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 48000,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kS16},
+                                     [](void*, size_t n) -> size_t { return n; }, nullptr, {})
+                        .ok());
     EXPECT_TRUE(host.IsTimerArmed());
 
     // Pause VM -> disarms timer; snapshot load jumps clock backwards -> resume re-arms cleanly.
@@ -828,7 +832,7 @@ TEST_F(AudioInputMuxTest, VmRunStateAndShutdownHandleSnapshotJumpAndLateInjector
     absl::StatusOr<std::string> after_shutdown = mux.RegisterInjector(
             &owner,
             AudioStreamConfig{.sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kS16},
-            [](void*, size_t) -> size_t { return 0; }, nullptr);
+            [](void*, size_t) -> size_t { return 0; }, nullptr, {});
     EXPECT_EQ(after_shutdown.status().code(), absl::StatusCode::kFailedPrecondition);
 }
 
@@ -866,21 +870,20 @@ TEST_F(AudioInputMuxTest, ConcurrentInjectorChurnAndReadsNeverInvokeCallbackAfte
         std::atomic<int> post_unregister_calls{0};
         int owner = iter;
         ScopedVmLock lock;
-        ASSERT_TRUE(mux.RegisterInjector(
-                               &owner,
-                               AudioStreamConfig{.sample_rate_hz = 16000,
-                                                 .channels = 1,
-                                                 .format = SampleFormat::kS16},
-                               [&unregistered, &post_unregister_calls](
-                                       void* dst, size_t max_frames) -> size_t {
-                                   if (unregistered.load(std::memory_order_acquire)) {
-                                       post_unregister_calls.fetch_add(1,
-                                                                       std::memory_order_relaxed);
-                                   }
-                                   std::memset(dst, 0, max_frames * sizeof(int16_t));
-                                   return max_frames;
-                               },
-                               nullptr)
+        ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                         AudioStreamConfig{.sample_rate_hz = 16000,
+                                                           .channels = 1,
+                                                           .format = SampleFormat::kS16},
+                                         [&unregistered, &post_unregister_calls](
+                                                 void* dst, size_t max_frames) -> size_t {
+                                             if (unregistered.load(std::memory_order_acquire)) {
+                                                 post_unregister_calls.fetch_add(
+                                                         1, std::memory_order_relaxed);
+                                             }
+                                             std::memset(dst, 0, max_frames * sizeof(int16_t));
+                                             return max_frames;
+                                         },
+                                         nullptr, {})
                             .ok());
         {
             ScopedVmUnlock let_reader_run;
@@ -936,7 +939,7 @@ TEST_F(AudioInputMuxTest, MultipleConcurrentGuestVoicesTrackAggregateActiveState
                            std::fill(out, out + max_frames, static_cast<int16_t>(1234));
                            return max_frames;
                        },
-                       [&active_events](bool active) { active_events.push_back(active); })
+                       [&active_events](bool active) { active_events.push_back(active); }, {})
                     .ok());
 
     // Activating the first voice fires ActiveCallback(true); activating the second voice does not
@@ -1009,17 +1012,17 @@ TEST_F(AudioInputMuxTest, HandlesBoundaryReads) {
         // without invoking the injector callback.
         size_t injector_calls = 0;
         int owner = 1;
-        ASSERT_TRUE(mux.RegisterInjector(
-                               &owner,
-                               AudioStreamConfig{.sample_rate_hz = 48000,
-                                                 .channels = 2,
-                                                 .format = SampleFormat::kS16},
-                               [&injector_calls](void* /*dst*/, size_t max_frames) -> size_t {
-                                   ++injector_calls;
-                                   return max_frames;
-                               },
-                               nullptr)
-                            .ok());
+        ASSERT_TRUE(
+                mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 48000,
+                                                       .channels = 2,
+                                                       .format = SampleFormat::kS16},
+                                     [&injector_calls](void* /*dst*/, size_t max_frames) -> size_t {
+                                         ++injector_calls;
+                                         return max_frames;
+                                     },
+                                     nullptr, {})
+                        .ok());
         host.AdvanceTime(absl::Milliseconds(10));
         mux.OnTimerTick();
         EXPECT_EQ(mux.ReadVoice(stereo_voice, scratch, 3), 0U);
@@ -1052,18 +1055,17 @@ TEST_F(AudioInputMuxTest, ReopeningVoiceAndUpdatingVolumeReconfiguresInjectedPip
     AudioInputMux mux(&host);
 
     int owner = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 16000, .channels = 1, .format = SampleFormat::kS16},
-                       [](void* dst, size_t max_frames) -> size_t {
-                           auto* s = static_cast<int16_t*>(dst);
-                           std::fill(s, s + max_frames, static_cast<int16_t>(16384));
-                           return max_frames;
-                       },
-                       nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 16000,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kS16},
+                                     [](void* dst, size_t max_frames) -> size_t {
+                                         auto* s = static_cast<int16_t*>(dst);
+                                         std::fill(s, s + max_frames, static_cast<int16_t>(16384));
+                                         return max_frames;
+                                     },
+                                     nullptr, {})
+                        .ok());
 
     MuxVoiceHandle* voice = mux.OpenVoice(
             nullptr, "virtio-sound.in",
@@ -1111,18 +1113,17 @@ TEST_F(AudioInputMuxTest, ResetsResamplerDelayLineWhenGuestVoiceReactivates) {
 
     float injected_value = 1.0F;
     int owner = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 44100, .channels = 1, .format = SampleFormat::kF32},
-                       [&injected_value](void* dst, size_t max_frames) -> size_t {
-                           auto* out = static_cast<float*>(dst);
-                           std::fill(out, out + max_frames, injected_value);
-                           return max_frames;
-                       },
-                       nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 44100,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kF32},
+                                     [&injected_value](void* dst, size_t max_frames) -> size_t {
+                                         auto* out = static_cast<float*>(dst);
+                                         std::fill(out, out + max_frames, injected_value);
+                                         return max_frames;
+                                     },
+                                     nullptr, {})
+                        .ok());
 
     std::vector<float> captured;
     MuxVoiceHandle* voice = nullptr;
@@ -1275,18 +1276,18 @@ TEST_F(AudioInputMuxTest, HostMicrophoneDisabledFeedsPacedSilenceWhenIdleWhileAl
     // Injecting audio via QemuAudioInject succeeds without ALREADY_EXISTS and delivers audio!
     guest_received.clear();
     int owner = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 16000, .channels = 1, .format = SampleFormat::kS16},
-                       [](void* dst, size_t max_frames) -> size_t {
-                           auto* out = static_cast<int16_t*>(dst);
-                           std::fill(out, out + max_frames, static_cast<int16_t>(6000));
-                           return max_frames;
-                       },
-                       nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 16000,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kS16},
+                                     [](void* dst, size_t max_frames) -> size_t {
+                                         auto* out = static_cast<int16_t*>(dst);
+                                         std::fill(out, out + max_frames,
+                                                   static_cast<int16_t>(6000));
+                                         return max_frames;
+                                     },
+                                     nullptr, {})
+                        .ok());
 
     host.AdvanceTime(absl::Milliseconds(10));
     mux.OnTimerTick();
@@ -1365,13 +1366,12 @@ TEST_F(AudioInputMuxTest, StackedMasterMuteHostDisableAndInjectorLifecycleNeverL
     // 4. Registering and unregistering an injector while master mute is active must NOT reactivate
     //    the physical host microphone on unregister.
     int owner = 1;
-    ASSERT_TRUE(
-            mux.RegisterInjector(
-                       &owner,
-                       AudioStreamConfig{
-                           .sample_rate_hz = 16000, .channels = 1, .format = SampleFormat::kS16},
-                       [](void*, size_t n) -> size_t { return n; }, nullptr)
-                    .ok());
+    ASSERT_TRUE(mux.RegisterInjector(&owner,
+                                     AudioStreamConfig{.sample_rate_hz = 16000,
+                                                       .channels = 1,
+                                                       .format = SampleFormat::kS16},
+                                     [](void*, size_t n) -> size_t { return n; }, nullptr, {})
+                        .ok());
     mux.UnregisterInjector(&owner);
     EXPECT_FALSE(host.IsFirstHostVoiceActive());
     EXPECT_TRUE(host.IsTimerArmed());
@@ -1486,9 +1486,11 @@ TEST_F(AudioInputMuxTest, PerChannelControlsReconfigureValidationAndUnicodeSourc
     ASSERT_NE(voice, nullptr);
     mux.SetVoiceActive(voice, true);
 
-    ASSERT_TRUE(mux.ReconfigureInjector(&owner, AudioStreamConfig{.sample_rate_hz = 48000,
-                                                                  .channels = 1,
-                                                                  .format = SampleFormat::kS16})
+    ASSERT_TRUE(mux.ReconfigureInjector(&owner,
+                                        AudioStreamConfig{.sample_rate_hz = 48000,
+                                                          .channels = 1,
+                                                          .format = SampleFormat::kS16},
+                                        std::nullopt)
                         .ok());
 
     host.AdvanceTime(absl::Milliseconds(10));

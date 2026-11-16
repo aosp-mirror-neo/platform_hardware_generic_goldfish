@@ -46,7 +46,7 @@ class ModemServiceImpl final : public ModemServiceBase {
 
     explicit ModemServiceImpl(
             std::unique_ptr<::goldfish::modem_simulator::IModemSimulatorClient> client,
-            ::goldfish::async::EventLoop* event_loop = nullptr,
+            ::goldfish::async::EventLoop* event_loop,
             absl::Duration poll_interval = kDefaultPollInterval);
     ~ModemServiceImpl() override;
 

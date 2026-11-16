@@ -62,8 +62,7 @@ class DispatcherSession {
      *     without a payload with `INVALID_ARGUMENT`; both on the calling
      *     thread, without reaching the dispatcher.
      */
-    void Dispatch(const ::android::emulation::v2::InputEvent& event,
-                  DispatchCallback done = nullptr);
+    void Dispatch(const ::android::emulation::v2::InputEvent& event, DispatchCallback done);
 
     /**
      * @brief Returns the tracker incremented whenever the dispatcher forcibly

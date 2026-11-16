@@ -29,8 +29,7 @@ namespace goldfish::devices::multidisplay {
 
 class MultiDisplayDevice : public HalPlug, public std::enable_shared_from_this<MultiDisplayDevice> {
   public:
-    explicit MultiDisplayDevice(async::EventLoop* client_loop,
-                                async::EventLoop* qemu_loop = nullptr);
+    explicit MultiDisplayDevice(async::EventLoop* client_loop, async::EventLoop* qemu_loop);
     ~MultiDisplayDevice() override;
 
     // HalPlug overrides

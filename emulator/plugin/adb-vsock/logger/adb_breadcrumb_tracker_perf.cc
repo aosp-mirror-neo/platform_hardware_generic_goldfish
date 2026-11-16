@@ -59,7 +59,7 @@ void SetupStream(AdbBreadcrumbTracker& tracker, uint32_t host_id, uint32_t guest
 }
 
 void BmAdbTrackerOnPacket(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     AMessage message;
     message.command = 0x4E584E43;  // 'CNXN'
     message.arg0 = 1;
@@ -74,7 +74,7 @@ void BmAdbTrackerOnPacket(benchmark::State& state) {
 BENCHMARK(BmAdbTrackerOnPacket);
 
 void BmAdbTrackerOnPacketWrte(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     AMessage message;
     message.command = 0x45545257;  // 'WRTE'
     message.arg0 = 1;
@@ -91,7 +91,7 @@ void BmAdbTrackerOnPacketWrte(benchmark::State& state) {
 BENCHMARK(BmAdbTrackerOnPacketWrte);
 
 void BmAdbTrackerOnPacketWrteSync(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     SetupStream(tracker, 1, 2, "sync:");
 
     AMessage message;
@@ -111,7 +111,7 @@ void BmAdbTrackerOnPacketWrteSync(benchmark::State& state) {
 BENCHMARK(BmAdbTrackerOnPacketWrteSync);
 
 void BmAdbPullSteadyState(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     uint32_t host_id = 1;
     uint32_t guest_id = 2;
     SetupStream(tracker, host_id, guest_id, "sync:");
@@ -141,7 +141,7 @@ void BmAdbPullSteadyState(benchmark::State& state) {
 BENCHMARK(BmAdbPullSteadyState);
 
 void BmAdbPushSteadyState(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     uint32_t host_id = 1;
     uint32_t guest_id = 2;
     SetupStream(tracker, host_id, guest_id, "sync:");
@@ -171,7 +171,7 @@ void BmAdbPushSteadyState(benchmark::State& state) {
 BENCHMARK(BmAdbPushSteadyState);
 
 void BmAdbLogcatSteadyState(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     uint32_t host_id = 1;
     uint32_t guest_id = 2;
     SetupStream(tracker, host_id, guest_id, "shell:logcat");
@@ -280,7 +280,7 @@ void BmAdbLoggerLogcat(benchmark::State& state) {
 BENCHMARK(BmAdbLoggerLogcat);
 
 void BmAdbTrackerStreamLifecycle(benchmark::State& state) {
-    AdbBreadcrumbTracker tracker;
+    AdbBreadcrumbTracker tracker(/*capture_snippets=*/true);
     uint32_t id = 1;
 
     for (auto _ : state) {
@@ -316,7 +316,7 @@ BENCHMARK(BmAdbTrackerStreamLifecycle);
 
 AdbBreadcrumbTracker* GetSharedTracker() {
     static AdbBreadcrumbTracker* tracker = []() {
-        auto* t = new AdbBreadcrumbTracker();
+        auto* t = new AdbBreadcrumbTracker(/*capture_snippets=*/true);
         SetupStream(*t, 1, 2, "sync:");
         return t;
     }();

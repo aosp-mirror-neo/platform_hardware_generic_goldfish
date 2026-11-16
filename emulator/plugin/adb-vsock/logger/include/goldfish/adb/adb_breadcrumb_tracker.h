@@ -55,7 +55,7 @@ namespace goldfish::adb {
  */
 class AdbBreadcrumbTracker : public AdbPacketCallback {
   public:
-    AdbBreadcrumbTracker(bool capture_snippets = true) : capture_snippets_(capture_snippets) {}
+    AdbBreadcrumbTracker(bool capture_snippets) : capture_snippets_(capture_snippets) {}
     ~AdbBreadcrumbTracker() = default;
 
     void OnPacket(const AMessage& message, const char* data, bool to_guest) override;

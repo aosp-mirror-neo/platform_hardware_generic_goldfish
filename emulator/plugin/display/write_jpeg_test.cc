@@ -147,28 +147,28 @@ TEST(WriteJpegTest, RejectsInvalidArguments) {
     std::vector<uint8_t> out_vec = {1U, 2U, 3U};
 
     // Invalid channel counts must fail and clear pre-populated output buffers.
-    EXPECT_FALSE(WriteJpeg(0, 1, 1, pixel.data(), &out_str));
+    EXPECT_FALSE(WriteJpeg(0, 1, 1, pixel.data(), &out_str, kDefaultJpegQuality, 0));
     EXPECT_TRUE(out_str.empty());
     EXPECT_FALSE(WriteJpeg(0, 1, 1, pixel.data(), out_vec));
     EXPECT_TRUE(out_vec.empty());
-    EXPECT_FALSE(WriteJpeg(1, 1, 1, pixel.data(), &out_str));
-    EXPECT_FALSE(WriteJpeg(2, 1, 1, pixel.data(), &out_str));
-    EXPECT_FALSE(WriteJpeg(5, 1, 1, pixel.data(), &out_str));
+    EXPECT_FALSE(WriteJpeg(1, 1, 1, pixel.data(), &out_str, kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(2, 1, 1, pixel.data(), &out_str, kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(5, 1, 1, pixel.data(), &out_str, kDefaultJpegQuality, 0));
 
     // Invalid dimensions or null pointers.
-    EXPECT_FALSE(WriteJpeg(4, 0, 1, pixel.data(), &out_str));
-    EXPECT_FALSE(WriteJpeg(4, 1, 0, pixel.data(), &out_str));
-    EXPECT_FALSE(WriteJpeg(4, 1, 1, nullptr, &out_str));
-    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), nullptr));
+    EXPECT_FALSE(WriteJpeg(4, 0, 1, pixel.data(), &out_str, kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(4, 1, 0, pixel.data(), &out_str, kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(4, 1, 1, nullptr, &out_str, kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), nullptr, kDefaultJpegQuality, 0));
     EXPECT_FALSE(EncodeRgbaToJpeg(0, 1, pixel.data(), &out_str));
     EXPECT_FALSE(EncodeRgbaToJpeg(1, 0, pixel.data(), &out_str));
     EXPECT_FALSE(EncodeRgbaToJpeg(1, 1, nullptr, &out_str));
     EXPECT_FALSE(EncodeRgbaToJpeg(1, 1, pixel.data(), nullptr));
 
     // Out-of-range quality values.
-    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, 0));
-    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, -10));
-    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, 101));
+    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, 0, 0));
+    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, -10, 0));
+    EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), &out_str, 101, 0));
     EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), out_vec, 0));
     EXPECT_FALSE(WriteJpeg(4, 1, 1, pixel.data(), out_vec, 105));
 
@@ -189,8 +189,10 @@ TEST(WriteJpegTest, RejectsInvalidArguments) {
                            /*row_stride=*/kMaxSize - 32U));
     EXPECT_FALSE(WriteJpeg(4, 16, 3, pixel.data(), &out_str, kDefaultJpegQuality,
                            /*row_stride=*/kMaxSize / 2U));
-    EXPECT_FALSE(WriteJpeg(4, std::numeric_limits<unsigned int>::max(), 2, pixel.data(), &out_str));
-    EXPECT_FALSE(WriteJpeg(4, 2, std::numeric_limits<unsigned int>::max(), pixel.data(), &out_str));
+    EXPECT_FALSE(WriteJpeg(4, std::numeric_limits<unsigned int>::max(), 2, pixel.data(), &out_str,
+                           kDefaultJpegQuality, 0));
+    EXPECT_FALSE(WriteJpeg(4, 2, std::numeric_limits<unsigned int>::max(), pixel.data(), &out_str,
+                           kDefaultJpegQuality, 0));
 
     EXPECT_TRUE(out_str.empty());
     EXPECT_TRUE(out_vec.empty());
@@ -200,11 +202,11 @@ TEST(WriteJpegTest, RejectsInvalidArguments) {
     const std::vector<uint8_t> wide_row(static_cast<size_t>(70000U) * 4U, 0x80U);
     out_str = "stale_payload";
     out_vec = {9U, 8U, 7U};
-    EXPECT_FALSE(WriteJpeg(4, 70000U, 1, wide_row.data(), &out_str));
+    EXPECT_FALSE(WriteJpeg(4, 70000U, 1, wide_row.data(), &out_str, kDefaultJpegQuality, 0));
     EXPECT_FALSE(WriteJpeg(4, 1, 70000U, wide_row.data(), out_vec));
     EXPECT_TRUE(out_str.empty());
     EXPECT_TRUE(out_vec.empty());
-    ASSERT_TRUE(WriteJpeg(4, 8, 8, wide_row.data(), &out_str));
+    ASSERT_TRUE(WriteJpeg(4, 8, 8, wide_row.data(), &out_str, kDefaultJpegQuality, 0));
     EXPECT_FALSE(out_str.empty());
 
     // Malformed JPEG bytes exercise libjpeg setjmp/longjmp error_exit (including Windows
@@ -284,7 +286,7 @@ TEST(WriteJpegTest, EncodesStridedRowsAndIgnoresPaddingAndFourthChannel) {
         std::string tight_jpeg;
         std::string strided_jpeg;
         std::vector<uint8_t> strided_vec;
-        ASSERT_TRUE(WriteJpeg(channels, kWidth, kHeight, tight_src.data(), &tight_jpeg, 90));
+        ASSERT_TRUE(WriteJpeg(channels, kWidth, kHeight, tight_src.data(), &tight_jpeg, 90, 0));
         ASSERT_TRUE(WriteJpeg(channels, kWidth, kHeight, strided_src.data(), &strided_jpeg, 90,
                               padded_stride));
         ASSERT_TRUE(WriteJpeg(channels, kWidth, kHeight, strided_src.data(), strided_vec, 90,
@@ -341,7 +343,8 @@ TEST(WriteJpegTest, ReusesPreallocatedOutputCapacityAndHandlesBufferGrowth) {
     out_vec.reserve(kReservedCapacity);
     const uint8_t* initial_vec_data = out_vec.data();
 
-    ASSERT_TRUE(WriteJpeg(4U, kSmallWidth, kSmallHeight, pattern.data(), &out_str));
+    ASSERT_TRUE(WriteJpeg(4U, kSmallWidth, kSmallHeight, pattern.data(), &out_str,
+                          kDefaultJpegQuality, 0));
     ASSERT_TRUE(WriteJpeg(4U, kSmallWidth, kSmallHeight, pattern.data(), out_vec));
 
     EXPECT_GE(out_str.capacity(), kReservedCapacity);
@@ -356,7 +359,8 @@ TEST(WriteJpegTest, ReusesPreallocatedOutputCapacityAndHandlesBufferGrowth) {
     const std::vector<uint8_t> noise = MakeHighEntropyNoise(kNoisySize, kNoisySize, 4U);
     std::string noisy_str;
     std::vector<uint8_t> noisy_vec;
-    ASSERT_TRUE(WriteJpeg(4U, kNoisySize, kNoisySize, noise.data(), &noisy_str, /*quality=*/100));
+    ASSERT_TRUE(
+            WriteJpeg(4U, kNoisySize, kNoisySize, noise.data(), &noisy_str, /*quality=*/100, 0));
     ASSERT_TRUE(WriteJpeg(4U, kNoisySize, kNoisySize, noise.data(), noisy_vec, /*quality=*/100));
     EXPECT_GT(noisy_str.size(), static_cast<size_t>(64U) * 1024U);
     EXPECT_EQ(noisy_str,
@@ -378,8 +382,9 @@ TEST(WriteJpegTest, ConcurrentThreadsEncodeIndependently) {
 
     std::string expected_rgb_fast;
     std::string expected_rgba_slow;
-    ASSERT_TRUE(WriteJpeg(3U, kWidth, kHeight, rgb.data(), &expected_rgb_fast, /*quality=*/80));
-    ASSERT_TRUE(WriteJpeg(4U, kWidth, kHeight, rgba.data(), &expected_rgba_slow, /*quality=*/98));
+    ASSERT_TRUE(WriteJpeg(3U, kWidth, kHeight, rgb.data(), &expected_rgb_fast, /*quality=*/80, 0));
+    ASSERT_TRUE(
+            WriteJpeg(4U, kWidth, kHeight, rgba.data(), &expected_rgba_slow, /*quality=*/98, 0));
 
     std::atomic<bool> start{false};
     std::atomic<int> failures{0};
@@ -396,12 +401,12 @@ TEST(WriteJpegTest, ConcurrentThreadsEncodeIndependently) {
             std::string out;
             for (int i = 0; i < kLoopsPerThread; ++i) {
                 if (((t + i) & 1) == 0) {
-                    if (!WriteJpeg(3U, kWidth, kHeight, rgb.data(), &out, /*quality=*/80) ||
+                    if (!WriteJpeg(3U, kWidth, kHeight, rgb.data(), &out, /*quality=*/80, 0) ||
                         out != expected_rgb_fast) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else {
-                    if (!WriteJpeg(4U, kWidth, kHeight, rgba.data(), &out, /*quality=*/98) ||
+                    if (!WriteJpeg(4U, kWidth, kHeight, rgba.data(), &out, /*quality=*/98, 0) ||
                         out != expected_rgba_slow) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -424,7 +429,7 @@ TEST(WriteJpegTest, Encodes1080pScreenshot) {
 
     const std::vector<uint8_t> frame = MakeSyntheticScreenshot(kWidth, kHeight, kChannels);
     std::string jpeg;
-    ASSERT_TRUE(WriteJpeg(kChannels, kWidth, kHeight, frame.data(), &jpeg, kDefaultJpegQuality));
+    ASSERT_TRUE(WriteJpeg(kChannels, kWidth, kHeight, frame.data(), &jpeg, kDefaultJpegQuality, 0));
 
     unsigned int decoded_w = 0;
     unsigned int decoded_h = 0;

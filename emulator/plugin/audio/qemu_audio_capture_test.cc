@@ -54,7 +54,7 @@ class QemuAudioCaptureTest : public ::testing::Test {
 };
 
 TEST_F(QemuAudioCaptureTest, StartAndStopLifecycle) {
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     EXPECT_EQ(capture.sample_rate_hz(), 48000U);
     EXPECT_EQ(capture.channels(), 2U);
@@ -72,7 +72,7 @@ TEST_F(QemuAudioCaptureTest, PushesSamplesToCallback) {
             [&captured_samples](const int16_t* pcm_data, size_t num_samples) {
                 captured_samples.insert(captured_samples.end(), pcm_data, pcm_data + num_samples);
             },
-            48000, 2);
+            48000, 2, nullptr);
 
     ASSERT_TRUE(capture.Start().ok());
 
@@ -92,7 +92,7 @@ TEST_F(QemuAudioCaptureTest, PushesSamplesToInProcessAudioSource) {
             [source](const int16_t* pcm_data, size_t num_samples) {
                 source->OnAudioData(pcm_data, num_samples);
             },
-            48000, 2);
+            48000, 2, nullptr);
     source->Start();
     ASSERT_TRUE(capture.Start().ok());
 
@@ -112,7 +112,7 @@ TEST_F(QemuAudioCaptureTest, PushesSamplesToInProcessAudioSource) {
 TEST_F(QemuAudioCaptureTest, HandlesBackendFailureGracefully) {
     test_set_fail_add_capture(1);
 
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     auto status = capture.Start();
     EXPECT_FALSE(status.ok());
@@ -121,7 +121,7 @@ TEST_F(QemuAudioCaptureTest, HandlesBackendFailureGracefully) {
 }
 
 TEST_F(QemuAudioCaptureTest, HandlesNotifyWithoutCrashing) {
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     ASSERT_TRUE(capture.Start().ok());
     test_simulate_qemu_notify(0);  // AUD_CNOTIFY_ENABLE
@@ -131,7 +131,7 @@ TEST_F(QemuAudioCaptureTest, HandlesNotifyWithoutCrashing) {
 }
 
 TEST_F(QemuAudioCaptureTest, IdempotentStartAndStop) {
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     EXPECT_TRUE(capture.Start().ok());
     EXPECT_TRUE(capture.Start().ok());
@@ -143,7 +143,7 @@ TEST_F(QemuAudioCaptureTest, IdempotentStartAndStop) {
 }
 
 TEST_F(QemuAudioCaptureTest, ConcurrentStartCallsOnlyActivateOnce) {
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     constexpr int kNumThreads = 10;
     std::vector<std::thread> threads;
@@ -178,7 +178,7 @@ TEST_F(QemuAudioCaptureTest, ConcurrentStartCallsOnlyActivateOnce) {
 }
 
 TEST_F(QemuAudioCaptureTest, ConcurrentStopCallsFromMultipleThreads) {
-    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2);
+    QemuAudioCapture capture([](const int16_t*, size_t) {}, 48000, 2, nullptr);
 
     ASSERT_TRUE(capture.Start().ok());
     EXPECT_TRUE(capture.IsRunning());
@@ -213,7 +213,7 @@ TEST_F(QemuAudioCaptureTest, ConcurrentStopWhileReceivingAudio) {
             [&samples_received](const int16_t*, size_t num_samples) {
                 samples_received.fetch_add(num_samples, std::memory_order_relaxed);
             },
-            48000, 2);
+            48000, 2, nullptr);
 
     ASSERT_TRUE(capture.Start().ok());
 

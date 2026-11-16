@@ -76,9 +76,9 @@ TEST_F(DispatcherSessionTest, RoutesPointerKeyAndTextWithItsSessionId) {
         InputEvent text;
         text.mutable_text()->set_text("hi 测试_🚀_é");
 
-        session.Dispatch(pointer);
-        session.Dispatch(key);
-        session.Dispatch(text);
+        session.Dispatch(pointer, nullptr);
+        session.Dispatch(key, nullptr);
+        session.Dispatch(text, nullptr);
     }
 
     EXPECT_THAT(dispatcher_->calls,
@@ -120,10 +120,10 @@ TEST_F(DispatcherSessionTest, UnsetEventIsInvalidArgument) {
 TEST_F(DispatcherSessionTest, RejectsWithoutACallback) {
     DispatcherSession session(dispatcher_, {});
 
-    session.Dispatch(InputEvent());
+    session.Dispatch(InputEvent(), nullptr);
     InputEvent axis;
     axis.mutable_axis();
-    session.Dispatch(axis);
+    session.Dispatch(axis, nullptr);
 
     EXPECT_THAT(dispatcher_->calls, IsEmpty());
 }
