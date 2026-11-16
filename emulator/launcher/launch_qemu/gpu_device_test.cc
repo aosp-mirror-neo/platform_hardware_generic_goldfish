@@ -94,8 +94,29 @@ TEST(GpuDeviceTest, EmitsVirtioGpuGfxstreamDevice) {
     EXPECT_OK(dev.initialize(emu.config()));
     log.StopCapturingLogs();
     const std::vector<std::string> params = dev.getQemuParameters(emu.config());
-    ASSERT_THAT(params, ElementsAre(Eq("-device"), HasSubstr("gfxstream-vulkan=on")));
+    ASSERT_THAT(params, ElementsAre(Eq("-device"), AllOf(HasSubstr("gfxstream-vulkan=on"),
+                                                         HasSubstr("wsi=surfaceless"))));
     EXPECT_THAT(params[1], StartsWith("virtio-gpu-gfxstream,"));
+}
+
+TEST(GpuDeviceTest, NoWindowUsesSurfacelessWsi) {
+    base::TestSystem sys("");
+    AndroidOptions opts{};
+    opts.no_window = true;
+    FakeEmulator emu(opts);
+    HardwareConfig hw;
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 2400;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ElementsAre(Eq("-device"),
+                            AllOf(StartsWith("virtio-gpu-gfxstream,"), HasSubstr("wsi=surfaceless"),
+                                  Not(HasSubstr("wsi=headless")))));
 }
 
 TEST(GpuDeviceTest, EscapesCommasInSnapshotDirectoryAndRendererFeatures) {

@@ -357,9 +357,12 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
         params.push_back("edid=off");
         params.push_back("max_outputs=2");
     }
-    if (opts.no_window) {
-        params.push_back("wsi=headless");
-    }
+    // Explicitly pass wsi=surfaceless (including under -no-window) rather than
+    // relying on device defaults or wsi=headless so on-demand host consumers
+    // (gRPC screenshots, screen recording, WebRTC) always receive scanouts;
+    // dynamic QemuDisplay listeners skip RESOURCE_FLUSH readbacks when no
+    // consumer is active.
+    params.push_back("wsi=surfaceless");
 
     params.push_back(absl::StrCat("id=", id()));
     params.push_back("hostmem=4096M");

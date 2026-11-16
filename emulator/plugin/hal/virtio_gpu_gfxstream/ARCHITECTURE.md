@@ -13,7 +13,7 @@
 | `gfxstream_backend_load` | `:gfxstream_backend_loader` (private) | `gfxstream_backend_loader.h` | Opens `libgfxstream_backend` via GLib `GModule` (`G_MODULE_BIND_LOCAL`, thread-safe via `g_once_init_enter` / `g_once_init_leave`) and resolves the `stream_renderer_*` function table; called from `gfxstream_init()`. |
 
 The launcher (`//emulator/launcher/launch_qemu:gpu_device`) instantiates it as
-`-device virtio-gpu-gfxstream,id=...,hostmem=4096M,gfxstream-vulkan=on[,x-gfxstream-gles=on],x-gfxstream-composer=on,renderer_features=...,snapshot_directory=...,xres=...,yres=...[,wsi=headless][,edid=off,max_outputs=2]`.
+`-device virtio-gpu-gfxstream,wsi=surfaceless,id=...,hostmem=4096M,gfxstream-vulkan=on[,x-gfxstream-gles=on],x-gfxstream-composer=on,renderer_features=...,snapshot_directory=...,xres=...,yres=...[,edid=off,max_outputs=2]`.
 QEMU's `system/qdev-monitor.c` aliases `virtio-gpu-gfxstream` to the `-pci` / `-device` type for the bus in use.
 
 ### Properties
