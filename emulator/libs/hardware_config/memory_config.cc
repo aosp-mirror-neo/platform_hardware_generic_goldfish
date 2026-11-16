@@ -228,7 +228,7 @@ int AndroidHwConfigGetMinVmHeapSize(const HardwareConfig& config, int api_level)
 }  // namespace
 
 absl::StatusOr<int> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw, int api_level,
-                                                      std::optional<DeviceType> device_type) {
+                                                      DeviceType device_type) {
     if (api_level < 21) {
         return absl::InvalidArgumentError(absl::StrCat(
                 "We do not support api level < 21. Current API level is: ", api_level));
@@ -254,20 +254,29 @@ absl::StatusOr<int> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw, 
         min_ram = std::max(min_ram, 4096);
     }
 
-    if (device_type.has_value()) {
-        if (device_type.value() == DeviceType::kTv) {
-            min_ram = std::max(min_ram, 1024);
-        } else if (device_type.value() == DeviceType::kXr) {
-            min_ram = std::max(min_ram, 4096);
-        } else if (device_type.value() == DeviceType::kWear) {
-            min_ram = std::min(min_ram, 2048);
-        }
+    switch (device_type) {
+    case DeviceType::kTv:
+        min_ram = std::max(min_ram, 1024);
+        break;
+    case DeviceType::kXr:
+        min_ram = std::max(min_ram, 4096);
+        break;
+    case DeviceType::kWear:
+        min_ram = std::min(min_ram, 2048);
+        break;
+    case DeviceType::kPhone:
+    case DeviceType::kAndroidAuto:
+    case DeviceType::kDesktop:
+    case DeviceType::kGlasses:
+    case DeviceType::kUnknown:
+        break;
     }
 
     return min_ram;
 }
 
-absl::Status MemoryConfig::FinalizeRamAndHeapSize(HardwareConfig& hw, int api_level) {
+absl::Status MemoryConfig::FinalizeRamAndHeapSize(HardwareConfig& hw, int api_level,
+                                                  DeviceType device_type) {
     int ram_size = hw.hw_ramSize;
     if (ram_size <= 0) {
         LOG(WARNING) << "RAM size not specified in AVD, defaulting to 2GiB";
@@ -276,7 +285,7 @@ absl::Status MemoryConfig::FinalizeRamAndHeapSize(HardwareConfig& hw, int api_le
     auto memory_size_mi_b = static_cast<uint64_t>(ram_size);
 
     // enforce CDD minimums
-    ASSIGN_OR_RETURN(int min_ram, CalculateMinimumRam(hw, api_level));
+    ASSIGN_OR_RETURN(int min_ram, CalculateMinimumRam(hw, api_level, device_type));
 
     if (std::cmp_less(memory_size_mi_b, min_ram)) {
         LOG(INFO) << "Enforcing minimum RAM requirement; "

@@ -315,16 +315,57 @@ bool ShouldPreserveOnWipeData(const fs::path& filename) {
     return IsAvdSessionLockFile(filename) || filename == CORE_CONFIG_INI || filename == kSdCardImg;
 }
 
+DeviceType ResolveDeviceType(const BuildProp& build_prop, const IniFile& config_ini) {
+    using namespace std::literals;
+    constexpr auto kFlavorMap = std::array{
+        std::pair{"phone"sv, DeviceType::kPhone},     std::pair{"atv"sv, DeviceType::kTv},
+        std::pair{"wear"sv, DeviceType::kWear},       std::pair{"aw"sv, DeviceType::kWear},
+        std::pair{"car"sv, DeviceType::kAndroidAuto}, std::pair{"pc"sv, DeviceType::kDesktop},
+        std::pair{"desktop"sv, DeviceType::kDesktop}, std::pair{"xr"sv, DeviceType::kXr},
+        std::pair{"glasses"sv, DeviceType::kGlasses}};
+
+    const std::string product_name = build_prop.ProductName();
+    const std::string flavor = build_prop.Flavor();
+    for (const auto& [key, val] : kFlavorMap) {
+        if (product_name.contains(key) || flavor.contains(key)) {
+            return val;
+        }
+    }
+
+    constexpr auto kTagIdMap = std::array{
+        std::pair{"tv"sv, DeviceType::kTv},
+        std::pair{"wear"sv, DeviceType::kWear},
+        std::pair{"automotive"sv, DeviceType::kAndroidAuto},
+        std::pair{"desktop"sv, DeviceType::kDesktop},
+        std::pair{"chromeos"sv, DeviceType::kDesktop},
+        std::pair{"xr"sv, DeviceType::kXr},
+        std::pair{"glasses"sv, DeviceType::kGlasses},
+        std::pair{"google_apis"sv, DeviceType::kPhone},
+        std::pair{"google_atd"sv, DeviceType::kPhone},
+        std::pair{"aosp_atd"sv, DeviceType::kPhone},
+        std::pair{"default"sv, DeviceType::kPhone},
+    };
+
+    const std::string tag_id = config_ini.GetString("tag.id", "");
+    for (const auto& [key, val] : kTagIdMap) {
+        if (tag_id.contains(key)) {
+            return val;
+        }
+    }
+    return DeviceType::kUnknown;
+}
+
 }  // namespace
 
 class FileBackedAvd : public Avd {
   public:
-    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch,
+    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch, DeviceType device_type,
                   SystemImagePaths system_image_paths, IniFile config_ini, BuildProp build,
                   HardwareConfig hw_cfg, fs::path content_path)
             : name_(std::move(name))
             , id_(std::move(id))
             , arch_(arch)
+            , device_type_(device_type)
             , system_image_paths_(std::move(system_image_paths))
             , config_ini_(std::move(config_ini))
             , build_ini_(std::move(build))
@@ -506,45 +547,7 @@ class FileBackedAvd : public Avd {
         return absl::OkStatus();
     }
 
-    DeviceType GetDeviceType() const override {
-        using namespace std::literals;
-        constexpr auto kFlavorMap = std::array{
-            std::pair{"phone"sv, DeviceType::kPhone},     std::pair{"atv"sv, DeviceType::kTv},
-            std::pair{"wear"sv, DeviceType::kWear},       std::pair{"aw"sv, DeviceType::kWear},
-            std::pair{"car"sv, DeviceType::kAndroidAuto}, std::pair{"pc"sv, DeviceType::kDesktop},
-            std::pair{"desktop"sv, DeviceType::kDesktop}, std::pair{"xr"sv, DeviceType::kXr},
-            std::pair{"glasses"sv, DeviceType::kGlasses}};
-
-        auto product_name = BuildProductName();
-        auto flavor = BuildFlavor();
-        for (const auto& [key, val] : kFlavorMap) {
-            if (product_name.contains(key) || flavor.contains(key)) {
-                return val;
-            }
-        }
-
-        constexpr auto kTagIdMap = std::array{
-            std::pair{"tv"sv, DeviceType::kTv},
-            std::pair{"wear"sv, DeviceType::kWear},
-            std::pair{"automotive"sv, DeviceType::kAndroidAuto},
-            std::pair{"desktop"sv, DeviceType::kDesktop},
-            std::pair{"chromeos"sv, DeviceType::kDesktop},
-            std::pair{"xr"sv, DeviceType::kXr},
-            std::pair{"glasses"sv, DeviceType::kGlasses},
-            std::pair{"google_apis"sv, DeviceType::kPhone},
-            std::pair{"google_atd"sv, DeviceType::kPhone},
-            std::pair{"aosp_atd"sv, DeviceType::kPhone},
-            std::pair{"default"sv, DeviceType::kPhone},
-        };
-
-        auto tag_id = config_ini_.GetString("tag.id", "");
-        for (const auto& [key, val] : kTagIdMap) {
-            if (tag_id.contains(key)) {
-                return val;
-            }
-        }
-        return DeviceType::kUnknown;
-    }
+    DeviceType GetDeviceType() const override { return device_type_; }
 
     std::vector<Avd::SnapshotInfo> ListSnapshots(ImageInspector inspector) const override {
         std::vector<Avd::SnapshotInfo> result;
@@ -680,6 +683,7 @@ class FileBackedAvd : public Avd {
     std::string name_;  // AVD config name (`-avd <name>` / `<name>.ini`), returned by `avd name`.
     std::string id_;    // Per-launch instance ID (`-id <id>`, or `name_`), returned by `avd id`.
     CpuArchitecture arch_;
+    DeviceType device_type_;
 
     SystemImagePaths system_image_paths_;
     IniFile config_ini_;
@@ -1112,11 +1116,13 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
     hw_cfg.avd_id = id;
 
     hw_cfg.ApplyDefaults(user_paths.sdk_directory, user_paths.avd_directory);
-    RETURN_IF_ERROR(MemoryConfig::FinalizeRamAndHeapSize(hw_cfg, build_wrapper.ApiLevel()));
+    const DeviceType device_type = ResolveDeviceType(build_wrapper, config_ini);
+    RETURN_IF_ERROR(
+            MemoryConfig::FinalizeRamAndHeapSize(hw_cfg, build_wrapper.ApiLevel(), device_type));
 
-    return std::make_unique<FileBackedAvd>(name, id, arch, std::move(system_image_paths),
-                                           std::move(config_ini), std::move(build_wrapper),
-                                           std::move(hw_cfg), std::move(content_path));
+    return std::make_unique<FileBackedAvd>(
+            name, id, arch, device_type, std::move(system_image_paths), std::move(config_ini),
+            std::move(build_wrapper), std::move(hw_cfg), std::move(content_path));
 }
 
 // static

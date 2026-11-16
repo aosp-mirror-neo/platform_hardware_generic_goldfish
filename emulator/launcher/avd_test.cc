@@ -1247,4 +1247,26 @@ TEST_F(AvdTest, BuildType) {
     }
 }
 
+TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
+    fs::path wear_dir = CreateTestAvd("wear_api37_avd", "android-37", 37);
+    WriteToFile(wear_dir / "config.ini",
+                "target=android-37\nimage.sysdir.1=sysimg\n"
+                "tag.id=android-wear\nhw.ramSize=1536\n"
+                "hw.lcd.width=454\nhw.lcd.height=454\nhw.lcd.density=320\n");
+
+    ASSERT_OK_AND_ASSIGN(auto wear_avd, LoadAvd("wear_api37_avd"));
+    EXPECT_EQ(wear_avd->GetDeviceType(), DeviceType::kWear);
+    EXPECT_EQ(wear_avd->Hw().hw_ramSize, 2048);
+
+    fs::path phone_dir = CreateTestAvd("phone_api37_avd", "android-37", 37);
+    WriteToFile(phone_dir / "config.ini",
+                "target=android-37\nimage.sysdir.1=sysimg\n"
+                "tag.id=google_apis\nhw.ramSize=1536\n"
+                "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n");
+
+    ASSERT_OK_AND_ASSIGN(auto phone_avd, LoadAvd("phone_api37_avd"));
+    EXPECT_EQ(phone_avd->GetDeviceType(), DeviceType::kPhone);
+    EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096);
+}
+
 }  // namespace android::goldfish::avd

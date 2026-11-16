@@ -14,7 +14,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -30,27 +29,28 @@ namespace android::goldfish {
 class MemoryConfig {
   public:
     /**
-     * @brief Calculates the finalized RAM and VM heap size based on hardware config and API level.
-     * Updates the provided HardwareConfig with the final values.
+     * @brief Calculates the finalized RAM and VM heap size based on hardware config, API level,
+     * and device type. Updates the provided HardwareConfig with the final values.
      *
      * @param hw The hardware configuration to update.
      * @param api_level The API level of the AVD.
+     * @param device_type The device type of the AVD.
      * @return absl::Status indicating success or failure.
      */
-    static absl::Status FinalizeRamAndHeapSize(HardwareConfig& hw, int api_level);
+    static absl::Status FinalizeRamAndHeapSize(HardwareConfig& hw, int api_level,
+                                               DeviceType device_type);
 
     /**
      * @brief Calculates the minimum RAM size based on hardware config, API level, and device type.
      *
      * @param hw The hardware configuration.
      * @param api_level The API level of the AVD.
-     * @param device_type The optional device type of the AVD.
+     * @param device_type The device type of the AVD.
      * @return The minimum RAM size in megabytes, or an error status if the API level is
      * unsupported.
      */
-    static absl::StatusOr<int> CalculateMinimumRam(
-            const HardwareConfig& hw, int api_level,
-            std::optional<DeviceType> device_type = std::nullopt);
+    static absl::StatusOr<int> CalculateMinimumRam(const HardwareConfig& hw, int api_level,
+                                                   DeviceType device_type);
 };
 
 }  // namespace android::goldfish
