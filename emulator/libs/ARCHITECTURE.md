@@ -38,7 +38,7 @@
 | **file_system_watcher** | Cross-platform directory monitoring and filesystem notifications. | [Architecture](file_system_watcher/ARCHITECTURE.md) |
 | **proto_data_store** | Atomic, fixed-size circular storage for Protobuf messages. | [Architecture](proto_data_store/ARCHITECTURE.md) |
 | **archive** | Serialization (`IReader`/`IWriter`) with VarInt encoding. | [Architecture](archive/ARCHITECTURE.md) |
-| **parsing** | String splitting, key-value parsing, and type-safe argument streams (`ArgStream`). | [Architecture](parsing/ARCHITECTURE.md) |
+| **parsing** | String splitting, key-value parsing, UTF-8/UTF-16 conversion, and type-safe argument streams (`ArgStream`). | [Architecture](parsing/ARCHITECTURE.md) |
 | **UniqueIdAllocator** | ID generation and recycling. | [Architecture](UniqueIdAllocator/ARCHITECTURE.md) |
 | **fsimage** | Utilities for creating and resizing ext4 and exFAT filesystem images. | [Architecture](fsimage/ARCHITECTURE.md) |
 | **storage** | Byte capacity value type (`StorageCapacity`) and binary unit literals. | [Architecture](storage/ARCHITECTURE.md) |

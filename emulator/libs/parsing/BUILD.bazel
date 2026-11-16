@@ -1,3 +1,4 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -128,4 +129,45 @@ cc_test(
         ":utf8_iterator",
         "//emulator/libs/test:googletest_main",
     ],
+)
+
+cc_library(
+    name = "utf16",
+    srcs = [
+        "utf16.cc",
+    ],
+    hdrs = [
+        "include/goldfish/parsing/utf16.h",
+    ],
+    includes = ["include"],
+    visibility = [
+        "//visibility:public",
+    ],
+    deps = [
+        ":utf8_iterator",
+        "@utf8proc",
+    ],
+)
+
+cc_test(
+    name = "utf16_unittests",
+    size = "small",
+    srcs = [
+        "utf16_test.cc",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":utf16",
+        ":utf8_iterator",
+        "//emulator/libs/test:googletest_main",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":utf16",
+        ":utf16_unittests",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
 )
