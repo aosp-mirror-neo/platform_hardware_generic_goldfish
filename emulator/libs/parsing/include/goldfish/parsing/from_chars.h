@@ -19,6 +19,8 @@
 #include <optional>
 #include <string_view>
 
+#include "absl/strings/charconv.h"
+
 namespace goldfish::parsing {
 
 template <class T>
@@ -28,8 +30,9 @@ std::optional<T> FromChars(const std::string_view str, const int base = 10) {
     }
 
     T value;
-    const auto [ptr, ec] = std::from_chars(&*str.begin(), &*str.end(), value, base);
-    if ((ec == std::errc()) && (ptr == &*str.end())) {
+    const char* const end = str.data() + str.size();
+    const auto [ptr, ec] = std::from_chars(str.data(), end, value, base);
+    if ((ec == std::errc()) && (ptr == end)) {
         return value;
     }
     return std::nullopt;
@@ -42,8 +45,9 @@ std::optional<T> FromCharsF(const std::string_view str) {
     }
 
     T value;
-    const auto [ptr, ec] = std::from_chars(&*str.begin(), &*str.end(), value);
-    if ((ec == std::errc()) && (ptr == &*str.end())) {
+    const char* const end = str.data() + str.size();
+    const auto [ptr, ec] = absl::from_chars(str.data(), end, value);
+    if ((ec == std::errc()) && (ptr == end)) {
         return value;
     }
     return std::nullopt;

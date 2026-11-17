@@ -34,6 +34,7 @@ cc_test(
     size = "small",
     srcs = [
         "arg_stream_test.cc",
+        "from_chars_test.cc",
         "get_key_value_str_test.cc",
         "parameter_binder_test.cc",
         "split2_test.cc",
