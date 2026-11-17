@@ -150,10 +150,14 @@ struct ModemSimulatorServiceImpl : public ModemSimulatorService {
 
 void CopyIfMissing(const fs::path& modem_avd_dir, const char* dst_filename,
                    const fs::path& src_path) {
-    using android::base::file::copy_if_missing;
+    const fs::path dst_path = modem_avd_dir / dst_filename;
+    if (android::base::file::exists(dst_path)) {
+        return;
+    }
 
-    const absl::Status status = copy_if_missing(modem_avd_dir / dst_filename, src_path);
-    if (!status.ok()) {
+    if (const absl::Status status =
+                android::base::file::cp_file(src_path, dst_path, /*overwrite=*/false);
+        !status.ok()) {
         LOG(WARNING) << "Could not copy '" << dst_filename << "': " << status;
     }
 }

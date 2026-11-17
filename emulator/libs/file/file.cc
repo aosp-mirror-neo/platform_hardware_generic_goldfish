@@ -409,18 +409,5 @@ absl::StatusOr<std::string> read_whole_file(const fs::path& path, bool binary) n
     return data;
 }
 
-absl::Status copy_if_missing(const fs::path& dst, const fs::path& src) {
-    if (fs::exists(dst)) {
-        return absl::OkStatus();
-    }
-
-    std::error_code ec;
-    if (!fs::copy_file(src, dst, ec)) {
-        return absl::InternalError(ec.message());
-    }
-
-    return absl::OkStatus();
-}
-
 // NOLINTEND
 }  // namespace android::base::file

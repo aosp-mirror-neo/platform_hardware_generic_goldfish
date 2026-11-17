@@ -294,8 +294,8 @@ TEST(File, scanDirEntriesAndScanDirBestEffortVsStrictPermissions) {
 }
 #endif
 
-TEST(File, copyIfMissing) {
-    const android::base::TestTempDir tmpdir("CopyIfMissing");
+TEST(File, cpFile) {
+    const android::base::TestTempDir tmpdir("CpFile");
     const fs::path existing = tmpdir.Path() / "existing";
     const fs::path missing = tmpdir.Path() / "missing";
     const fs::path src = tmpdir.Path() / "src";
@@ -311,23 +311,15 @@ TEST(File, copyIfMissing) {
         f << "src";
     }
 
-    EXPECT_THAT(file::copy_if_missing(existing, src), absl_testing::IsOk());
-    {
-        std::ifstream f(existing);
-        ASSERT_TRUE(f);
-        std::string contents;
-        f >> contents;
-        EXPECT_EQ(contents, "existing");
-    }
+    EXPECT_THAT(file::cp_file(src, missing, /*overwrite=*/false), absl_testing::IsOk());
+    EXPECT_THAT(file::read_whole_file(missing, false), absl_testing::IsOkAndHolds("src"));
 
-    EXPECT_THAT(file::copy_if_missing(missing, src), absl_testing::IsOk());
-    {
-        std::ifstream f(missing);
-        ASSERT_TRUE(f);
-        std::string contents;
-        f >> contents;
-        EXPECT_EQ(contents, "src");
-    }
+    EXPECT_THAT(file::cp_file(src, existing, /*overwrite=*/false),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(file::read_whole_file(existing, false), absl_testing::IsOkAndHolds("existing"));
+
+    EXPECT_THAT(file::cp_file(src, existing, /*overwrite=*/true), absl_testing::IsOk());
+    EXPECT_THAT(file::read_whole_file(existing, false), absl_testing::IsOkAndHolds("src"));
 }
 
 TEST(File, mvFileOverwritesExisting) {
