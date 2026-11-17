@@ -33,6 +33,7 @@ cc_library(
         "vm_service.h",
     ],
     deps = [
+        "//emulator/crashreport:crash_reporter",
         "//emulator/libs/async:async_api",
         "//emulator/libs/cpu",
         "//emulator/libs/display_pipeline:core",

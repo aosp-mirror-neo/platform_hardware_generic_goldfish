@@ -18,10 +18,23 @@
 #include <string>
 #include <utility>
 
+#include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/strings/match.h"
 
+// Prevent mini_chromium's base/logging.h and base/check*.h (transitively
+// included by Crashpad headers) from redefining Abseil's LOG/VLOG/CHECK macros,
+// while preserving DCHECK_IS_ON() for Crashpad's InitializationStateDcheck ABI.
+#define MINI_CHROMIUM_BASE_LOGGING_H_   // NOLINT(readability-identifier-naming)
+#define MINI_CHROMIUM_BASE_CHECK_H_     // NOLINT(readability-identifier-naming)
+#define MINI_CHROMIUM_BASE_CHECK_OP_H_  // NOLINT(readability-identifier-naming)
+#if defined(NDEBUG)
+#define DCHECK_IS_ON() 0
+#else
+#define DCHECK_IS_ON() 1
+#endif
+
 #include "android/crashreport/minidump_scrubber.h"
-#include "base/logging.h"
 #include "base/strings/stringprintf.h"
 #include "client/crash_report_database.h"
 #include "handler/minidump_to_upload_parameters.h"

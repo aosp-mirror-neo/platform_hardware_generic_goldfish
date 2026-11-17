@@ -79,6 +79,7 @@ cc_library(
         "@aemu//protos/services/emulator-controller:emulator_controller_cc_grpc",
         "@aemu//protos/services/incubating/recording:screen_recording_service_cc_grpc",
         "@aemu//protos/services/snapshot:snapshot_service_cc_grpc",
+        "@aemu//protos/services_v2:hypervisor_service_cc_grpc",
     ],
 )
 
@@ -245,6 +246,7 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "@aemu//protos/services/emulator-controller:emulator_controller_cc_grpc",
         "@aemu//protos/services/snapshot:snapshot_service_cc_grpc",
+        "@aemu//protos/services_v2:hypervisor_service_cc_grpc",
     ],
 )
 

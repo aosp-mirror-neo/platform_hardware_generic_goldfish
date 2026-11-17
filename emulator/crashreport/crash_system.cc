@@ -26,15 +26,28 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+
+// Prevent mini_chromium's base/logging.h and base/check*.h (transitively
+// included by Crashpad headers) from redefining Abseil's LOG/VLOG/CHECK macros,
+// while preserving DCHECK_IS_ON() for Crashpad's InitializationStateDcheck ABI.
+#define MINI_CHROMIUM_BASE_LOGGING_H_   // NOLINT(readability-identifier-naming)
+#define MINI_CHROMIUM_BASE_CHECK_H_     // NOLINT(readability-identifier-naming)
+#define MINI_CHROMIUM_BASE_CHECK_OP_H_  // NOLINT(readability-identifier-naming)
+#if defined(NDEBUG)
+#define DCHECK_IS_ON() 0
+#else
+#define DCHECK_IS_ON() 1
+#endif
 
 #include "android/base/system.h"
 #include "android/crashreport/crash_uploader.h"
 #include "android/process/process.h"
 #include "base/files/file_path.h"
-#include "base/logging.h"
 #include "client/crash_report_database.h"
 #include "client/crashpad_client.h"
 #include "client/crashpad_info.h"
@@ -110,9 +123,8 @@ class CrashSystemImpl : public CrashSystem {
                     "Crash handler not found. Pass CrashSystem::Config::handler_path or set ",
                     kCrashpadHandlerEnvVar, " to the crashpad_handler executable."));
         }
-        const fs::path raw_database_dir = config.database_directory.empty()
-                                                  ? DatabaseDirectory()
-                                                  : config.database_directory;
+        const fs::path raw_database_dir =
+                config.database_directory.empty() ? DatabaseDirectory() : config.database_directory;
         auto database_path = EnsureDatabaseDirectory(raw_database_dir);
         if (!database_path.ok()) {
             return database_path.status();
@@ -130,7 +142,7 @@ class CrashSystemImpl : public CrashSystem {
             annotations.emplace(std::string(kAnnotationSessionId), config.session_id);
         }
 
-        VLOG(1) << "Starting crashpad-handler: " << config.handler_path;
+        VLOG(1) << "Starting crashpad-handler: " << config.handler_path.string();
         auto file_path = ::base::FilePath(database_path_.native());
         std::vector<std::string> args = {"--no-rate-limit"};
 #ifdef __APPLE__
@@ -157,7 +169,7 @@ class CrashSystemImpl : public CrashSystem {
             database_->GetSettings()->SetUploadsEnabled(false);
         }
 
-        VLOG(1) << "Using database: " << database_path_;
+        VLOG(1) << "Using database: " << database_path_.string();
         // StartHandler() and CrashReportDatabase::Initialize() do not say why they failed.
         if (!active) {
             return absl::UnknownError(absl::StrCat(
@@ -184,12 +196,11 @@ class CrashSystemImpl : public CrashSystem {
         CrashReportDatabase* db = database_.get();
         std::unique_ptr<CrashReportDatabase> transient_db;
         if (db == nullptr) {
-            const fs::path target_dir =
-                    !database_path_.empty()
-                            ? database_path_
-                            : (!configured_database_directory_.empty()
-                                       ? configured_database_directory_
-                                       : DatabaseDirectory());
+            const fs::path target_dir = !database_path_.empty()
+                                                ? database_path_
+                                                : (!configured_database_directory_.empty()
+                                                           ? configured_database_directory_
+                                                           : DatabaseDirectory());
             auto db_dir = android::base::file::make_absolute(target_dir);
             if (!db_dir.ok() || !android::base::file::is_dir(*db_dir)) {
                 return {};
@@ -391,16 +402,16 @@ absl::StatusOr<fs::path> CrashSystem::EnsureDatabaseDirectory(const fs::path& da
         return *std::move(absolute_path);
     }
     if (!created.ok()) {
-        return absl::Status(created.code(),
-                            absl::StrCat("Cannot create crash report database directory '",
-                                         absolute_path->string(), "': ", created.message(),
-                                         ". Set ", kCrashDatabaseEnvVar,
-                                         " to a writable directory."));
+        return absl::Status(
+                created.code(),
+                absl::StrCat("Cannot create crash report database directory '",
+                             absolute_path->string(), "': ", created.message(), ". Set ",
+                             kCrashDatabaseEnvVar, " to a writable directory."));
     }
     return absl::FailedPreconditionError(
             absl::StrCat("Crash report database path '", absolute_path->string(),
-                         "' exists but is not a directory. Remove it or set ",
-                         kCrashDatabaseEnvVar, " to a directory."));
+                         "' exists but is not a directory. Remove it or set ", kCrashDatabaseEnvVar,
+                         " to a directory."));
 }
 
 absl::StatusOr<absl::flat_hash_map<std::string, std::string>> CrashSystem::ReadMinidumpAnnotations(

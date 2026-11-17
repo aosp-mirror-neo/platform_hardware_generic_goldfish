@@ -26,12 +26,14 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
+#include "hypervisor_service.grpc.pb.h"
 #include "line_command_handler.h"
 #include "screen_recording_service.grpc.pb.h"
 #include "snapshot_service.grpc.pb.h"
@@ -77,12 +79,20 @@ struct ConsoleContext : public LineCommandHandler::Context {
 
     static constexpr std::chrono::milliseconds kDefaultGrpcDeadline =
             std::chrono::milliseconds(500);
+    static constexpr std::chrono::milliseconds kCrashDispatchDelay = std::chrono::milliseconds(50);
 
     virtual absl::StatusOr<
             std::unique_ptr<android::emulation::control::SnapshotService::StubInterface>>
     SnapshotStub() {
         ASSIGN_OR_RETURN(auto client, Client());
         return client->Stub<android::emulation::control::SnapshotService>();
+    }
+
+    virtual absl::StatusOr<
+            std::unique_ptr<android::emulation::v2::HypervisorService::StubInterface>>
+    HypervisorStub() {
+        ASSIGN_OR_RETURN(auto client, Client());
+        return client->Stub<android::emulation::v2::HypervisorService>();
     }
 
     absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext() {
@@ -102,19 +112,62 @@ struct ConsoleContext : public LineCommandHandler::Context {
     virtual absl::StatusOr<DiscoveredEmulator> DiscoverEmulatorWithProperties(
             const absl::flat_hash_map<std::string, std::string>& props);
 
-    // Triggers an immediate termination of the emulator instance. Note that
-    // TERMINATE force-kills the process without generating a Crashpad minidump.
-    virtual void TriggerCrash() {
-        if (auto stub = EmulatorControllerStub(); stub.ok()) {
-            std::thread([stub = *std::move(stub)]() mutable {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                auto context = std::make_unique<grpc::ClientContext>();
-                android::emulation::control::VmRunState request;
-                request.set_state(android::emulation::control::VmRunState::TERMINATE);
-                google::protobuf::Empty response;
-                (void)stub->setVmState(context.get(), request, &response);
-            }).detach();
+    static void SendCrashRequest(
+            android::emulation::v2::HypervisorService::StubInterface* hypervisor,
+            grpc::ClientContext* hypervisor_context,
+            android::emulation::control::EmulatorController::StubInterface* controller,
+            grpc::ClientContext* controller_context) {
+        if (hypervisor != nullptr && hypervisor_context != nullptr) {
+            android::emulation::v2::StopVmRequest request;
+            request.set_mode(android::emulation::v2::StopVmRequest::CRASH);
+            request.set_reason("Crash requested via telnet console");
+            android::emulation::v2::VmState response;
+            const grpc::Status status = hypervisor->StopVm(hypervisor_context, request, &response);
+            if (status.ok() || status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+                return;
+            }
         }
+        if (controller != nullptr && controller_context != nullptr) {
+            android::emulation::control::VmRunState request;
+            request.set_state(android::emulation::control::VmRunState::INTERNAL_ERROR);
+            google::protobuf::Empty response;
+            (void)controller->setVmState(controller_context, request, &response);
+        }
+    }
+
+    // Triggers an immediate crash of the emulator instance via Crashpad so a
+    // minidump is generated.
+    virtual void TriggerCrash() {
+        auto hypervisor_stub = HypervisorStub();
+        auto controller_stub = EmulatorControllerStub();
+        if (!hypervisor_stub.ok() && !controller_stub.ok()) {
+            return;
+        }
+        const auto deadline =
+                std::chrono::system_clock::now() + kCrashDispatchDelay + kDefaultGrpcDeadline;
+        absl::StatusOr<std::unique_ptr<grpc::ClientContext>> hypervisor_ctx =
+                absl::UnavailableError("Hypervisor stub unavailable");
+        if (hypervisor_stub.ok()) {
+            hypervisor_ctx = NewContext(deadline);
+        }
+        absl::StatusOr<std::unique_ptr<grpc::ClientContext>> controller_ctx =
+                absl::UnavailableError("EmulatorController stub unavailable");
+        if (controller_stub.ok()) {
+            controller_ctx = NewContext(deadline);
+        }
+        if (!hypervisor_ctx.ok() && !controller_ctx.ok()) {
+            return;
+        }
+        std::thread([hypervisor = hypervisor_stub.ok() ? *std::move(hypervisor_stub) : nullptr,
+                     hypervisor_context =
+                             hypervisor_ctx.ok() ? *std::move(hypervisor_ctx) : nullptr,
+                     controller = controller_stub.ok() ? *std::move(controller_stub) : nullptr,
+                     controller_context =
+                             controller_ctx.ok() ? *std::move(controller_ctx) : nullptr]() mutable {
+            std::this_thread::sleep_for(kCrashDispatchDelay);
+            SendCrashRequest(hypervisor.get(), hypervisor_context.get(), controller.get(),
+                             controller_context.get());
+        }).detach();
     }
 
   private:

@@ -37,6 +37,8 @@
 #include "goldfish/file/file.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "hypervisor_service.grpc.pb.h"
+#include "hypervisor_service_mock.grpc.pb.h"
 #include "snapshot_service.grpc.pb.h"
 #include "snapshot_service_mock.grpc.pb.h"
 #include "telnet_auth.h"
@@ -566,6 +568,49 @@ TEST_F(LegacyConsoleBridgeTest, CrashOnExitSucceedsAndTriggersCrash) {
     ASSERT_TRUE(result.ok()) << result.status().message();
     EXPECT_EQ(*result, "crashing emulator on exit, bye bye");
     EXPECT_TRUE(ctx->crash_triggered);
+}
+
+TEST_F(LegacyConsoleBridgeTest, SendCrashRequestUsesHypervisorStopVmCrash) {
+    android::emulation::v2::MockHypervisorServiceStub mock_hypervisor;
+    android::emulation::control::MockEmulatorControllerStub mock_controller;
+    grpc::ClientContext hypervisor_context;
+    grpc::ClientContext controller_context;
+
+    EXPECT_CALL(mock_hypervisor, StopVm(&hypervisor_context, _, _))
+            .WillOnce([](grpc::ClientContext*, const android::emulation::v2::StopVmRequest& request,
+                         android::emulation::v2::VmState*) {
+                EXPECT_EQ(request.mode(), android::emulation::v2::StopVmRequest::CRASH);
+                EXPECT_EQ(request.reason(), "Crash requested via telnet console");
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Transport closed on crash");
+            });
+    EXPECT_CALL(mock_controller, setVmState(_, _, _)).Times(0);
+
+    ConsoleContext::SendCrashRequest(&mock_hypervisor, &hypervisor_context, &mock_controller,
+                                     &controller_context);
+}
+
+TEST_F(LegacyConsoleBridgeTest, SendCrashRequestFallsBackToSetVmStateInternalError) {
+    android::emulation::v2::MockHypervisorServiceStub mock_hypervisor;
+    android::emulation::control::MockEmulatorControllerStub mock_controller;
+    grpc::ClientContext hypervisor_context;
+    grpc::ClientContext controller_context;
+
+    EXPECT_CALL(mock_hypervisor, StopVm(&hypervisor_context, _, _))
+            .WillOnce([](grpc::ClientContext*, const android::emulation::v2::StopVmRequest& request,
+                         android::emulation::v2::VmState*) {
+                EXPECT_EQ(request.mode(), android::emulation::v2::StopVmRequest::CRASH);
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "Denied");
+            });
+    EXPECT_CALL(mock_controller, setVmState(&controller_context, _, _))
+            .WillOnce([](grpc::ClientContext*,
+                         const android::emulation::control::VmRunState& request,
+                         google::protobuf::Empty*) {
+                EXPECT_EQ(request.state(), android::emulation::control::VmRunState::INTERNAL_ERROR);
+                return grpc::Status::OK;
+            });
+
+    ConsoleContext::SendCrashRequest(&mock_hypervisor, &hypervisor_context, &mock_controller,
+                                     &controller_context);
 }
 
 TEST_F(LegacyConsoleBridgeTest, DebugReturnsWarningForTags) {

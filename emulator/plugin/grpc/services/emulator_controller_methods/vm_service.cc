@@ -13,9 +13,12 @@
 // limitations under the License.
 #include "vm_service.h"
 
+#include <string_view>
+
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 
+#include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/process/process.h"
 
@@ -35,6 +38,13 @@ Status VmServiceImpl::setVmState(const VmRunState& request) {
                       "cleanup will be performed.";
         android::base::Process::Me()->Terminate();
     }; break;
+    case VmRunState::INTERNAL_ERROR: {
+        constexpr std::string_view kCrashReason =
+                "Crash requested via EmulatorController.setVmState";
+        LOG(ERROR) << "Received request to crash the emulator process: " << kCrashReason;
+        ::android::crashreport::CrashReporter::Get().Die(kCrashReason);
+        break;
+    }
     case VmRunState::PAUSED:
         return AbslStatusToGrpcStatus(vm_->Pause());
     case VmRunState::RUNNING:
@@ -50,7 +60,7 @@ Status VmServiceImpl::setVmState(const VmRunState& request) {
                       absl::StrCat("Cannot set VM state to ", VmRunState::RunState_Name(state),
                                    " (", static_cast<int>(state),
                                    "): expected START, STOP, PAUSED, RUNNING, "
-                                   "RESET, RESTART, SHUTDOWN, or TERMINATE."));
+                                   "RESET, RESTART, SHUTDOWN, TERMINATE, or INTERNAL_ERROR."));
     };
 
     return Status::OK;

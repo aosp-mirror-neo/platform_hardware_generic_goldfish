@@ -106,6 +106,15 @@ TEST_F(VmServiceTest, SetVmStateTerminate) {
     EXPECT_DEATH_IF_SUPPORTED(vm_service->setVmState(request), ".*");
 }
 
+TEST_F(VmServiceTest, SetVmStateInternalErrorTriggersCrash) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    VmRunState request;
+    request.set_state(VmRunState::INTERNAL_ERROR);
+
+    EXPECT_DEATH_IF_SUPPORTED(vm_service->setVmState(request),
+                              "Crash requested via EmulatorController\\.setVmState");
+}
+
 TEST_F(VmServiceTest, SetVmStatePaused) {
     EXPECT_CALL(vm_operations, Pause()).Times(1);
 

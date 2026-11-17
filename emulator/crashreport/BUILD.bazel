@@ -184,6 +184,8 @@ cc_library(
         "//conditions:default": [],
     }) + [
         ":minidump_scrubber",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings",
         "@crashpad//client",
         "@crashpad//handler",
@@ -251,6 +253,7 @@ cc_library(
         "//emulator/libs/system",
         "//emulator/tools:aemu_version",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings",
         "@crashpad//client",
         "@crashpad//handler",
