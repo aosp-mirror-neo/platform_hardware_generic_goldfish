@@ -59,7 +59,7 @@ class ScopedComInitializer
             ::goldfish::base::UniqueHandle<HRESULT, E_UNEXPECTED, internal::ComInitializerDeleter>;
 
   public:
-    explicit ScopedComInitializer(DWORD coinit = COINIT_APARTMENTTHREADED) noexcept
+    explicit ScopedComInitializer(DWORD coinit) noexcept
             : Super(::CoInitializeEx(nullptr, coinit)) {}
 
     // Returns true if CoInitializeEx succeeded (S_OK or S_FALSE) and this

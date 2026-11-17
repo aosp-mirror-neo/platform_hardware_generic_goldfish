@@ -636,7 +636,7 @@ class QemuMicrophoneSession final {
             ABSL_EXCLUSIVE_LOCKS_REQUIRED(stream_mutex_) ABSL_LOCKS_EXCLUDED(buffer_mutex_) {
         {
             absl::MutexLock buffer_lock(buffer_mutex_);
-            buffer_.Clear();
+            buffer_.Clear(/*also_free_memory=*/false);
             bytes_per_frame_ = BytesPerStreamFrame(config);
             max_buffer_bytes_ = MaxBufferedMicrophoneBytes(config);
         }
@@ -669,7 +669,7 @@ class QemuMicrophoneSession final {
             // Drain buffered old-format bytes before rebuilding VoicePipelines so any concurrent
             // PullFrames call returns 0 frames without writing old-sized frames into dst.
             absl::MutexLock buffer_lock(buffer_mutex_);
-            buffer_.Clear();
+            buffer_.Clear(/*also_free_memory=*/false);
         }
 
         if (absl::Status reconfig_status = injector_->Reconfigure(new_config, new_source_id);
@@ -697,7 +697,7 @@ class QemuMicrophoneSession final {
             return;
         }
         if (pcm_data.size() >= max_buffer_bytes_) {
-            buffer_.Clear();
+            buffer_.Clear(/*also_free_memory=*/false);
             const size_t tail_offset = pcm_data.size() - max_buffer_bytes_;
             (void)buffer_.Append(pcm_data.data() + tail_offset, max_buffer_bytes_);
             return;

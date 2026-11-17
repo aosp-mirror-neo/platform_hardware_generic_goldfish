@@ -25,7 +25,7 @@ namespace {
 TEST(ScopedComInitializerTest, InitializesAndUninitializesOnThread) {
     std::thread([]() {
         {
-            ScopedComInitializer com;
+            ScopedComInitializer com(COINIT_APARTMENTTHREADED);
             EXPECT_EQ(com.hr(), S_OK);
             EXPECT_TRUE(com.succeeded());
             EXPECT_TRUE(com.ok());

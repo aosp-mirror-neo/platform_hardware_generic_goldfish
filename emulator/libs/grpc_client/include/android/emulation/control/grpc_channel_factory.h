@@ -51,7 +51,7 @@ class GrpcChannelFactory {
      *                   inject Bearer JWT authorization headers on every RPC.
      */
     explicit GrpcChannelFactory(Endpoint endpoint, InterceptorFactories interceptors,
-                                std::shared_ptr<const JwtSigner> jwt_signer = nullptr);
+                                std::shared_ptr<const JwtSigner> jwt_signer);
     ~GrpcChannelFactory() = default;
 
     /**

@@ -111,7 +111,7 @@ class DeviceDispatch {
     }
 
     DeviceMemory allocateMemory(size_t allocationSize, uint32_t memoryTypeIndex) const;
-    void* mapMemory(VkDeviceMemory, size_t size, size_t offset = 0, VkMemoryMapFlags = 0) const;
+    void* mapMemory(VkDeviceMemory, size_t size, size_t offset, VkMemoryMapFlags = 0) const;
     void unmapMemory(VkDeviceMemory) const;
     void freeMemory(VkDeviceMemory) const;
 

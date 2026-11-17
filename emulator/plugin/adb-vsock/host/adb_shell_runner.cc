@@ -38,9 +38,8 @@ struct AdbShellRunner::State {
 
 AdbShellRunner::AdbShellRunner(int32_t serial_number)
         : AdbShellRunner(
-                  [serial_number, client_port = AdbHostServer::getClientPort()](
-                          const std::string& command) {
-                      return AdbHostServer::runShellCommand(command, serial_number, client_port);
+                  [serial_number](const std::string& command) {
+                      return AdbHostServer::runShellCommand(command, serial_number);
                   },
                   std::shared_ptr<async::EventLoop>(
                           async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create()))) {}

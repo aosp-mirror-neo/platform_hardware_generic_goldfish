@@ -83,7 +83,7 @@ int getCpuBrandNameAndCoreCountWMI(char* name, uint32_t* core_count, uint32_t* l
     // uint32_t numLogicalProcessors = 0;
     char* cpuName;
 
-    const android::base::ScopedComInitializer com_init;
+    const android::base::ScopedComInitializer com_init(COINIT_APARTMENTTHREADED);
     if (!com_init) {
         LOG(ERROR) << absl::StrFormat(
                 "Error in %s: Failed to initialize COM library."

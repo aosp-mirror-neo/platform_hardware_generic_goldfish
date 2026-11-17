@@ -268,7 +268,8 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
 
     ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
     EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "app" / "preinstalled.apk"));
-    EXPECT_THAT(base::file::read_whole_file(user_dir_ / "data" / "misc" / "adb" / "adb_keys"),
+    EXPECT_THAT(base::file::read_whole_file(user_dir_ / "data" / "misc" / "adb" / "adb_keys",
+                                            /*binary=*/false),
                 ::absl_testing::IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
 }
 

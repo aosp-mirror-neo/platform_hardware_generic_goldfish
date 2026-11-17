@@ -70,7 +70,8 @@ absl::Mutex& ProcessLockTableMutex() {
 #ifdef __linux__
 bool IsLinuxProcessZombieOrDead(int pid) {
     const absl::StatusOr<std::string> stat_contents =
-            android::base::file::read_whole_file(absl::StrCat("/proc/", pid, "/stat"));
+            android::base::file::read_whole_file(absl::StrCat("/proc/", pid, "/stat"),
+                                                 /*binary=*/false);
     if (!stat_contents.ok()) {
         return false;
     }

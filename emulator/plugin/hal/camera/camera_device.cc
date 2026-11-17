@@ -113,7 +113,7 @@ void CameraDevice::configure(const std::string_view params) {
     }
 
     mStreamCfgs = std::move(streamCfgs);
-    sendResponse(true);
+    sendResponse(/*okko=*/true, /*response=*/{});
 }
 
 void CameraDevice::capture(const std::string_view params) {
@@ -179,7 +179,7 @@ void CameraDevice::capture(const std::string_view params) {
         return;
     }
 
-    sendResponse(true);
+    sendResponse(/*okko=*/true, /*response=*/{});
 }
 
 }  // namespace goldfish::devices::camera

@@ -61,7 +61,8 @@ Status UiControllerForwarder::ForwardCall(
     VLOG(1) << "Forwarding UiController call to target '" << endpoint->target() << "'";
     // TODO: We might want to cache the channel/stub if creating it every time is too expensive.
     // For infrequent UI calls, this is fine.
-    android::emulation::control::GrpcChannelFactory factory(*endpoint, {});
+    android::emulation::control::GrpcChannelFactory factory(*endpoint, /*interceptors=*/{},
+                                                            /*jwt_signer=*/nullptr);
     auto channel = factory.CreateChannel();
     if (!channel) {
         const std::string error_msg = absl::StrCat(

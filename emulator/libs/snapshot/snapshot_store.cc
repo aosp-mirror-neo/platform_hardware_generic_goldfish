@@ -123,7 +123,8 @@ absl::StatusOr<int> FileSnapshotStore::ReadVersion(std::string_view name) const 
         return absl::NotFoundError(
                 absl::StrCat("Snapshot '", name, "' has no version file: ", version_file.string()));
     }
-    ASSIGN_OR_RETURN(std::string contents, android::base::file::read_whole_file(version_file));
+    ASSIGN_OR_RETURN(std::string contents,
+                     android::base::file::read_whole_file(version_file, /*binary=*/false));
     int version = 0;
     if (!absl::SimpleAtoi(absl::StripAsciiWhitespace(contents), &version)) {
         return absl::DataLossError(absl::StrCat("Snapshot '", name,

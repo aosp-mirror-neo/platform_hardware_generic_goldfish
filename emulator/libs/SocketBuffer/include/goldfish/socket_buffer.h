@@ -47,7 +47,7 @@ struct SocketBuffer {
      */
     [[nodiscard]] size_t Consume(size_t size);
 
-    void Clear(bool also_free_memory = false);
+    void Clear(bool also_free_memory);
 
     void SaveToSnapshot(archive::IWriter& writer) const;
     int LoadFromSnapshot(archive::IReader& reader);

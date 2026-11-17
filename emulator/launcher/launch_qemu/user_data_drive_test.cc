@@ -103,7 +103,8 @@ TEST_F(UserDataDriveTest, Api30WithEmptyDataDiskMarkerStillWritesAdbKey) {
     EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, user_paths),
                 IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
     EXPECT_FALSE(base::file::exists(scratch_dir / "empty_data_disk"));
-    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys"),
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys",
+                                            /*binary=*/false),
                 IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
 }
 
@@ -139,13 +140,14 @@ TEST_F(UserDataDriveTest, NoMarkerCopiesInitDataAndWritesAdbKey) {
                 IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
 
     EXPECT_FALSE(base::file::exists(scratch_dir / "stale.txt"));
-    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "app" / "ApiDemos" / "ApiDemos.apk"),
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "app" / "ApiDemos" / "ApiDemos.apk",
+                                            /*binary=*/false),
                 IsOkAndHolds("fake-apk-payload"));
 
     const fs::path guest_adb_dir = scratch_dir / "misc" / "adb";
     const fs::path guest_adb_keys = guest_adb_dir / "adb_keys";
     EXPECT_TRUE(base::file::is_dir(guest_adb_dir));
-    EXPECT_THAT(base::file::read_whole_file(guest_adb_keys),
+    EXPECT_THAT(base::file::read_whole_file(guest_adb_keys, /*binary=*/false),
                 IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
 #ifndef _WIN32
     EXPECT_THAT(base::file::mode(guest_adb_dir), IsOkAndHolds(0750U));
@@ -175,7 +177,8 @@ TEST_F(UserDataDriveTest, NoMarkerGeneratesMissingAdbKeyAndWritesAdbKeys) {
     EXPECT_EQ(fake_keygen.invocations(), 1);
     std::string expected_pubkey;
     ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(android_user_dir / "adbkey", &expected_pubkey));
-    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys"),
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys",
+                                            /*binary=*/false),
                 IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
 }
 

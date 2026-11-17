@@ -746,8 +746,9 @@ TEST(FeatureFlagsTest, AllEmulatorFeaturesProtoValuesMapToStudioStatsEnum) {
     // references the dummy mapping-robustness test entries.
     const fs::path bundled_proto_path = android::base::Bazel::RunfilesPath(
             "goldfish+/emulator/launcher/data/emu-original-feature-flags.protobuf");
-    ASSERT_OK_AND_ASSIGN(const std::string bundled_text,
-                         android::base::file::read_whole_file(bundled_proto_path));
+    ASSERT_OK_AND_ASSIGN(
+            const std::string bundled_text,
+            android::base::file::read_whole_file(bundled_proto_path, /*binary=*/false));
     emulator_features::EmulatorFeaturePatterns bundled_patterns;
     ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(bundled_text, &bundled_patterns));
     ASSERT_GT(bundled_patterns.pattern_size(), 0);

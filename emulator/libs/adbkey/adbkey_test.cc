@@ -266,7 +266,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyReplacesOrphanedStalePublicKey) {
     std::string expected_pub;
     ASSERT_TRUE(PubkeyFromPrivkey(res.private_key_path, &expected_pub));
     ASSERT_OK_AND_ASSIGN(const std::string actual_pub,
-                         android::base::file::read_whole_file(pubkey_path));
+                         android::base::file::read_whole_file(pubkey_path, /*binary=*/false));
     EXPECT_NE(actual_pub, "stale-orphaned-public-key");
     EXPECT_THAT(actual_pub, ::testing::StartsWith(expected_pub));
 }

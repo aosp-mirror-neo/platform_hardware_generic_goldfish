@@ -83,7 +83,7 @@ std::filesystem::path ResolveIcdLibraryPath(const std::filesystem::path& icd_pat
                      << "': file does not exist. Verify the manifest path and read permissions.";
         return {};
     }
-    const auto contents = android::base::file::read_whole_file(icd_path);
+    const auto contents = android::base::file::read_whole_file(icd_path, /*binary=*/false);
     if (!contents.ok()) {
         LOG(WARNING) << "Failed to read Vulkan ICD manifest '" << icd_path.string()
                      << "': file could not be opened or read. Verify the manifest path and read "

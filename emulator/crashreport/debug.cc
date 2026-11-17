@@ -36,7 +36,7 @@ bool IsDebuggerAttached() {
     return ::IsDebuggerPresent() != 0;
 #elif defined(__linux__)
     const std::string proc_status =
-            file::read_whole_file("/proc/self/status").value_or(std::string());
+            file::read_whole_file("/proc/self/status", /*binary=*/false).value_or(std::string());
 
     static constexpr std::string_view kTracerPidPrefix = "TracerPid:";
     const auto tracer_pid = proc_status.find(kTracerPidPrefix.data(), 0, kTracerPidPrefix.size());

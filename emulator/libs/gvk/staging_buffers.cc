@@ -43,7 +43,7 @@ std::tuple<DeviceMemory, Buffer, DeviceMemory, Buffer> createStagingBuffers(
         return {};
     }
 
-    void* mapped_data = dd.mapMemory(local_src_mem.get(), data_size);
+    void* mapped_data = dd.mapMemory(local_src_mem.get(), data_size, /*offset=*/0);
     if (!mapped_data) {
         return {};
     }

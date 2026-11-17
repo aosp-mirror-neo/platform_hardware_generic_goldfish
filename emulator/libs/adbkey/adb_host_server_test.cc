@@ -197,6 +197,20 @@ TEST(AdbHostServer, runShellCommand_successAnySerial) {
     EXPECT_EQ("shell:settings put secure test 1", server.shellReceived());
 }
 
+TEST(AdbHostServer, runShellCommand_defaultClientPort) {
+    TestSystem testSystem("/bin");
+    MockAdbShellServerThread server(/*transportOk=*/true, /*shellOk=*/true);
+    ASSERT_TRUE(server.valid());
+    testSystem.EnvSet("ANDROID_ADB_SERVER_PORT", std::to_string(server.port()));
+    server.start();
+
+    EXPECT_TRUE(AdbHostServer::runShellCommand("echo ok", /*serial_number=*/5554).ok());
+    server.wait();
+
+    EXPECT_EQ("host:transport:emulator-5554", server.transportReceived());
+    EXPECT_EQ("shell:echo ok", server.shellReceived());
+}
+
 TEST(AdbHostServer, runShellCommand_transportFailure) {
     MockAdbShellServerThread server(/*transportOk=*/false, /*shellOk=*/true);
     ASSERT_TRUE(server.valid());
@@ -416,6 +430,34 @@ TEST(AdbHostServer, killServer_success) {
     });
 
     const absl::Status status = AdbHostServer::killServer(port);
+    if (serverThread.joinable()) {
+        serverThread.join();
+    }
+
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(kExpectedKillWire, received);
+}
+
+TEST(AdbHostServer, killServer_defaultClientPort) {
+    constexpr std::string_view kExpectedKillWire = "0009host:kill";
+    TestSystem testSystem("/bin");
+    android::base::ScopedSocket listenSocket(android::base::socketTcp4LoopbackServer(0));
+    ASSERT_TRUE(listenSocket.valid());
+    const int port = android::base::socketGetPort(listenSocket.get());
+    testSystem.EnvSet("ANDROID_ADB_SERVER_PORT", std::to_string(port));
+
+    std::string received;
+    std::thread serverThread([fd = listenSocket.get(), &received, kExpectedKillWire]() {
+        const int clientFd = android::base::socketAcceptAny(fd);
+        if (clientFd < 0) return;
+        received.resize(kExpectedKillWire.size());
+        if (android::base::socketRecvAll(clientFd, received.data(), received.size())) {
+            android::base::socketSendAll(clientFd, "OKAY", 4);
+        }
+        android::base::socketClose(clientFd);
+    });
+
+    const absl::Status status = AdbHostServer::killServer();
     if (serverThread.joinable()) {
         serverThread.join();
     }

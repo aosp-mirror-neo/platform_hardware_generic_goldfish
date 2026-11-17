@@ -33,7 +33,7 @@ struct CameraProtocolBase : public IPlug {
     virtual bool processQuery(std::string_view query, std::string_view params) = 0;
 
     void sendResponse(const bool okko, const void* response, const size_t responseSize) const;
-    void sendResponse(const bool okko, const std::string_view response = {}) const;
+    void sendResponse(const bool okko, const std::string_view response) const;
 
   private:
     SocketPtr OnUnplug() override;

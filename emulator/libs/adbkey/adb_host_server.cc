@@ -198,6 +198,10 @@ bool AdbHostServer::notify(int adb_emulator_port, int adb_client_port) {
     return SendMessage(socket.get(), message);
 }
 
+absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, int serial_number) {
+    return runShellCommand(shell_command, serial_number, getClientPort());
+}
+
 absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, int serial_number,
                                             int adb_client_port) {
     ScopedSocket socket = ConnectToAdbServer(adb_client_port);
@@ -225,6 +229,10 @@ absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, in
     }
 
     return ReadAdbStatus(socket.get(), "shell command", serial_number);
+}
+
+absl::Status AdbHostServer::killServer() {
+    return killServer(getClientPort());
 }
 
 absl::Status AdbHostServer::killServer(int adb_client_port) {
