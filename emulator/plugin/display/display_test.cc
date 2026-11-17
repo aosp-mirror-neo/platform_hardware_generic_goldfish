@@ -14,22 +14,32 @@
 
 #include "goldfish/display/display.h"
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include "android/goldfish/fake_hardware_config.h"
+#include "android/status/status_matcher_macros.h"
 #include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/async/libuv_event_loop.h"
@@ -40,6 +50,7 @@
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/devices/test_connector_registry.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/display/cpu_read_pipeline.h"
 #include "goldfish/display/frame.h"
 #include "goldfish/display/test/fake_multi_display.h"
 #include "goldfish/display/virtual_display.h"
@@ -47,6 +58,7 @@
 #include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "goldfish/sensors/physical_model.h"
 #include "goldfish/system/testing/fake_clocks.h"
+#include "image_writer_test_utils.h"
 
 using goldfish::async::EventLoop;
 using goldfish::display::Dimensions;
@@ -77,6 +89,60 @@ class DummySlot final : public Slot {
     Dimensions dims_;
 };
 
+constexpr size_t kRgbaBytesPerPixel = 4U;
+constexpr std::array<uint8_t, 8> kPngSignature = {
+    0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU,
+};
+
+struct RecordedRgbaReads {
+    absl::Mutex mutex;
+    std::vector<const uint8_t*> dst_ptrs ABSL_GUARDED_BY(mutex);
+
+    void Record(const uint8_t* ptr) {
+        const absl::MutexLock lock(mutex);
+        dst_ptrs.push_back(ptr);
+    }
+
+    std::vector<const uint8_t*> Snapshot() {
+        const absl::MutexLock lock(mutex);
+        return dst_ptrs;
+    }
+};
+
+class RecordingRgbaSlot final : public Slot {
+  public:
+    RecordingRgbaSlot(Dimensions dims, std::shared_ptr<RecordedRgbaReads> reads)
+            : dims_(dims)
+            , pixels_(goldfish::display::test_utils::MakeSyntheticScreenshot(
+                      dims.width, dims.height, static_cast<unsigned int>(kRgbaBytesPerPixel)))
+            , reads_(std::move(reads)) {}
+
+    Dimensions size() const override { return dims_; }
+
+  protected:
+    absl::Status DoReadInto(const ReadRequest& read, const ReadTarget& dst) const override {
+        const auto* rgba = std::get_if<goldfish::display::Rgba8888Target>(&dst);
+        if (rgba == nullptr) {
+            return absl::InvalidArgumentError(
+                    "RecordingRgbaSlot requires an Rgba8888Target destination; pass "
+                    "PixelFormat::kPng or PixelFormat::kRgba8888.");
+        }
+        const size_t row_bytes = static_cast<size_t>(read.output.width) * kRgbaBytesPerPixel;
+        const size_t stride = (rgba->plane.stride == 0U) ? row_bytes : rgba->plane.stride;
+        for (uint32_t y = 0U; y < read.output.height; ++y) {
+            std::memcpy(rgba->plane.data.data() + (static_cast<size_t>(y) * stride),
+                        pixels_.data() + (static_cast<size_t>(y) * row_bytes), row_bytes);
+        }
+        reads_->Record(rgba->plane.data.data());
+        return absl::OkStatus();
+    }
+
+  private:
+    Dimensions dims_;
+    std::vector<uint8_t> pixels_;
+    std::shared_ptr<RecordedRgbaReads> reads_;
+};
+
 // Test Display implementation for unit testing.
 class TestDisplay : public IDisplay {
   public:
@@ -94,6 +160,10 @@ class TestDisplay : public IDisplay {
     void Incoming() {
         frames()->PublishFrame(SlotLease(std::make_unique<DummySlot>(GetDimensions())),
                                absl::Now());
+    }
+
+    void PublishSlot(std::unique_ptr<const Slot> slot) {
+        frames()->PublishFrame(SlotLease(std::move(slot)), absl::Now());
     }
 };
 
@@ -606,6 +676,127 @@ TEST_F(DisplayTest, MultiDisplayImplLoadAndResetKeepGpuActiveDisplayConfigInSync
 
     qemu_loop->RunAll();
     main_loop->RunAll();
+}
+
+TEST_F(DisplayTest, GetPixelsPngReusesScratchPoolBufferAcrossCalls) {
+    using ::absl_testing::StatusIs;
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+    using ::testing::ElementsAreArray;
+    using ::testing::HasSubstr;
+
+    constexpr uint32_t kWidth = 640U;
+    constexpr uint32_t kHeight = 360U;
+    constexpr size_t kRgbaBytes = static_cast<size_t>(kWidth) * kHeight * kRgbaBytesPerPixel;
+    constexpr int kSteadyStateCalls = 20;
+
+    TestDisplay display(loop_.get(), 0U, kWidth, kHeight);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(std::make_unique<RecordingRgbaSlot>(Dimensions{kWidth, kHeight}, reads));
+
+    size_t c_pixels = 0U;
+    absl::StatusOr<FrameInfo> probe = display.GetPixels(
+            PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+            ImageRotation::kRotation0, nullptr, &c_pixels);
+    EXPECT_THAT(probe,
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("Buffer too small")));
+    ASSERT_GT(c_pixels, kPngSignature.size());
+    EXPECT_EQ(goldfish::display::internal::GetScratchPoolStatsForTesting().on_loan, 0U);
+
+    for (int i = 0; i < kSteadyStateCalls; ++i) {
+        size_t out_bytes = c_pixels;
+        std::vector<uint8_t> png_out(out_bytes);
+        absl::StatusOr<FrameInfo> info = display.GetPixels(
+                PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                ImageRotation::kRotation0, png_out.data(), &out_bytes);
+        ASSERT_OK(info);
+        EXPECT_EQ(info->dimensions, (Dimensions{kWidth, kHeight}));
+        EXPECT_EQ(info->format, PixelFormat::kPng);
+        ASSERT_EQ(out_bytes, c_pixels);
+        EXPECT_THAT(absl::MakeConstSpan(png_out).subspan(0, kPngSignature.size()),
+                    ElementsAreArray(kPngSignature));
+    }
+
+    const std::vector<const uint8_t*> ptrs = reads->Snapshot();
+    ASSERT_EQ(ptrs.size(), static_cast<size_t>(kSteadyStateCalls) + 1U);
+    for (int i = 0; i < kSteadyStateCalls; ++i) {
+        EXPECT_EQ(ptrs[static_cast<size_t>(i) + 1U], ptrs[1]);
+    }
+
+    const auto stats = goldfish::display::internal::GetScratchPoolStatsForTesting();
+    EXPECT_EQ(stats.on_loan, 0U);
+    EXPECT_EQ(stats.free_count, 1U);
+    EXPECT_EQ(stats.free_bytes, kRgbaBytes);
+}
+
+TEST_F(DisplayTest, GetPixelsPngInvalidGeometrySkipsScratchAllocation) {
+    using ::absl_testing::StatusIs;
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+
+    constexpr uint32_t kFrameSide = 64U;
+    constexpr int kUpscaledSide = 128;
+    constexpr size_t kInitialOutBytes = 4096U;
+
+    TestDisplay display(loop_.get(), 0U, kFrameSide, kFrameSide);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(
+            std::make_unique<RecordingRgbaSlot>(Dimensions{kFrameSide, kFrameSide}, reads));
+
+    size_t c_pixels = kInitialOutBytes;
+    std::vector<uint8_t> png_out(c_pixels);
+    absl::StatusOr<FrameInfo> res =
+            display.GetPixels(PixelFormat::kPng, kUpscaledSide, kUpscaledSide,
+                              ImageRotation::kRotation0, png_out.data(), &c_pixels);
+    EXPECT_THAT(res, StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_TRUE(reads->Snapshot().empty());
+    EXPECT_EQ(goldfish::display::internal::GetScratchPoolStatsForTesting().on_loan, 0U);
+}
+
+TEST_F(DisplayTest, GetPixelsPngConcurrentReadersReturnAllPooledScratchBuffers) {
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+    using ::testing::ElementsAreArray;
+
+    constexpr uint32_t kWidth = 160U;
+    constexpr uint32_t kHeight = 90U;
+    constexpr int kThreadCount = 4;
+    constexpr int kCallsPerThread = 8;
+
+    TestDisplay display(loop_.get(), 0U, kWidth, kHeight);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(std::make_unique<RecordingRgbaSlot>(Dimensions{kWidth, kHeight}, reads));
+
+    size_t png_capacity = 0U;
+    (void)display.GetPixels(PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                            ImageRotation::kRotation0, nullptr, &png_capacity);
+    ASSERT_GT(png_capacity, kPngSignature.size());
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreadCount);
+    for (int t = 0; t < kThreadCount; ++t) {
+        workers.emplace_back([&display, png_capacity]() {
+            std::vector<uint8_t> png_out(png_capacity);
+            for (int i = 0; i < kCallsPerThread; ++i) {
+                size_t out_bytes = png_capacity;
+                absl::StatusOr<FrameInfo> info = display.GetPixels(
+                        PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                        ImageRotation::kRotation0, png_out.data(), &out_bytes);
+                ASSERT_OK(info);
+                ASSERT_EQ(out_bytes, png_capacity);
+                EXPECT_THAT(absl::MakeConstSpan(png_out).subspan(0, kPngSignature.size()),
+                            ElementsAreArray(kPngSignature));
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    EXPECT_EQ(reads->Snapshot().size(), static_cast<size_t>(kThreadCount * kCallsPerThread) + 1U);
+    const auto stats = goldfish::display::internal::GetScratchPoolStatsForTesting();
+    EXPECT_EQ(stats.on_loan, 0U);
+    EXPECT_LE(stats.free_count, static_cast<size_t>(kThreadCount));
 }
 
 // Resizable AVDs: what MultiDisplayImpl::SetDisplayMode tells the guest, through the AVD's ADB
