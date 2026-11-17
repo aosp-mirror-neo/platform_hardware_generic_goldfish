@@ -78,7 +78,7 @@ aemu_naming(
         ":opt": "emulator",
     }),
     stage = "",
-    version = "37.1.9",
+    version = "37.1.10",
 )
 
 aemu_naming(
@@ -99,7 +99,7 @@ aemu_naming(
         ":opt": "emulator",
     }),
     stage = "",
-    version = "37.1.9",
+    version = "37.1.10",
 )
 
 version_info_header(
