@@ -236,6 +236,27 @@ class RecordingSniffer final : public devices::cable::IDataSniffer {
     std::shared_ptr<RecordedSnifferState> state_;
 };
 
+// `arg0` of an ADB AUTH packet.
+constexpr uint32_t kAdbAuthToken = 1;
+constexpr uint32_t kAdbAuthSignature = 2;
+constexpr uint32_t kAdbAuthRsaPublicKey = 3;
+
+// Returns the wire bytes of one ADB packet: the 24-byte header and `payload`.
+std::string AdbPacket(uint32_t command, uint32_t arg0, std::string_view payload) {
+    const adb::AMessage header{
+        .command = command,
+        .arg0 = arg0,
+        .arg1 = 0,
+        .data_length = static_cast<uint32_t>(payload.size()),
+        .data_check = 0,
+        .magic = command ^ 0xffffffffU,
+    };
+    std::string packet(sizeof(header), '\0');
+    std::memcpy(packet.data(), &header, sizeof(header));
+    packet.append(payload);
+    return packet;
+}
+
 class AdbQemudPipePlugTest : public ::testing::Test {
   protected:
     static constexpr uint64_t kOpenBufGpa = 0x1000;
@@ -821,6 +842,144 @@ TEST_F(AdbQemudPipePlugTest, ConcurrentPipeActivityAndServiceShutdown) {
     EXPECT_TRUE(host_sock1->IsClosed());
     EXPECT_TRUE((GuestPollOn(*dev_, mem_ptr_, 1) & kPipePollHup) != 0);
     EXPECT_TRUE((GuestPollOn(*dev_, mem_ptr_, 2) & kPipePollHup) != 0);
+}
+
+// Proxies the ADB authentication handshake between host adb and guest adbd.
+class AdbQemudPipePlugAuthTest : public AdbQemudPipePlugTest {
+  protected:
+    // Pairs the waiting guest pipe `pipe_id` with a new host connection and
+    // completes the "ok" / "start" handshake.
+    void ConnectHostAndStart(int32_t pipe_id, std::shared_ptr<FakeAsyncSocket>* host_sock) {
+        bool accepted = false;
+        *host_sock = ConnectHostClient(&accepted);
+        ASSERT_TRUE(accepted);
+        ASSERT_OK_AND_ASSIGN(std::string ok_reply, GuestRead(pipe_id));
+        ASSERT_EQ(ok_reply, "ok");
+        ASSERT_EQ(GuestWrite(pipe_id, "start"), kPipeStatusOk);
+    }
+
+    const std::string host_cnxn_ = AdbPacket(adb::kAdbCnxn, 0x01000001, "host::features=shell_v2");
+    const std::string guest_cnxn_ =
+            AdbPacket(adb::kAdbCnxn, 0x01000001, "device::ro.debuggable=0;");
+    const std::string token_ = AdbPacket(adb::kAdbAuth, kAdbAuthToken, std::string(20, 't'));
+    const std::string signature_ =
+            AdbPacket(adb::kAdbAuth, kAdbAuthSignature, std::string(256, 's'));
+    const std::string public_key_ =
+            AdbPacket(adb::kAdbAuth, kAdbAuthRsaPublicKey, std::string(717, 'k'));
+};
+
+TEST_F(AdbQemudPipePlugAuthTest, GuestAuthRetryAfterHostPublicKeyReconnectsHost) {
+    OpenGuestAdbPipe(/*pipe_id=*/1, "accept");
+    std::shared_ptr<FakeAsyncSocket> host_sock1;
+    ASSERT_NO_FATAL_FAILURE(ConnectHostAndStart(1, &host_sock1));
+    // Guest adbd opens its next pipe as soon as the previous one got "ok".
+    OpenGuestAdbPipe(/*pipe_id=*/2, "accept");
+
+    // adbd cannot read adb_keys yet: it rejects the host's signature and the
+    // host falls back to its public key.
+    SendHostData(host_sock1, host_cnxn_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock1, signature_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock1, public_key_);
+    ASSERT_OK_AND_ASSIGN(std::string guest_rx1, GuestRead(1));
+    EXPECT_EQ(guest_rx1, host_cnxn_ + signature_ + public_key_);
+    EXPECT_EQ(host_sock1->SentData(), token_ + token_);
+    EXPECT_FALSE(host_sock1->IsClosed());
+
+    // The framework attached and adbd asks the host to authenticate again. The
+    // host must not see that request: it would answer with its public key again.
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    EXPECT_EQ(host_sock1->SentData(), token_ + token_);
+    EXPECT_TRUE(host_sock1->IsClosed());
+    EXPECT_TRUE((GuestPollOn(*dev_, mem_ptr_, 1) & kPipePollHup) != 0);
+
+    // Host adb reconnects on its own (it is not notified again) and the new
+    // connection is proxied through the waiting pipe.
+    EXPECT_EQ(NotifiedPorts(), std::vector<uint16_t>{5555});
+    std::shared_ptr<FakeAsyncSocket> host_sock2;
+    ASSERT_NO_FATAL_FAILURE(ConnectHostAndStart(2, &host_sock2));
+    SendHostData(host_sock2, host_cnxn_);
+    EXPECT_EQ(GuestWrite(2, token_), kPipeStatusOk);
+    SendHostData(host_sock2, signature_);
+    EXPECT_EQ(GuestWrite(2, guest_cnxn_), kPipeStatusOk);
+    ASSERT_OK_AND_ASSIGN(std::string guest_rx2, GuestRead(2));
+    EXPECT_EQ(guest_rx2, host_cnxn_ + signature_);
+    EXPECT_EQ(host_sock2->SentData(), token_ + guest_cnxn_);
+    EXPECT_FALSE(host_sock2->IsClosed());
+}
+
+TEST_F(AdbQemudPipePlugAuthTest, GuestAuthRetryIsDetectedAcrossSplitAndCoalescedWrites) {
+    OpenGuestAdbPipe(/*pipe_id=*/1, "accept");
+    bool accepted = false;
+    auto host_sock = ConnectHostClient(&accepted);
+    ASSERT_TRUE(accepted);
+    ASSERT_OK_AND_ASSIGN(std::string ok_reply, GuestRead(1));
+    EXPECT_EQ(ok_reply, "ok");
+
+    // Host bytes buffered before "start" and guest bytes that follow "start" in
+    // the same write are part of the handshake too.
+    SendHostData(host_sock, host_cnxn_);
+    EXPECT_EQ(GuestWrite(1, "start" + token_), kPipeStatusOk);
+    SendHostData(host_sock, signature_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    EXPECT_EQ(host_sock->SentData(), token_ + token_);
+
+    // The public key arrives in chunks that split its header and its payload.
+    SendHostData(host_sock, std::string_view(public_key_).substr(0, 10));
+    SendHostData(host_sock, std::string_view(public_key_).substr(10, 30));
+    SendHostData(host_sock, std::string_view(public_key_).substr(40));
+    ASSERT_OK_AND_ASSIGN(std::string guest_rx, GuestRead(1));
+    EXPECT_EQ(guest_rx, host_cnxn_ + signature_ + public_key_);
+    EXPECT_FALSE(host_sock->IsClosed());
+
+    // adbd writes the packet header and its payload separately. The header alone
+    // is forwarded; the payload that completes the request is not.
+    constexpr size_t kHeaderSize = sizeof(adb::AMessage);
+    EXPECT_EQ(GuestWrite(1, token_.substr(0, kHeaderSize)), kPipeStatusOk);
+    EXPECT_FALSE(host_sock->IsClosed());
+    EXPECT_EQ(GuestWrite(1, token_.substr(kHeaderSize)), kPipeStatusOk);
+    EXPECT_EQ(host_sock->SentData(), token_ + token_ + token_.substr(0, kHeaderSize));
+    EXPECT_TRUE(host_sock->IsClosed());
+    EXPECT_TRUE((GuestPollOn(*dev_, mem_ptr_, 1) & kPipePollHup) != 0);
+}
+
+TEST_F(AdbQemudPipePlugAuthTest, GuestAuthRetryBeforeHostPublicKeyIsForwarded) {
+    OpenGuestAdbPipe(/*pipe_id=*/1, "accept");
+    std::shared_ptr<FakeAsyncSocket> host_sock;
+    ASSERT_NO_FATAL_FAILURE(ConnectHostAndStart(1, &host_sock));
+
+    // The host has two keys and adbd accepts the second one: every token is
+    // answered with a signature, so the handshake needs no help.
+    SendHostData(host_sock, host_cnxn_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock, signature_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock, signature_);
+    EXPECT_EQ(GuestWrite(1, guest_cnxn_), kPipeStatusOk);
+
+    EXPECT_EQ(host_sock->SentData(), token_ + token_ + guest_cnxn_);
+    EXPECT_FALSE(host_sock->IsClosed());
+}
+
+TEST_F(AdbQemudPipePlugAuthTest, NoHostReconnectAfterGuestAcceptedHostPublicKey) {
+    OpenGuestAdbPipe(/*pipe_id=*/1, "accept");
+    std::shared_ptr<FakeAsyncSocket> host_sock;
+    ASSERT_NO_FATAL_FAILURE(ConnectHostAndStart(1, &host_sock));
+
+    // The host's key is unknown and the user allows it in the guest dialog.
+    SendHostData(host_sock, host_cnxn_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock, signature_);
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    SendHostData(host_sock, public_key_);
+    EXPECT_EQ(GuestWrite(1, guest_cnxn_), kPipeStatusOk);
+
+    // Once the guest is connected nothing it sends counts as an authentication
+    // retry, whatever it looks like.
+    EXPECT_EQ(GuestWrite(1, token_), kPipeStatusOk);
+    EXPECT_EQ(host_sock->SentData(), token_ + token_ + guest_cnxn_ + token_);
+    EXPECT_FALSE(host_sock->IsClosed());
 }
 
 }  // namespace

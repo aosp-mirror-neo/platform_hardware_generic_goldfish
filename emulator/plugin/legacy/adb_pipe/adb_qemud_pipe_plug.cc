@@ -27,12 +27,93 @@
 #include "absl/strings/numbers.h"
 #include "absl/synchronization/mutex.h"
 
+#include "goldfish/adb/adb_message_logger.h"
 #include "goldfish/async/async_socket.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/devices/connector_registry.h"
 #include "goldfish/legacy/adb_qemud_service.h"
 
 namespace goldfish::legacy {
+
+namespace {
+
+// `arg0` of an ADB AUTH packet (ADB_AUTH_* in packages/modules/adb/adb_auth.h).
+constexpr uint32_t kAdbAuthToken = 1;
+constexpr uint32_t kAdbAuthRsaPublicKey = 3;
+
+}  // namespace
+
+// Detects the authentication retry that leaves host adb `unauthorized` although
+// its key is in the guest's adb_keys (b/586232443).
+//
+// A guest adbd that starts before /data is mounted cannot read adb_keys, so it
+// rejects the host's signature and the host falls back to AUTH RSAPUBLICKEY.
+// adbd cannot ask the user about that key before the framework attaches; once
+// it does, adbd (API 24-29) sends a new AUTH TOKEN on the same connection. Host
+// adb has no key left to try on this connection, so it answers with its public
+// key again and the guest shows the "Allow USB debugging?" dialog. A new host
+// connection starts over with a signature, which adbd can verify by then.
+class AdbQemudPipePlug::AuthRetryDetector final : public adb::AdbPacketCallback {
+  public:
+    enum class Verdict : uint8_t {
+        // The guest is still authenticating the host.
+        kUndecided,
+        // The guest left the AUTH phase, or the traffic is not ADB: stop watching.
+        kAuthFinished,
+        // The guest asked for authentication again after the host had sent its
+        // public key: the host has to reconnect to be able to sign again.
+        kReconnectHost,
+    };
+
+    AuthRetryDetector()
+            : to_guest_(/*prefix=*/"", /*to_guest=*/true, /*verbose=*/false)
+            , to_host_(/*prefix=*/"", /*to_guest=*/false, /*verbose=*/false) {
+        to_guest_.SetCallback(this);
+        to_host_.SetCallback(this);
+    }
+
+    AuthRetryDetector(const AuthRetryDetector&) = delete;
+    AuthRetryDetector& operator=(const AuthRetryDetector&) = delete;
+
+    Verdict ObserveToGuest(std::string_view data) {
+        to_guest_.Observe(data.data(), data.size());
+        return verdict_;
+    }
+
+    Verdict ObserveToHost(std::string_view data) {
+        to_host_.Observe(data.data(), data.size());
+        return verdict_;
+    }
+
+  private:
+    void OnPacket(const adb::AMessage& message, const char* /*data*/, bool to_guest) override {
+        if (verdict_ != Verdict::kUndecided) {
+            return;
+        }
+        if (to_guest) {
+            if (message.command == adb::kAdbAuth && message.arg0 == kAdbAuthRsaPublicKey) {
+                host_sent_public_key_ = true;
+            }
+            return;
+        }
+        if (message.command != adb::kAdbAuth) {
+            verdict_ = Verdict::kAuthFinished;
+        } else if (message.arg0 == kAdbAuthToken && host_sent_public_key_) {
+            verdict_ = Verdict::kReconnectHost;
+        }
+    }
+
+    void OnOutOfSync(const std::string& /*reason*/, bool /*to_guest*/) override {
+        if (verdict_ == Verdict::kUndecided) {
+            verdict_ = Verdict::kAuthFinished;
+        }
+    }
+
+    adb::AdbMessageLogger to_guest_;
+    adb::AdbMessageLogger to_host_;
+    bool host_sent_public_key_ = false;
+    Verdict verdict_ = Verdict::kUndecided;
+};
 
 uint16_t AdbQemudPipePlug::ParseAdbPort(std::string_view args, uint16_t default_port) {
     if (args.empty()) {
@@ -220,6 +301,7 @@ void AdbQemudPipePlug::HandleControlBytes() {
         }
 
         sniffer_ = service_->CreateSniffer(guest_port());
+        auth_retry_detector_ = std::make_unique<AuthRetryDetector>();
         FlushPendingToGuest();
         if (!trailing.empty()) {
             ForwardToHost(trailing);
@@ -290,6 +372,10 @@ void AdbQemudPipePlug::FlushPendingToGuest() {
 
 void AdbQemudPipePlug::ForwardToGuest(std::string_view data) {
     DCHECK(service_->client_loop()->IsOnLoopThread());
+    if (auth_retry_detector_ &&
+        auth_retry_detector_->ObserveToGuest(data) != AuthRetryDetector::Verdict::kUndecided) {
+        auth_retry_detector_.reset();
+    }
     if (sniffer_ != nullptr) {
         sniffer_->ToSocket(data.data(), data.size());
     }
@@ -298,6 +384,23 @@ void AdbQemudPipePlug::ForwardToGuest(std::string_view data) {
 
 void AdbQemudPipePlug::ForwardToHost(std::string_view data) {
     DCHECK(service_->client_loop()->IsOnLoopThread());
+    if (auth_retry_detector_) {
+        const AuthRetryDetector::Verdict verdict = auth_retry_detector_->ObserveToHost(data);
+        if (verdict != AuthRetryDetector::Verdict::kUndecided) {
+            auth_retry_detector_.reset();
+        }
+        if (verdict == AuthRetryDetector::Verdict::kReconnectHost) {
+            // Withholding `data` keeps the host from answering this request with
+            // its public key again. Closing both ends, as when the host
+            // disconnects, makes host adb reconnect through the next waiting pipe.
+            LOG(INFO) << "AdbQemudPipePlug: guest adbd on port " << guest_port()
+                      << " sent AUTH TOKEN again after the host's AUTH RSAPUBLICKEY; closing "
+                         "the connection so that host adb reconnects and signs instead of "
+                         "resending its public key";
+            OnHostClosed();
+            return;
+        }
+    }
     if (sniffer_ != nullptr) {
         sniffer_->ToPlug(data.data(), data.size());
     }

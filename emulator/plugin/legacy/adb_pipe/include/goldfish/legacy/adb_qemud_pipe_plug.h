@@ -37,6 +37,11 @@ namespace goldfish::legacy {
 // `"ok"` -> `"start"`) and raw bidirectional ADB packet proxy for legacy
 // guest `/system/bin/adbd` (Android API 24-30).
 //
+// The proxy forwards ADB packets unchanged, with one exception: when the guest
+// sends a new AUTH TOKEN after the host has sent its public key, the proxy
+// closes the connection instead, so that host adb reconnects and signs again
+// (b/586232443; see `AuthRetryDetector` in adb_qemud_pipe_plug.cc).
+//
 // All `HalPlug` and `AsyncSocket` callbacks execute on `service_->client_loop()`.
 class AdbQemudPipePlug final : public devices::HalPlug,
                                public std::enable_shared_from_this<AdbQemudPipePlug> {
@@ -101,6 +106,9 @@ class AdbQemudPipePlug final : public devices::HalPlug,
   private:
     friend class AdbQemudService;
 
+    // Defined in adb_qemud_pipe_plug.cc.
+    class AuthRetryDetector;
+
     void SetState(State new_state) ABSL_LOCKS_EXCLUDED(state_mu_) {
         if (new_state == State::kClosed) {
             connected_ = false;
@@ -121,6 +129,8 @@ class AdbQemudPipePlug final : public devices::HalPlug,
     const std::shared_ptr<AdbQemudService> service_;
     std::shared_ptr<async::AsyncSocket> host_socket_;
     std::unique_ptr<devices::cable::IDataSniffer> sniffer_;
+    // Set while the guest has not finished authenticating the host connection.
+    std::unique_ptr<AuthRetryDetector> auth_retry_detector_;
     std::string control_buffer_ ABSL_GUARDED_BY(state_mu_);
     std::string pending_to_guest_;
     uint16_t guest_port_ ABSL_GUARDED_BY(state_mu_) = AdbQemudService::kDefaultAdbPort;
