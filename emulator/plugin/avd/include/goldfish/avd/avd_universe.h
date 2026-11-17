@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
 
 #include "android/goldfish/vm_interface.h"
@@ -41,6 +42,16 @@ class AdbShellRunner;
 }  // namespace goldfish::adb
 
 namespace goldfish::avd {
+
+/**
+ * @brief Builds the key-value map served over `pipe:qemud:boot-properties`.
+ *
+ * @param avd_props Static AVD configuration and API level.
+ * @param emulated_camera_prop Value for `qemu.sf.fake_camera` (e.g. `"back"`,
+ *     `"front"`, `"both"`, or `"none"`).
+ */
+absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
+        const AvdProperties& avd_props, std::string_view emulated_camera_prop);
 
 /**
  * @brief This struct represents the whole AVD state.

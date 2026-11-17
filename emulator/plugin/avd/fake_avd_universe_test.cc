@@ -25,6 +25,8 @@
 #include "absl/status/status_matchers.h"
 
 #include "emulator/plugin/grpc/input/input_dispatcher_interface.h"
+#include "goldfish/avd/avd_properties.h"
+#include "goldfish/avd/avd_universe.h"
 #include "goldfish/avd/multidisplay_config.h"
 #include "input_service.pb.h"
 
@@ -193,6 +195,38 @@ TEST(MultiDisplayConfigTest, ConfiguredSecondaryDisplaysCollectsValidHwDisplayEn
     props.avd_type = ::android::goldfish::DeviceType::kPhone;
     props.avd_api = 29;
     EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+}
+
+TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.avd_api = 26;
+    props.timezone = "America/Los_Angeles";
+    props.hw_config.hw_lcd_density = 420;
+    props.hw_config.vm_heapSize = 256;
+
+    const auto map = BuildBootPropertiesMap(props, "back");
+    EXPECT_THAT(map, testing::UnorderedElementsAre(
+                             testing::Pair("qemu.sf.fake_camera", "back"),
+                             testing::Pair("qemu.sf.lcd_density", "420"),
+                             testing::Pair("net.wifi_mac_prefix", "5554"),
+                             testing::Pair("ro.opengles.version", "196609"),
+                             testing::Pair("dalvik.vm.heapsize", "256m"),
+                             testing::Pair("qemu.timezone", "America/Los_Angeles")));
+}
+
+TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
+    AvdProperties props;
+    props.serial_number = 5556;
+    props.avd_api = 37;
+    props.hw_config.hw_lcd_density = 320;
+    props.hw_config.vm_heapSize = 0;
+
+    const auto map = BuildBootPropertiesMap(props, "none");
+    EXPECT_THAT(map, testing::UnorderedElementsAre(testing::Pair("qemu.sf.fake_camera", "none"),
+                                                   testing::Pair("qemu.sf.lcd_density", "320"),
+                                                   testing::Pair("net.wifi_mac_prefix", "5556"),
+                                                   testing::Pair("ro.opengles.version", "196610")));
 }
 
 }  // namespace

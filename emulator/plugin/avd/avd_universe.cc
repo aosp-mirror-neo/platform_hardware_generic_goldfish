@@ -19,12 +19,47 @@
 #include <string_view>
 #include <utility>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
 #include "android/base/system.h"
+#include "android/goldfish/constants.h"
 
 namespace goldfish::avd {
+
+absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
+        const AvdProperties& avd_props, std::string_view emulated_camera_prop) {
+    using namespace std::string_literals;
+    constexpr int kOpenGlEsMajorVersion = 3;
+    constexpr int kOpenGlEsMajorShift = 16;
+    const int opengles_minor =
+            (avd_props.avd_api <= 0 || avd_props.avd_api >= android::goldfish::kVirtioReadyApiLevel)
+                    ? 2
+                    : 1;
+    const int opengles_version = (kOpenGlEsMajorVersion << kOpenGlEsMajorShift) | opengles_minor;
+    absl::flat_hash_map<std::string, std::string> boot_properties = {
+        {"qemu.sf.fake_camera"s, std::string(emulated_camera_prop)},
+        {"qemu.sf.lcd_density"s, absl::StrCat(avd_props.hw_config.hw_lcd_density)},
+        // This is the same value that is passed to the virtio-wifi module.
+        {"net.wifi_mac_prefix"s, absl::StrCat(avd_props.serial_number)},
+        // Legacy guests (API <= 26) read ro.opengles.version from qemud
+        // boot-properties rather than kernel cmdline; modern qemu-props ignores it.
+        {"ro.opengles.version"s, absl::StrCat(opengles_version)},
+    };
+    if (avd_props.hw_config.vm_heapSize > 0) {
+        // Legacy guests (API <= 27) read dalvik.vm.heapsize from qemud
+        // boot-properties; modern qemu-props ignores it in favor of bootconfig.
+        boot_properties.emplace("dalvik.vm.heapsize"s,
+                                absl::StrCat(avd_props.hw_config.vm_heapSize, "m"));
+    }
+    if (!avd_props.timezone.empty()) {
+        // The guest copies it into persist.sys.timezone.
+        boot_properties.emplace("qemu.timezone"s, avd_props.timezone);
+    }
+    return boot_properties;
+}
 
 AvdUniverse::AvdUniverse(std::unique_ptr<AvdProperties> props,
                          const ::goldfish::system::VirtualClock& virtual_clock)

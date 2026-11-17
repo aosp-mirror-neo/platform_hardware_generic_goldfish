@@ -34,6 +34,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":avd_properties",
+        "//emulator/launcher:constants",
         "//emulator/libs/async:async_api",
         "//emulator/libs/sensors:physical_model",
         "//emulator/libs/snapshottable",
@@ -46,6 +47,8 @@ cc_library(
         "//emulator/plugin/hal/multidisplay",
         "//emulator/plugin/vminterface",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
     ],
@@ -202,6 +205,8 @@ cc_test(
     size = "small",
     srcs = ["fake_avd_universe_test.cc"],
     deps = [
+        ":avd_properties",
+        ":avd_universe",
         ":fake_avd_universe",
         ":multidisplay_config",
         "//emulator/libs/async:async_testing",
@@ -210,6 +215,7 @@ cc_test(
         # pulls in through //emulator/plugin/hal/multidisplay.
         "//emulator/plugin/display:test-display",
         "//emulator/plugin/grpc/input:input_dispatcher_interface",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@aemu//protos/services_v2:input_service_cc_proto",
