@@ -86,14 +86,14 @@ class HttpSession : public std::enable_shared_from_this<HttpSession> {
      */
     static std::shared_ptr<HttpSession> Create(std::shared_ptr<async::AsyncSocket> socket,
                                                async::EventLoop* loop, const HttpRouter* router,
-                                               size_t max_payload_size = 64 * 1024 * 1024,
-                                               HttpHandler not_found_handler = nullptr,
-                                               AccessLogger access_logger = nullptr,
+                                               size_t max_payload_size,
+                                               HttpHandler not_found_handler,
+                                               AccessLogger access_logger,
                                                network::Endpoint client_endpoint = {});
 
     HttpSession(Passkey, std::shared_ptr<async::AsyncSocket> socket, async::EventLoop* loop,
                 const HttpRouter* router, size_t max_payload_size, HttpHandler not_found_handler,
-                AccessLogger access_logger, network::Endpoint client_endpoint = {});
+                AccessLogger access_logger, network::Endpoint client_endpoint);
     ~HttpSession();
 
     HttpSession(const HttpSession&) = delete;

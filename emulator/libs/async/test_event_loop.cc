@@ -195,7 +195,7 @@ TestEventLoopImpl::TestEventLoopImpl(std::string name)
 TestEventLoopImpl::~TestEventLoopImpl() {
     if (GetState() != LooperStatusEvent::State::kShuttingDown &&
         GetState() != LooperStatusEvent::State::kFinished) {
-        ShutdownAndWait().IgnoreError();
+        ShutdownAndWait(kDefaultShutdownTimeout).IgnoreError();
     }
     {
         absl::MutexLock lock(&mutex_);

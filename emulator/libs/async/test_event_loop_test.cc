@@ -188,7 +188,7 @@ TEST(TestEventLoop, ShutdownClearsPendingTasks) {
     loop->Post([&]() { executed = true; }).IgnoreError();
     loop->Post([&]() { executed = true; }, absl::Milliseconds(100)).IgnoreError();
 
-    loop->ShutdownAndWait().IgnoreError();
+    loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     loop->RunAll();
     loop->AdvanceClock(absl::Milliseconds(100));
 
@@ -440,7 +440,7 @@ TEST(TestEventLoop, FlushReturnsUnderSteadyTraffic) {
 
 TEST(TestEventLoop, StateIsFinishedAfterShutdownCompletes) {
     auto loop = TestEventLoop::Create();
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
 
     EXPECT_EQ(loop->GetState(), LooperStatusEvent::State::kFinished);
 }

@@ -177,9 +177,11 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
      */
     const std::string& GetName() const { return name_; }
 
-    absl::Status ShutdownAndWait(absl::Duration timeout = absl::ZeroDuration()) {
+    static constexpr absl::Duration kDefaultShutdownTimeout = absl::Seconds(5);
+
+    absl::Status ShutdownAndWait(absl::Duration timeout) {
         auto future = Shutdown();
-        if (timeout != absl::ZeroDuration()) {
+        if (timeout < absl::InfiniteDuration()) {
             if (future.wait_for(absl::ToChronoNanoseconds(timeout)) != std::future_status::ready) {
                 return absl::DeadlineExceededError(
                         "Loop shutdown did not return a result within the deadline");

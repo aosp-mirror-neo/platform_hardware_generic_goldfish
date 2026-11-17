@@ -63,7 +63,7 @@ class FoldableModel {
                         ParameterValueType value_type = ParameterValueType::kCurrent) const;
     void SetHingeAngle(uint32_t hinge_index, float degrees, PhysicalInterpolation mode);
 
-    float GetPosture(ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
+    float GetPosture(ParameterValueType parameter_value_type) const;
     void SetPosture(float posture, PhysicalInterpolation mode);
 
     float GetRollable(uint32_t index, ParameterValueType parameter_value_type) const;

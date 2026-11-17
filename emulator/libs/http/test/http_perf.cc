@@ -773,7 +773,8 @@ void BmHttpSessionReset(benchmark::State& state) {
     router.AddRoute(HttpMethod::kGet, "/healthz", [](const HttpRequest&) {
         return HttpResponse::String("ok", 200, "text/plain");
     });
-    auto session = HttpSession::Create(/*socket=*/nullptr, /*loop=*/nullptr, &router);
+    auto session = HttpSession::Create(/*socket=*/nullptr, /*loop=*/nullptr, &router,
+                                       size_t{64} * 1024 * 1024, nullptr, nullptr);
     // Warm up the session with one Keep-Alive request so current_request_.headers_
     // has an allocated backing table, matching a steady-state Keep-Alive connection.
     constexpr std::string_view kWarmupRequest =
@@ -1011,7 +1012,8 @@ void BmSendRawStreamChunk(benchmark::State& state) {
                                                      200);
                                  captured_writer = std::move(writer);
                              });
-    auto session = HttpSession::Create(sock, /*loop=*/nullptr, &router);
+    auto session = HttpSession::Create(sock, /*loop=*/nullptr, &router, size_t{64} * 1024 * 1024,
+                                       nullptr, nullptr);
     session->OnDataReceived("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
 
     const std::string chunk(4096, 'x');

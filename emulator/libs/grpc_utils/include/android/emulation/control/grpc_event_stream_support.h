@@ -264,7 +264,7 @@ class UniqueEventStreamWriter final
      *                    Protobuf message `T`.
      * @param filter_fn Optional predicate to filter incoming events before deduplication.
      */
-    explicit UniqueEventStreamWriter(ChangeSupport* source, PopulateStateFn populate_fn = nullptr,
+    explicit UniqueEventStreamWriter(ChangeSupport* source, PopulateStateFn populate_fn,
                                      FilterPredicate filter_fn = nullptr)
             : BaseEventStreamWriter<T, T, Source, max_queue_size, recycle_size, Reactor>(source)
             , filter_fn_(std::move(filter_fn)) {

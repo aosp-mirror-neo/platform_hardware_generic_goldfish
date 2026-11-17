@@ -67,7 +67,7 @@ MultiStreamProfile BuildMultiStreamProfile(uint16_t max_width, uint16_t max_heig
 }
 
 std::unique_ptr<VirtualsceneImageProvider> CreateColorProvider() {
-    ver_initialize({});
+    ver_initialize({}, {});
     VirtualsceneImageProvider::CreateArgs create_args{
         .sceneConfig = VerSceneConfig(VerSceneConfig::Mode::Color, "#336699"),
         .physicalModel = nullptr,

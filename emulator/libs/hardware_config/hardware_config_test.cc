@@ -64,7 +64,7 @@ TEST(HardwareConfigTest, DefaultConstructorPopulatesHardwarePropertiesDefaults) 
 }
 
 TEST(HardwareConfigTest, LoadEmptyIniRetainsDefaults) {
-    IniFile empty_ini;
+    IniFile empty_ini(std::filesystem::path{});
     HardwareConfig hw;
     hw.Load(empty_ini);
 

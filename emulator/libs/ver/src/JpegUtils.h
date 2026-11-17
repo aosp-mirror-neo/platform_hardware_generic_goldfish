@@ -60,14 +60,12 @@ class JpegUtils {
     // Reuses out_buffer if it already has sufficient capacity (zero heap
     // allocations for streaming).
     static bool DecompressFromMemory(const uint8_t* jpeg_data, size_t jpeg_size,
-                                     std::vector<uint8_t>& out_buffer,
-                                     JpegImageInfo* out_info = nullptr,
-                                     const JpegDecompressOptions& options = {});
+                                     std::vector<uint8_t>& out_buffer, JpegImageInfo* out_info,
+                                     const JpegDecompressOptions& options);
 
     // Decompresses a JPEG image from a file on disk.
     static bool DecompressFromFile(const std::string& filepath, std::vector<uint8_t>& out_buffer,
-                                   JpegImageInfo* out_info = nullptr,
-                                   const JpegDecompressOptions& options = {});
+                                   JpegImageInfo* out_info, const JpegDecompressOptions& options);
 };
 
 }  // namespace ver

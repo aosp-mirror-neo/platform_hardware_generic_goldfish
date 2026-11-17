@@ -82,7 +82,7 @@ class Scene {
     //             this argument to disallow frame time updates, so such
     //             animations would keep working as expected when animations are
     //             paused.
-    void update(bool updateTime = true);
+    void update(bool updateTime);
 
     // Returns a hash value based on the scene contents and animations. Can be
     // used to cache the results of a view and check if anything has changed.

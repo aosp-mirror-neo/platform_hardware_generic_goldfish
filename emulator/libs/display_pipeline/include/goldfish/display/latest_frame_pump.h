@@ -103,7 +103,7 @@ class LatestFramePump : public std::enable_shared_from_this<LatestFramePump> {
                       worker, std::move(process), std::move(finish)) {}
 
     LatestFramePump(ResolveSourceFn resolve, async::EventLoop* worker, ProcessFrameFn process,
-                    FinishFn finish = {});
+                    FinishFn finish);
 
     /**
      * Marks the pump dirty for a new frame or rotation event without blocking

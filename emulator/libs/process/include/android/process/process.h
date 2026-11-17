@@ -254,7 +254,7 @@ class NullOverseer : public ProcessOverseer {
  */
 class ObservableProcess : public Process {
   public:
-    explicit ObservableProcess(bool daemon = false, bool inherit = false)
+    explicit ObservableProcess(bool daemon, bool inherit = false)
             : daemon_(daemon), inherit_(inherit) {}
 
     // Kills the process..

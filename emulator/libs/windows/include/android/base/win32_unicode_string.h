@@ -117,8 +117,8 @@ class Win32UnicodeString {
     // input of size |len|, or, if |len| is -1, the size needed to convert a
     // zero-terminated string, including the terminator character, or negative -
     // if the size can't be calculated
-    static int calcUtf8BufferLength(const wchar_t* str, int len = -1);
-    static int calcUtf16BufferLength(const char* str, int len = -1);
+    static int calcUtf8BufferLength(const wchar_t* str, int len);
+    static int calcUtf16BufferLength(const char* str, int len);
 
     // The following two functions convert |str| into the output buffer, instead
     // of dynamically allocated class object.
@@ -138,8 +138,8 @@ class Win32UnicodeString {
     //  bad characters in the input string, even OS failure. So make sure
     //  you do the call to getUtf<*>BufferLength() and all parameters are
     //  correct - if you need to know the exact reason and not just "can't" one.
-    static int convertToUtf8(char* outStr, int outLen, const wchar_t* str, int len = -1);
-    static int convertFromUtf8(wchar_t* outStr, int outLen, const char* str, int len = -1);
+    static int convertToUtf8(char* outStr, int outLen, const wchar_t* str, int len);
+    static int convertFromUtf8(wchar_t* outStr, int outLen, const char* str, int len);
 
   private:
     wchar_t* str_{nullptr};

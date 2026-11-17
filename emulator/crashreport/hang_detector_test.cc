@@ -120,7 +120,8 @@ TEST_F(HangDetectorTest, BlockedLoopTriggersHang) {
 
     // Wait for loop to shutdown as the hang task is referencing the hang notification which gets
     // destroyed before the loop.
-    event_loop->ShutdownAndWait().IgnoreError();
+    EXPECT_THAT(event_loop->ShutdownAndWait(goldfish::async::ThreadedEventLoop::GetTimeout()),
+                absl_testing::IsOk());
 }
 
 TEST_F(HangDetectorTest, BlockedLoopIgnoredWhenVmStopped) {
@@ -147,7 +148,8 @@ TEST_F(HangDetectorTest, BlockedLoopIgnoredWhenVmStopped) {
     // Unblock and clean up
     hang.Notify();
     mHangDetector->RemoveWatchedLooper(*event_loop);
-    event_loop->ShutdownAndWait().IgnoreError();
+    EXPECT_THAT(event_loop->ShutdownAndWait(goldfish::async::ThreadedEventLoop::GetTimeout()),
+                absl_testing::IsOk());
 }
 
 TEST_F(HangDetectorTest, HangCheckSuspendedAndResetAcrossSaveVmTransition) {
@@ -184,7 +186,8 @@ TEST_F(HangDetectorTest, HangCheckSuspendedAndResetAcrossSaveVmTransition) {
 
     hang.Notify();
     mHangDetector->RemoveWatchedLooper(*event_loop);
-    event_loop->ShutdownAndWait().IgnoreError();
+    EXPECT_THAT(event_loop->ShutdownAndWait(goldfish::async::ThreadedEventLoop::GetTimeout()),
+                absl_testing::IsOk());
 }
 
 TEST_F(HangDetectorTest, ResumedVmDetectsSubsequentHang) {
@@ -211,7 +214,8 @@ TEST_F(HangDetectorTest, ResumedVmDetectsSubsequentHang) {
 
     hang.Notify();
     mHangDetector->RemoveWatchedLooper(*event_loop);
-    event_loop->ShutdownAndWait().IgnoreError();
+    EXPECT_THAT(event_loop->ShutdownAndWait(goldfish::async::ThreadedEventLoop::GetTimeout()),
+                absl_testing::IsOk());
 }
 
 TEST_F(HangDetectorTest, NoHangCallbackDeadlockWhenRemovingLooper) {
@@ -229,7 +233,7 @@ TEST_F(HangDetectorTest, NoHangCallbackDeadlockWhenRemovingLooper) {
     // simulating concurrent looper removal upon hang detection.
     std::thread remove_thread([&]() {
         hang_cb_called.WaitForNotification();
-        event_loop->ShutdownAndWait().IgnoreError();
+        EXPECT_THAT(event_loop->ShutdownAndWait(absl::Seconds(10)), absl_testing::IsOk());
         remove_completed.Notify();
     });
 
@@ -283,7 +287,8 @@ TEST_F(HangDetectorTest, RemoveWatchedLooperAfterStopNoCrash) {
     // Verify calling RemoveWatchedLooper after Stop() is safe and does not crash or assert
     EXPECT_NO_FATAL_FAILURE(mHangDetector->RemoveWatchedLooper(*event_loop));
 
-    event_loop->ShutdownAndWait().IgnoreError();
+    EXPECT_THAT(event_loop->ShutdownAndWait(goldfish::async::ThreadedEventLoop::GetTimeout()),
+                absl_testing::IsOk());
 }
 
 TEST_F(HangDetectorTest, PredicateOfRemovedLooperIsNotCalledAgain) {

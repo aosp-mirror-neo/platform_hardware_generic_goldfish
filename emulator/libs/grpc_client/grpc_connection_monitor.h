@@ -49,8 +49,7 @@ class GrpcConnectionMonitor {
      * @param target Target address of the channel for diagnostic error messages.
      */
     explicit GrpcConnectionMonitor(const std::shared_ptr<grpc::Channel>& channel,
-                                   StateChangeCallback on_state_change = nullptr,
-                                   std::string target = {});
+                                   StateChangeCallback on_state_change, std::string target);
 
     /**
      * @brief Destructor that stops the monitoring thread.

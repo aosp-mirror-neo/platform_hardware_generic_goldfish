@@ -157,7 +157,7 @@ static void BM_EventLoop_PostAndWait(benchmark::State& state) {
         benchmark::DoNotOptimize(res);
     }
 
-    loop->ShutdownAndWait().IgnoreError();
+    loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (loop_thread.joinable()) {
         loop_thread.join();
     }
@@ -185,7 +185,7 @@ static void BM_EventLoop_PipelineThroughput(benchmark::State& state) {
         counter.Wait();
     }
 
-    loop->ShutdownAndWait().IgnoreError();
+    loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (loop_thread.joinable()) {
         loop_thread.join();
     }
@@ -216,7 +216,7 @@ static void BM_EventLoop_ValueReturning_PipelineThroughput(benchmark::State& sta
         counter.Wait();
     }
 
-    loop->ShutdownAndWait().IgnoreError();
+    loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (loop_thread.joinable()) {
         loop_thread.join();
     }
@@ -253,7 +253,7 @@ static void BM_EventLoop_ConcurrentContention(benchmark::State& state) {
         counter.Wait();
     }
 
-    loop->ShutdownAndWait().IgnoreError();
+    loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (loop_thread.joinable()) {
         loop_thread.join();
     }

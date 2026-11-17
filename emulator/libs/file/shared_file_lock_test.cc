@@ -59,18 +59,18 @@ TEST(ScopedSharedFileLockTest, SharedReadAllowsMultipleConcurrentReaders) {
     const TestTempDir temp_dir("shared_lock_readers");
     const std::filesystem::path lock_path = temp_dir.Path() / "multiinstance.lock";
 
-    absl::StatusOr<ScopedSharedFileLock> reader_1 =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+    absl::StatusOr<ScopedSharedFileLock> reader_1 = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
     ASSERT_THAT(reader_1, IsOk());
     EXPECT_EQ(reader_1->Mode(), LockShareMode::kSharedRead);
     EXPECT_EQ(reader_1->LockPath(), lock_path);
 
-    absl::StatusOr<ScopedSharedFileLock> reader_2 =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+    absl::StatusOr<ScopedSharedFileLock> reader_2 = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
     ASSERT_THAT(reader_2, IsOk());
 
-    absl::StatusOr<ScopedSharedFileLock> reader_3 =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+    absl::StatusOr<ScopedSharedFileLock> reader_3 = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
     ASSERT_THAT(reader_3, IsOk());
 }
 
@@ -80,39 +80,43 @@ TEST(ScopedSharedFileLockTest, EnforcesOneWriterXorManyReadersConflictMatrix) {
 
     // Reader blocks Writer.
     {
-        absl::StatusOr<ScopedSharedFileLock> reader_1 =
-                ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+        absl::StatusOr<ScopedSharedFileLock> reader_1 = ScopedSharedFileLock::Acquire(
+                lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
         ASSERT_THAT(reader_1, IsOk());
         {
-            absl::StatusOr<ScopedSharedFileLock> reader_2 =
-                    ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+            absl::StatusOr<ScopedSharedFileLock> reader_2 = ScopedSharedFileLock::Acquire(
+                    lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
             ASSERT_THAT(reader_2, IsOk());
 
-            EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite),
+            EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite,
+                                                      absl::ZeroDuration(), {}),
                         StatusIs(absl::StatusCode::kUnavailable));
         }
 
         // reader_2 destroyed, reader_1 still held -> Writer remains blocked.
-        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite),
+        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite,
+                                                  absl::ZeroDuration(), {}),
                     StatusIs(absl::StatusCode::kUnavailable));
     }
 
     // All readers released -> Writer now succeeds, and blocks both Reader and Writer.
     {
-        absl::StatusOr<ScopedSharedFileLock> writer =
-                ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite);
+        absl::StatusOr<ScopedSharedFileLock> writer = ScopedSharedFileLock::Acquire(
+                lock_path, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
         ASSERT_THAT(writer, IsOk());
         EXPECT_EQ(writer->Mode(), LockShareMode::kExclusiveWrite);
 
-        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead),
+        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead,
+                                                  absl::ZeroDuration(), {}),
                     StatusIs(absl::StatusCode::kUnavailable));
-        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite),
+        EXPECT_THAT(ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite,
+                                                  absl::ZeroDuration(), {}),
                     StatusIs(absl::StatusCode::kUnavailable));
     }
 
     // Writer released -> Reader succeeds again.
-    absl::StatusOr<ScopedSharedFileLock> reader =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+    absl::StatusOr<ScopedSharedFileLock> reader = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
     EXPECT_THAT(reader, IsOk());
 }
 
@@ -122,8 +126,8 @@ TEST(ScopedSharedFileLockTest, HandlesNonAsciiLockPath) {
     ASSERT_THAT(android::base::file::mkdir_recursive(unicode_dir, 0755), IsOk());
 
     const std::filesystem::path lock_path = unicode_dir / "multiinstance.lock";
-    absl::StatusOr<ScopedSharedFileLock> writer =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite);
+    absl::StatusOr<ScopedSharedFileLock> writer = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
     ASSERT_THAT(writer, IsOk());
     EXPECT_TRUE(android::base::file::exists(lock_path));
 }
@@ -133,19 +137,20 @@ TEST(ScopedSharedFileLockTest, MoveConstructorAndMoveAssignmentMaintainLock) {
     const std::filesystem::path path_a = temp_dir.Path() / "a.lock";
     const std::filesystem::path path_b = temp_dir.Path() / "b.lock";
 
-    absl::StatusOr<ScopedSharedFileLock> lock_a =
-            ScopedSharedFileLock::Acquire(path_a, LockShareMode::kExclusiveWrite);
+    absl::StatusOr<ScopedSharedFileLock> lock_a = ScopedSharedFileLock::Acquire(
+            path_a, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
     ASSERT_THAT(lock_a, IsOk());
 
     ScopedSharedFileLock moved(std::move(*lock_a));
     EXPECT_EQ(moved.LockPath(), path_a);
     EXPECT_EQ(moved.Mode(), LockShareMode::kExclusiveWrite);
-    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_a, LockShareMode::kSharedRead),
+    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_a, LockShareMode::kSharedRead,
+                                              absl::ZeroDuration(), {}),
                 StatusIs(absl::StatusCode::kUnavailable));
 
     {
-        absl::StatusOr<ScopedSharedFileLock> lock_b =
-                ScopedSharedFileLock::Acquire(path_b, LockShareMode::kSharedRead);
+        absl::StatusOr<ScopedSharedFileLock> lock_b = ScopedSharedFileLock::Acquire(
+                path_b, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
         ASSERT_THAT(lock_b, IsOk());
         moved = std::move(*lock_b);
     }
@@ -153,8 +158,11 @@ TEST(ScopedSharedFileLockTest, MoveConstructorAndMoveAssignmentMaintainLock) {
     // Moving path_b into |moved| must have released path_a and kept path_b locked.
     EXPECT_EQ(moved.LockPath(), path_b);
     EXPECT_EQ(moved.Mode(), LockShareMode::kSharedRead);
-    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_a, LockShareMode::kExclusiveWrite), IsOk());
-    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_b, LockShareMode::kExclusiveWrite),
+    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_a, LockShareMode::kExclusiveWrite,
+                                              absl::ZeroDuration(), {}),
+                IsOk());
+    EXPECT_THAT(ScopedSharedFileLock::Acquire(path_b, LockShareMode::kExclusiveWrite,
+                                              absl::ZeroDuration(), {}),
                 StatusIs(absl::StatusCode::kUnavailable));
 }
 
@@ -162,8 +170,8 @@ TEST(ScopedSharedFileLockTest, TimeoutRetriesAndAcquiresWhenWriterReleases) {
     const TestTempDir temp_dir("shared_lock_timeout_ok");
     const std::filesystem::path lock_path = temp_dir.Path() / "multiinstance.lock";
 
-    absl::StatusOr<ScopedSharedFileLock> acquired_writer =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite);
+    absl::StatusOr<ScopedSharedFileLock> acquired_writer = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
     ASSERT_THAT(acquired_writer, IsOk());
     std::optional<ScopedSharedFileLock> writer(*std::move(acquired_writer));
 
@@ -189,8 +197,8 @@ TEST(ScopedSharedFileLockTest, TimeoutExpiresDeterministicallyViaTestClock) {
     const TestTempDir temp_dir("shared_lock_timeout_expire");
     const std::filesystem::path lock_path = temp_dir.Path() / "multiinstance.lock";
 
-    absl::StatusOr<ScopedSharedFileLock> reader =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kSharedRead);
+    absl::StatusOr<ScopedSharedFileLock> reader = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kSharedRead, absl::ZeroDuration(), {});
     ASSERT_THAT(reader, IsOk());
 
     AutoAdvancingClock clock(absl::FromUnixSeconds(2000));
@@ -213,8 +221,8 @@ TEST(ScopedSharedFileLockTest, ChildProcessDoesNotInheritOpenLockDescriptor) {
 
     std::unique_ptr<ObservableProcess> child;
     {
-        absl::StatusOr<ScopedSharedFileLock> writer =
-                ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite);
+        absl::StatusOr<ScopedSharedFileLock> writer = ScopedSharedFileLock::Acquire(
+                lock_path, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
         ASSERT_THAT(writer, IsOk());
 
         child = Command::Create({SleepExecutablePath(), "--sleep", "60s"}).Execute();
@@ -226,8 +234,8 @@ TEST(ScopedSharedFileLockTest, ChildProcessDoesNotInheritOpenLockDescriptor) {
     // the parent would leave the kernel flock / Win32 share lock held by |child|.
     ASSERT_TRUE(child->IsAlive());
 
-    absl::StatusOr<ScopedSharedFileLock> reacquired =
-            ScopedSharedFileLock::Acquire(lock_path, LockShareMode::kExclusiveWrite);
+    absl::StatusOr<ScopedSharedFileLock> reacquired = ScopedSharedFileLock::Acquire(
+            lock_path, LockShareMode::kExclusiveWrite, absl::ZeroDuration(), {});
     EXPECT_THAT(reacquired, IsOk());
     EXPECT_TRUE(child->Terminate());
 }

@@ -98,7 +98,7 @@ TEST(InertialModel, ConvergeToPosition) {
 
     inertialModel.SetCurrentTime(1000000000UL);
 
-    glm::vec3 currentPosition(inertialModel.GetPosition());
+    glm::vec3 currentPosition(inertialModel.GetPosition(ParameterValueType::kCurrent));
     EXPECT_NEAR(targetPosition.x, currentPosition.x, 0.01f);
     EXPECT_NEAR(targetPosition.y, currentPosition.y, 0.01f);
     EXPECT_NEAR(targetPosition.z, currentPosition.z, 0.01f);
@@ -124,7 +124,7 @@ TEST(InertialModel, ZeroAcceleration) {
     // at 2 seconds the target is still at (2, 3, 4);
     inertialModel.SetTargetPosition(targetPosition, PhysicalInterpolation::kStep);
     // the acceleration is expected to be close to zero at this point.
-    glm::vec3 currentPosition(inertialModel.GetPosition());
+    glm::vec3 currentPosition(inertialModel.GetPosition(ParameterValueType::kCurrent));
     EXPECT_NEAR(targetPosition.x, currentPosition.x, 0.01f);
     EXPECT_NEAR(targetPosition.y, currentPosition.y, 0.01f);
     EXPECT_NEAR(targetPosition.z, currentPosition.z, 0.01f);
@@ -212,7 +212,8 @@ TEST(InertialModel, SmoothAcceleration) {
         integratedVelocity += timeIncrement * inertialModel.GetAcceleration();
         doubleIntegratedPosition += timeIncrement * integratedVelocity;
 
-        singleIntegratedPosition += timeIncrement * inertialModel.GetVelocity();
+        singleIntegratedPosition +=
+                timeIncrement * inertialModel.GetVelocity(ParameterValueType::kCurrent);
     }
 
     EXPECT_NEAR(doubleIntegratedPosition.x, targetPosition.x, 0.05f);
@@ -247,7 +248,8 @@ TEST(InertialModel, MultipleTargets) {
         integratedVelocity += timeIncrement * inertialModel.GetAcceleration();
         doubleIntegratedPosition += timeIncrement * integratedVelocity;
 
-        singleIntegratedPosition += timeIncrement * inertialModel.GetVelocity();
+        singleIntegratedPosition +=
+                timeIncrement * inertialModel.GetVelocity(ParameterValueType::kCurrent);
     }
 
     glm::vec3 targetPosition(-4.0f, 12.0f, 9.0f);
@@ -258,7 +260,8 @@ TEST(InertialModel, MultipleTargets) {
         integratedVelocity += timeIncrement * inertialModel.GetAcceleration();
         doubleIntegratedPosition += timeIncrement * integratedVelocity;
 
-        singleIntegratedPosition += timeIncrement * inertialModel.GetVelocity();
+        singleIntegratedPosition +=
+                timeIncrement * inertialModel.GetVelocity(ParameterValueType::kCurrent);
     }
 
     EXPECT_NEAR(doubleIntegratedPosition.x, targetPosition.x, 0.05f);
@@ -409,7 +412,7 @@ TEST(InertialModel, IntermediateValuesDuringInterpolation) {
         integratedVelocity += timeIncrementSeconds * inertialModel.GetAcceleration();
         doubleIntegratedPosition += timeIncrementSeconds * integratedVelocity;
 
-        const glm::vec3 measuredVelocity = inertialModel.GetVelocity();
+        const glm::vec3 measuredVelocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
         EXPECT_NEAR(measuredVelocity.x, integratedVelocity.x, epsilon);
         EXPECT_NEAR(measuredVelocity.y, integratedVelocity.y, epsilon);
         EXPECT_NEAR(measuredVelocity.z, integratedVelocity.z, epsilon);
@@ -434,7 +437,7 @@ TEST(InertialModel, IntermediateValuesDuringInterpolation) {
     EXPECT_NEAR(measuredAcceleration.y, 0.0f, epsilon);
     EXPECT_NEAR(measuredAcceleration.z, 0.0f, epsilon);
 
-    const glm::vec3 measuredVelocity = inertialModel.GetVelocity();
+    const glm::vec3 measuredVelocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
     EXPECT_NEAR(measuredVelocity.x, 0.0f, epsilon);
     EXPECT_NEAR(measuredVelocity.y, 0.0f, epsilon);
     EXPECT_NEAR(measuredVelocity.z, 0.0f, epsilon);
@@ -475,7 +478,7 @@ TEST(InertialModel, AmbientMotion) {
         integratedVelocity += timeIncrementSeconds * inertialModel.GetAcceleration();
         doubleIntegratedPosition += timeIncrementSeconds * integratedVelocity;
 
-        const glm::vec3 measuredVelocity = inertialModel.GetVelocity();
+        const glm::vec3 measuredVelocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
         EXPECT_NEAR(measuredVelocity.x, integratedVelocity.x, epsilon);
         EXPECT_NEAR(measuredVelocity.y, integratedVelocity.y, epsilon);
         EXPECT_NEAR(measuredVelocity.z, integratedVelocity.z, epsilon);
@@ -513,7 +516,7 @@ TEST(InertialModel, AmbientMotion) {
     EXPECT_NEAR(measuredAcceleration.y, 0.0f, epsilon);
     EXPECT_NEAR(measuredAcceleration.z, 0.0f, epsilon);
 
-    const glm::vec3 measuredVelocity = inertialModel.GetVelocity();
+    const glm::vec3 measuredVelocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
     EXPECT_NEAR(measuredVelocity.x, 0.0f, epsilon);
     EXPECT_NEAR(measuredVelocity.y, 0.0f, epsilon);
     EXPECT_NEAR(measuredVelocity.z, 0.0f, epsilon);
@@ -751,8 +754,8 @@ TEST(InertialModel, ManyTargets) {
                                         PhysicalInterpolation::kSmooth);
     }
 
-    glm::vec3 position = inertialModel.GetPosition();
-    glm::vec3 velocity = inertialModel.GetVelocity();
+    glm::vec3 position = inertialModel.GetPosition(ParameterValueType::kCurrent);
+    glm::vec3 velocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
 
     inertialModel.SetCurrentTime(1000ULL * 50000000ULL);
     inertialModel.SetTargetPosition(finalPosition, PhysicalInterpolation::kSmooth);
@@ -766,7 +769,7 @@ TEST(InertialModel, ManyTargets) {
         position += timeIncrement * velocity;
     }
 
-    const glm::vec3 measuredPosition = inertialModel.GetPosition();
+    const glm::vec3 measuredPosition = inertialModel.GetPosition(ParameterValueType::kCurrent);
 
     EXPECT_NEAR(measuredPosition.x, position.x, 0.05f);
     EXPECT_NEAR(measuredPosition.y, position.y, 0.05f);
@@ -797,8 +800,8 @@ TEST(InertialModel, ManyTargetVelocities) {
     inertialModel.SetTargetVelocity(glm::vec3(0.0f), PhysicalInterpolation::kSmooth);
     inertialModel.SetCurrentTime(1000ULL * 50000000ULL);
 
-    glm::vec3 position = inertialModel.GetPosition();
-    glm::vec3 velocity = inertialModel.GetVelocity();
+    glm::vec3 position = inertialModel.GetPosition(ParameterValueType::kCurrent);
+    glm::vec3 velocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
 
     EXPECT_NEAR(0.0f, velocity.x, 0.000001f);
     EXPECT_NEAR(0.0f, velocity.y, 0.000001f);
@@ -815,7 +818,7 @@ TEST(InertialModel, ManyTargetVelocities) {
         position += timeIncrement * velocity;
     }
 
-    const glm::vec3 measuredPosition = inertialModel.GetPosition();
+    const glm::vec3 measuredPosition = inertialModel.GetPosition(ParameterValueType::kCurrent);
 
     EXPECT_NEAR(measuredPosition.x, position.x, 0.05f);
     EXPECT_NEAR(measuredPosition.y, position.y, 0.05f);
@@ -825,7 +828,7 @@ TEST(InertialModel, ManyTargetVelocities) {
     EXPECT_NEAR(finalPosition.y, position.y, 0.05f);
     EXPECT_NEAR(finalPosition.z, position.z, 0.05f);
 
-    const glm::vec3 measuredVelocity = inertialModel.GetVelocity();
+    const glm::vec3 measuredVelocity = inertialModel.GetVelocity(ParameterValueType::kCurrent);
 
     EXPECT_NEAR(measuredVelocity.x, velocity.x, 0.01f);
     EXPECT_NEAR(measuredVelocity.y, velocity.y, 0.01f);

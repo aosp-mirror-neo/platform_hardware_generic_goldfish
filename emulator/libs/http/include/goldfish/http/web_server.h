@@ -201,7 +201,7 @@ class WebServer {
      * @param blocking If true, blocks the current thread until Stop() is invoked.
      * @return absl::OkStatus() on success, or an error status on failure.
      */
-    [[nodiscard]] absl::Status Start(bool blocking = false);
+    [[nodiscard]] absl::Status Start(bool blocking);
 
     /**
      * @brief Stops the server listener and cleanly drains active HTTP sessions.

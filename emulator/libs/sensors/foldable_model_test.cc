@@ -103,14 +103,16 @@ TEST(FoldableModelTest, SetHingeAngleUpdatesPosture) {
     model->SetHingeAngle(0, 90.0f, PhysicalInterpolation::kStep);
     EXPECT_FLOAT_EQ(model->GetHingeAngle(0), 90.0f);
     EXPECT_EQ(model->GetFoldablePosture(), FoldablePostures::kHalfOpened);
-    EXPECT_FLOAT_EQ(model->GetPosture(), static_cast<float>(FoldablePostures::kHalfOpened));
+    EXPECT_FLOAT_EQ(model->GetPosture(ParameterValueType::kCurrent),
+                    static_cast<float>(FoldablePostures::kHalfOpened));
     EXPECT_FALSE(model->IsFolded());
 
     // Move into kClosed range (0-30)
     model->SetHingeAngle(0, 0.0f, PhysicalInterpolation::kStep);
     EXPECT_FLOAT_EQ(model->GetHingeAngle(0), 0.0f);
     EXPECT_EQ(model->GetFoldablePosture(), FoldablePostures::kClosed);
-    EXPECT_FLOAT_EQ(model->GetPosture(), static_cast<float>(FoldablePostures::kClosed));
+    EXPECT_FLOAT_EQ(model->GetPosture(ParameterValueType::kCurrent),
+                    static_cast<float>(FoldablePostures::kClosed));
     EXPECT_TRUE(model->IsFolded());
 
     // Move back to kOpened range (150-180)

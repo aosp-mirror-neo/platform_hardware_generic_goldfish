@@ -106,13 +106,11 @@ class InertialModel {
      * Gets current simulated state and sensor values of the modeled object at
      * the most recently set current time (from setCurrentTime).
      */
-    glm::vec3 GetPosition(
-            ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
-    glm::vec3 GetVelocity(
-            ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
+    glm::vec3 GetPosition(ParameterValueType parameter_value_type) const;
+    glm::vec3 GetVelocity(ParameterValueType parameter_value_type) const;
     glm::vec3 GetAcceleration(
             ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
-    glm::vec3 GetJerk(ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
+    glm::vec3 GetJerk(ParameterValueType parameter_value_type) const;
     glm::quat GetRotation(
             ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
     // rotational velocity as rotation around (x, y, z) axis in rad/s
@@ -122,8 +120,7 @@ class InertialModel {
     /*
      * Gets half the width of the ambient motion bounding box.
      */
-    float GetAmbientMotion(
-            ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;
+    float GetAmbientMotion(ParameterValueType parameter_value_type) const;
 
     float GetWristTilt(
             ParameterValueType parameter_value_type = ParameterValueType::kCurrent) const;

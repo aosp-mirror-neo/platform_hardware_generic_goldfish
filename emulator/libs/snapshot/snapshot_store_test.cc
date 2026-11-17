@@ -38,10 +38,10 @@ using ::testing::Eq;
 // by the launcher from kSnapshotVersionBase, the gfxstream version and the
 // selected virtio-gpu device.
 constexpr int kTestGfxstreamVersion = 7;
-constexpr int kTestVersion = MakeSnapshotVersion(kTestGfxstreamVersion);
-static_assert(kTestVersion ==
-              ((7 << 16) | (static_cast<int>(SnapshotGpuDevice::kGfxstream) << 14) |
-               kSnapshotVersionBase));
+constexpr int kTestVersion =
+        MakeSnapshotVersion(kTestGfxstreamVersion, SnapshotGpuDevice::kGfxstream);
+static_assert(kTestVersion == ((7 << 16) | (static_cast<int>(SnapshotGpuDevice::kGfxstream) << 14) |
+                               kSnapshotVersionBase));
 
 class SnapshotStoreTest : public ::testing::Test {
   protected:
@@ -56,10 +56,11 @@ class SnapshotStoreTest : public ::testing::Test {
 };
 
 TEST(MakeSnapshotVersionTest, LayoutAndHistory) {
-    EXPECT_EQ(MakeSnapshotVersion(1) & 0x3FFF, kSnapshotVersionBase);
-    EXPECT_EQ(MakeSnapshotVersion(1) >> 16, 1);
-    EXPECT_GT(MakeSnapshotVersion(1), 0);
-    EXPECT_GT(MakeSnapshotVersion((1 << 15) - 1), 0) << "bit 31 must stay clear";
+    EXPECT_EQ(MakeSnapshotVersion(1, SnapshotGpuDevice::kGfxstream) & 0x3FFF, kSnapshotVersionBase);
+    EXPECT_EQ(MakeSnapshotVersion(1, SnapshotGpuDevice::kGfxstream) >> 16, 1);
+    EXPECT_GT(MakeSnapshotVersion(1, SnapshotGpuDevice::kGfxstream), 0);
+    EXPECT_GT(MakeSnapshotVersion((1 << 15) - 1, SnapshotGpuDevice::kGfxstream), 0)
+            << "bit 31 must stay clear";
     // History: 2 -> 3 for the snapshots/<name>/renderer layout (b/574891578),
     // 3 -> 4 for the VM state moving to snapshots.qcow2 (b/576262656),
     // 4 -> 5 for Location::accuracy in avd_info VMState,
@@ -74,7 +75,7 @@ TEST(MakeSnapshotVersionTest, GpuDeviceField) {
     EXPECT_EQ(MakeSnapshotVersion(7, SnapshotGpuDevice::kRutabaga), kLegacy);
     EXPECT_EQ(SnapshotVersionGpuDevice(kLegacy), SnapshotGpuDevice::kRutabaga);
 
-    constexpr int kGfx = MakeSnapshotVersion(7);
+    constexpr int kGfx = MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream);
     EXPECT_EQ(MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream), kGfx);
     EXPECT_NE(kGfx, kLegacy);
     EXPECT_EQ(SnapshotVersionGpuDevice(kGfx), SnapshotGpuDevice::kGfxstream);
@@ -95,15 +96,20 @@ TEST(DescribeSnapshotVersionMismatchTest, NamesTheDifferingFields) {
               "saved with virtio-gpu-gfxstream but this emulator uses virtio-gpu-rutabaga");
     EXPECT_EQ(DescribeSnapshotVersionMismatch(kRutabaga, kGfx),
               "saved with virtio-gpu-rutabaga but this emulator uses virtio-gpu-gfxstream");
-    EXPECT_EQ(DescribeSnapshotVersionMismatch(MakeSnapshotVersion(6), MakeSnapshotVersion(7)),
-              "gfxstream snapshot version 6 != 7");
-    EXPECT_EQ(DescribeSnapshotVersionMismatch(MakeSnapshotVersion(7) - 1, MakeSnapshotVersion(7)),
+    EXPECT_EQ(
+            DescribeSnapshotVersionMismatch(MakeSnapshotVersion(6, SnapshotGpuDevice::kGfxstream),
+                                            MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream)),
+            "gfxstream snapshot version 6 != 7");
+    EXPECT_EQ(DescribeSnapshotVersionMismatch(
+                      MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream) - 1,
+                      MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream)),
               absl::StrCat("snapshot format version ", kSnapshotVersionBase - 1,
                            " != ", kSnapshotVersionBase));
-    EXPECT_EQ(DescribeSnapshotVersionMismatch(MakeSnapshotVersion(6, SnapshotGpuDevice::kRutabaga),
-                                              MakeSnapshotVersion(7)),
-              "saved with virtio-gpu-rutabaga but this emulator uses virtio-gpu-gfxstream; "
-              "gfxstream snapshot version 6 != 7");
+    EXPECT_EQ(
+            DescribeSnapshotVersionMismatch(MakeSnapshotVersion(6, SnapshotGpuDevice::kRutabaga),
+                                            MakeSnapshotVersion(7, SnapshotGpuDevice::kGfxstream)),
+            "saved with virtio-gpu-rutabaga but this emulator uses virtio-gpu-gfxstream; "
+            "gfxstream snapshot version 6 != 7");
 }
 
 TEST(IsValidSnapshotNameTest, AcceptsPlainNames) {
@@ -214,7 +220,8 @@ TEST_F(SnapshotStoreTest, IncompatibleWhenBaseOrGfxstreamVersionDiffers) {
     EXPECT_FALSE(store_.IsCompatible("gpu"));
 
     WriteFile(store_.Dir("gfx") / "version.txt",
-              std::to_string(MakeSnapshotVersion(kTestGfxstreamVersion - 1)));
+              std::to_string(MakeSnapshotVersion(kTestGfxstreamVersion - 1,
+                                                 SnapshotGpuDevice::kGfxstream)));
     EXPECT_FALSE(store_.IsCompatible("gfx"));
     EXPECT_EQ(store_.Version(), kTestVersion);
 }

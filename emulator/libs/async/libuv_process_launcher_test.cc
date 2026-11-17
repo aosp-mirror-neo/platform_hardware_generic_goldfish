@@ -95,7 +95,7 @@ TEST(LibuvProcessLauncherTest, PipedChildDestroyedAfterLoopShutdownClosesCleanly
     ASSERT_TRUE(exited.WaitForNotificationWithTimeout(kExitTimeout));
     EXPECT_EQ(exit_code.load(), 0);
 
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     runner.join();
 
     // Mirror Launcher teardown order: ManagedProcess and UvProcessLauncher are
@@ -138,7 +138,7 @@ TEST(LibuvProcessLauncherTest, DetachedProcessDestroyedAfterLoopShutdownClosesCl
             });
     ASSERT_THAT(child, absl_testing::IsOk());
 
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     runner.join();
 
     child->reset();
@@ -178,7 +178,7 @@ TEST(LibuvProcessLauncherTest, LoopDestroyedBeforeDetachedProcessAndLauncherClos
             });
     ASSERT_THAT(child, absl_testing::IsOk());
 
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     runner.join();
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);

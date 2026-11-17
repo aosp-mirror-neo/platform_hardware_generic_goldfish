@@ -455,7 +455,7 @@ TEST_F(IniFileTest, writeIfChanged) {
 }
 
 TEST_F(IniFileTest, noBackingFile) {
-    mIni = absl::make_unique<IniFile>();
+    mIni = absl::make_unique<IniFile>(std::filesystem::path{});
     ASSERT_FALSE(mIni->Read());
 
     mIni->SetBackingFile(mIniFilePath);
@@ -545,7 +545,7 @@ key2=1011
 key3=false
 )";
 
-    IniFile ini;
+    IniFile ini(std::filesystem::path{});
     ASSERT_TRUE(ini.ReadFromMemory(data));
     EXPECT_STREQ("", ini.GetBackingFile().string().c_str());
 

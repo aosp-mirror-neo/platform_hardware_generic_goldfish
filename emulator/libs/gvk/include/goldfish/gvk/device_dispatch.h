@@ -100,8 +100,8 @@ class DeviceDispatch {
 
     static std::optional<CreateResult> create(const InstanceDispatch::Ptr&, VkPhysicalDevice,
                                               VkQueueFlags, VkSurfaceKHR,
-                                              uint32_t enabledExtensionCount = 0,
-                                              const char* const* enabledExtensionNames = nullptr,
+                                              uint32_t enabledExtensionCount,
+                                              const char* const* enabledExtensionNames,
                                               const VkPhysicalDeviceFeatures2* features2 = nullptr);
 
     VkQueue getDeviceQueue(uint32_t queueFamilyIndex, uint32_t queueIndex) const;
@@ -128,7 +128,7 @@ class DeviceDispatch {
     bool allocateCommandBuffers(VkCommandPool, VkCommandBufferLevel, uint32_t bufsSize,
                                 VkCommandBuffer* bufs) const;
     void freeCommandBuffers(VkCommandPool, uint32_t bufsSize, const VkCommandBuffer* bufs) const;
-    bool resetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags flags = 0) const;
+    bool resetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags flags) const;
 
     CommandBufferEnder beginCommandBuffer(VkCommandBuffer, VkCommandBufferUsageFlags,
                                           bool occlusionQueryEnable = false,
@@ -137,8 +137,7 @@ class DeviceDispatch {
 
     void cmdCopyBuffer(VkCommandBuffer, VkBuffer src, VkBuffer dst, size_t size) const;
 
-    bool queueSubmit(VkQueue, uint32_t submitCount, const VkSubmitInfo* submits,
-                     VkFence = VK_NULL_HANDLE) const;
+    bool queueSubmit(VkQueue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence) const;
     bool queueSubmit(VkQueue, VkCommandBuffer, VkFence = VK_NULL_HANDLE) const;
     bool queueWaitIdle(VkQueue) const;
     bool deviceWaitIdle() const;
@@ -185,7 +184,7 @@ class DeviceDispatch {
     Framebuffer createFramebuffer(const VkFramebufferCreateInfo&) const;
     Framebuffer createFramebuffer(VkRenderPass, uint32_t attachmentCount,
                                   const VkImageView* attachments, uint32_t width, uint32_t height,
-                                  uint32_t layers = 1) const;
+                                  uint32_t layers) const;
     Framebuffer createFramebuffer(VkRenderPass, VkImageView, uint32_t width, uint32_t height,
                                   uint32_t layers = 1) const;
     void destroyFramebuffer(VkFramebuffer) const;
@@ -209,9 +208,8 @@ class DeviceDispatch {
     void cmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) const;
     void cmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
                                uint32_t firstSet, uint32_t descriptorSetCount,
-                               const VkDescriptorSet* descriptorSets,
-                               uint32_t dynamicOffsetCount = 0,
-                               const uint32_t* dynamicOffsets = nullptr) const;
+                               const VkDescriptorSet* descriptorSets, uint32_t dynamicOffsetCount,
+                               const uint32_t* dynamicOffsets) const;
     void cmdBindVertexBuffers(VkCommandBuffer, uint32_t firstBinding, uint32_t bindingCount,
                               const VkBuffer* buffers, const VkDeviceSize* offsets) const;
     void cmdBindIndexBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize offset,

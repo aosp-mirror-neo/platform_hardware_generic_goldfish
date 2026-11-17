@@ -42,7 +42,7 @@ class ScopedNoSigAlarm {
 // using the method in how.
 class ScopedNoSigAlarm {
   public:
-    ScopedNoSigAlarm(int signal = SIGALRM, int how = SIG_BLOCK) {
+    ScopedNoSigAlarm(int signal, int how) {
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, signal);

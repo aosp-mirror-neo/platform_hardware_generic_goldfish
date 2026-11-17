@@ -67,8 +67,7 @@ class JwkDirectoryObserver {
     // Note: setting startImmediately to true means you will not detect failures
     // in the watcher.
     JwkDirectoryObserver(const Path& jwks_dir, KeysetUpdatedCallback callback,
-                         PathFilterPredicate filter = JwkDirectoryObserver::AcceptJwkExtOnly,
-                         bool start_immediately = true);
+                         PathFilterPredicate filter, bool start_immediately = true);
     ~JwkDirectoryObserver();
 
     // Start observing the directory structure.
@@ -84,8 +83,9 @@ class JwkDirectoryObserver {
     // The path that is being observed.
     Path Observes() { return jwk_path_; }
 
-  private:
     static bool AcceptJwkExtOnly(const Path& path);
+
+  private:
     void FileChangeHandler(FileSystemWatcher::WatcherChangeType change, const Path& path);
 
     void NotifyKeysetUpdated();

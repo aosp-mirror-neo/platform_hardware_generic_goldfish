@@ -66,10 +66,9 @@ class ScopedFileLock {
     static bool IsKnownLockHolderExecutable(std::string_view exe_path,
                                             std::string_view current_exe_stem);
 
-    static absl::StatusOr<ScopedFileLock> Acquire(
-            const std::filesystem::path& target_path,
-            absl::Duration timeout = absl::ZeroDuration(),
-            const FileLockOptions& options = {});
+    static absl::StatusOr<ScopedFileLock> Acquire(const std::filesystem::path& target_path,
+                                                  absl::Duration timeout,
+                                                  const FileLockOptions& options = {});
 
     ScopedFileLock(ScopedFileLock&& other) noexcept = default;
     ScopedFileLock& operator=(ScopedFileLock&& other) noexcept = default;

@@ -411,7 +411,7 @@ TEST(VirtualsceneImageProvider, Capture2DImageFile_RotatesAccordingToDeviceOrien
     const fs::path posterRunfile = ::android::base::Bazel::RunfilesPath(
             "goldfish_prebuilts_common+/virtualscene/Toren1BD/poster.png");
     ASSERT_TRUE(fs::exists(posterRunfile));
-    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}));
+    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}, {}));
 
     system::testing::FakeVirtualClock virtualClock;
     sensors::PhysicalModel physicalModel(android::goldfish::FakeHardwareConfig::GetHwConfig(),
@@ -490,7 +490,7 @@ TEST(VirtualsceneImageProvider, SharesScaledFramebufferAcrossMultiStreamSession)
     const fs::path posterRunfile = ::android::base::Bazel::RunfilesPath(
             "goldfish_prebuilts_common+/virtualscene/Toren1BD/poster.png");
     ASSERT_TRUE(fs::exists(posterRunfile));
-    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}));
+    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}, {}));
 
     system::testing::FakeVirtualClock virtualClock;
     sensors::PhysicalModel physicalModel(android::goldfish::FakeHardwareConfig::GetHwConfig(),

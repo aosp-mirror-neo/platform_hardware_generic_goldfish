@@ -287,8 +287,10 @@ class AdbQemudPipePlugTest : public ::testing::Test {
             service_.reset();
         }
         FlushBothLoops();
-        qemu_loop_->ShutdownAndWait().IgnoreError();
-        client_loop_->ShutdownAndWait().IgnoreError();
+        qemu_loop_->ShutdownAndWait(::goldfish::async::EventLoop::kDefaultShutdownTimeout)
+                .IgnoreError();
+        client_loop_->ShutdownAndWait(::goldfish::async::EventLoop::kDefaultShutdownTimeout)
+                .IgnoreError();
     }
 
     void InitDevice(std::unique_ptr<GoldfishPipeDevice>& dev_out, FakeGuestMemory*& mem_ptr_out) {

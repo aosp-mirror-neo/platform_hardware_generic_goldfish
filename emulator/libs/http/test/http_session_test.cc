@@ -58,7 +58,7 @@ class HttpSessionTest : public ::testing::Test {
     std::shared_ptr<HttpSession> CreateSession(size_t max_payload_size = 64 * 1024 * 1024,
                                                HttpHandler not_found = nullptr) {
         return HttpSession::Create(fake_socket_, /*loop=*/nullptr, router_.get(), max_payload_size,
-                                   std::move(not_found));
+                                   std::move(not_found), nullptr);
     }
 
     std::string GetSentData() {
@@ -114,7 +114,7 @@ TEST_F(HttpSessionTest, UnaryPostWithBody) {
         EXPECT_EQ(req.Method(), HttpMethod::kPost);
         EXPECT_EQ(req.GetHeader("Content-Type"), "text/plain");
         EXPECT_EQ(req.Body(), "Ping Payload");
-        return HttpResponse::String(std::string(req.Body()), 200);
+        return HttpResponse::String(std::string(req.Body()), 200, mime::kTextPlain);
     });
 
     auto session = CreateSession();
@@ -134,7 +134,7 @@ TEST_F(HttpSessionTest, UnaryPostWithBody) {
 TEST_F(HttpSessionTest, ZeroLengthPostPayload) {
     router_->AddRoute(HttpMethod::kPost, "/empty-post", [](const HttpRequest& req) {
         EXPECT_TRUE(req.Body().empty());
-        return HttpResponse::String("Received Empty", 200);
+        return HttpResponse::String("Received Empty", 200, mime::kTextPlain);
     });
 
     auto session = CreateSession();
@@ -152,7 +152,7 @@ TEST_F(HttpSessionTest, KeepAliveSequentialRequests) {
     int counter = 0;
     router_->AddRoute(HttpMethod::kGet, "/count", [&counter](const HttpRequest&) {
         counter++;
-        return HttpResponse::String(std::to_string(counter));
+        return HttpResponse::String(std::to_string(counter), HttpStatus::kOk);
     });
 
     auto session = CreateSession();
@@ -171,8 +171,9 @@ TEST_F(HttpSessionTest, KeepAliveSequentialRequests) {
 }
 
 TEST_F(HttpSessionTest, ConnectionCloseHeaderClosesSocket) {
-    router_->AddRoute(HttpMethod::kGet, "/bye",
-                      [](const HttpRequest&) { return HttpResponse::String("Goodbye"); });
+    router_->AddRoute(HttpMethod::kGet, "/bye", [](const HttpRequest&) {
+        return HttpResponse::String("Goodbye", HttpStatus::kOk);
+    });
 
     auto session = CreateSession();
     EXPECT_TRUE(session->OnDataReceived(
@@ -204,7 +205,8 @@ TEST_F(HttpSessionTest, NotFound404DefaultAndCustom) {
 
     // Custom 404 handler
     auto custom_session = CreateSession(64 * 1024 * 1024, [](const HttpRequest& req) {
-        return HttpResponse::String("Custom 404 for " + std::string(req.Path()), 404);
+        return HttpResponse::String("Custom 404 for " + std::string(req.Path()), 404,
+                                    mime::kTextPlain);
     });
     EXPECT_TRUE(custom_session->OnDataReceived("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     std::string custom_sent = GetSentData();
@@ -238,7 +240,7 @@ TEST_F(HttpSessionTest, ChunkedHeaderIngestionAndDuplicateHeaderMerging) {
     router_->AddRoute(HttpMethod::kGet, "/headers", [](const HttpRequest& req) {
         EXPECT_EQ(req.GetHeader("Accept"), "text/html, application/json");
         EXPECT_EQ(req.GetHeader("X-Custom-Split"), "SplitValue");
-        return HttpResponse::String("OK");
+        return HttpResponse::String("OK", HttpStatus::kOk);
     });
 
     auto session = CreateSession();
@@ -262,7 +264,7 @@ TEST_F(HttpSessionTest, ChunkedHeaderIngestionAndDuplicateHeaderMerging) {
 TEST_F(HttpSessionTest, ChunkedTransferEncodingBody) {
     router_->AddRoute(HttpMethod::kPost, "/chunked", [](const HttpRequest& req) {
         EXPECT_EQ(req.Body(), "Wikipedia in chunks");
-        return HttpResponse::String("Received");
+        return HttpResponse::String("Received", HttpStatus::kOk);
     });
 
     auto session = CreateSession();
@@ -284,7 +286,7 @@ TEST_F(HttpSessionTest, ChunkedTransferEncodingBody) {
 TEST_F(HttpSessionTest, UrlQueryParametersRouteMatch) {
     router_->AddRoute(HttpMethod::kGet, "/search", [](const HttpRequest& req) {
         EXPECT_TRUE(absl::StartsWith(req.Path(), "/search?q=test"));
-        return HttpResponse::String("Query OK");
+        return HttpResponse::String("Query OK", HttpStatus::kOk);
     });
 
     auto session = CreateSession();
@@ -332,8 +334,9 @@ TEST_F(HttpSessionTest, StreamingChunkedKeepAliveSequentialRequests) {
                 writer->Finish();
             });
 
-    router_->AddRoute(HttpMethod::kGet, "/subsequent",
-                      [](const HttpRequest&) { return HttpResponse::String("Subsequent OK"); });
+    router_->AddRoute(HttpMethod::kGet, "/subsequent", [](const HttpRequest&) {
+        return HttpResponse::String("Subsequent OK", HttpStatus::kOk);
+    });
 
     auto session = CreateSession();
 
@@ -376,7 +379,7 @@ TEST_F(HttpSessionTest, EmptyHeaderValuePreserved) {
         EXPECT_EQ(req.GetHeader("X-Empty-Header"), "");
         EXPECT_TRUE(req.HasHeader("X-Normal-Header"));
         EXPECT_EQ(req.GetHeader("X-Normal-Header"), "NormalValue");
-        return HttpResponse::String("OK");
+        return HttpResponse::String("OK", HttpStatus::kOk);
     });
 
     auto session = CreateSession();
@@ -399,8 +402,9 @@ TEST_F(HttpSessionTest, AccessLogRecordsClientEndpointAndDuration) {
 
     auto test_endpoint = network::ToEndpoint(network::ToIpAddress("192.168.1.50").value(), 54321);
 
-    router_->AddRoute(HttpMethod::kGet, "/ping",
-                      [](const HttpRequest&) { return HttpResponse::String("pong"); });
+    router_->AddRoute(HttpMethod::kGet, "/ping", [](const HttpRequest&) {
+        return HttpResponse::String("pong", HttpStatus::kOk);
+    });
 
     auto session = HttpSession::Create(
             fake_socket_, /*loop=*/nullptr, router_.get(),
@@ -470,8 +474,9 @@ TEST_F(HttpSessionTest, StreamingPipelinedRequestMetadataIsolation) {
                 streaming_writer = writer;
             });
 
-    router_->AddRoute(HttpMethod::kGet, "/quick-unary",
-                      [](const HttpRequest&) { return HttpResponse::String("quick result"); });
+    router_->AddRoute(HttpMethod::kGet, "/quick-unary", [](const HttpRequest&) {
+        return HttpResponse::String("quick result", HttpStatus::kOk);
+    });
 
     auto session = HttpSession::Create(
             fake_socket_, /*loop=*/nullptr, router_.get(),
@@ -560,8 +565,9 @@ TEST_F(HttpSessionTest, PipeliningResponseOrderViolation) {
                                    stream_started.Notify();
                                });
 
-    router_->AddRoute(HttpMethod::kGet, "/unary",
-                      [](const HttpRequest&) { return HttpResponse::String("Unary Response"); });
+    router_->AddRoute(HttpMethod::kGet, "/unary", [](const HttpRequest&) {
+        return HttpResponse::String("Unary Response", HttpStatus::kOk);
+    });
 
     auto session = CreateSession();
 
@@ -612,8 +618,9 @@ TEST_F(HttpSessionTest, SendChunkAfterFinishCorruptsKeepAlive) {
                 // writer is retained and not cleared!
             });
 
-    router_->AddRoute(HttpMethod::kGet, "/next",
-                      [](const HttpRequest&) { return HttpResponse::String("Next OK"); });
+    router_->AddRoute(HttpMethod::kGet, "/next", [](const HttpRequest&) {
+        return HttpResponse::String("Next OK", HttpStatus::kOk);
+    });
 
     auto session = CreateSession();
 
@@ -720,7 +727,8 @@ TEST_F(HttpSessionTest, DispatchesAllSupportedHttpMethods) {
     for (const auto& tc : kCases) {
         router_->AddRoute(tc.method, "/resource", [expected = tc.method](const HttpRequest& req) {
             EXPECT_EQ(req.Method(), expected);
-            return HttpResponse::String(std::string(HttpMethodToString(req.Method())));
+            return HttpResponse::String(std::string(HttpMethodToString(req.Method())),
+                                        HttpStatus::kOk);
         });
     }
 
@@ -856,7 +864,8 @@ TEST_F(HttpSessionTest, PostOrSendAndPostCloseFastPathOnLoopAndOffLoopThread) {
                                });
 
     auto loop = async::testing::TestEventLoop::Create("HttpSessionSendLoop");
-    auto session = HttpSession::Create(fake_socket_, loop.get(), router_.get());
+    auto session = HttpSession::Create(fake_socket_, loop.get(), router_.get(),
+                                       size_t{64} * 1024 * 1024, nullptr, nullptr);
 
     // 1. On-loop unary request sends response directly without queuing an extra task.
     bool unary_parsed = false;

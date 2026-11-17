@@ -48,7 +48,7 @@ class RendererVulkan : public Renderer {
     RendererVulkan& operator=(const RendererVulkan&) = delete;
 
   public:
-    RendererVulkan(int width, int height, const std::filesystem::path& vulkanBasePath = {});
+    RendererVulkan(int width, int height, const std::filesystem::path& vulkanBasePath);
     ~RendererVulkan() override;
 
     static std::unique_ptr<RendererVulkan> create(const std::filesystem::path& vulkanBasePath);

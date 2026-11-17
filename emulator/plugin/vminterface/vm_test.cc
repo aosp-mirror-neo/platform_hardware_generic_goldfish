@@ -65,7 +65,8 @@ using ::goldfish::async::testing::TestEventLoop;
 using ::goldfish::snapshot::FileSnapshotStore;
 
 // Arbitrary snapshot version for the store under test.
-constexpr int kSnapshotVersion = ::goldfish::snapshot::MakeSnapshotVersion(5);
+constexpr int kSnapshotVersion = ::goldfish::snapshot::MakeSnapshotVersion(
+        5, ::goldfish::snapshot::SnapshotGpuDevice::kGfxstream);
 using ::testing::AllOf;
 using ::testing::AnyOf;
 using ::testing::ElementsAre;
@@ -1613,7 +1614,7 @@ TEST_F(QemuVmOperationsTest, DestructorUnregistersWatchdogOfSnapshotStillInFligh
 
 TEST_F(QemuVmOperationsTest, ShutdownIsIdempotentWhenQemuLoopHasAlreadyShutDown) {
     mock_runstate_set(RUN_STATE_RUNNING);
-    ASSERT_OK(qemu_loop_->ShutdownAndWait());
+    ASSERT_OK(qemu_loop_->ShutdownAndWait(::goldfish::async::EventLoop::kDefaultShutdownTimeout));
 
     // Once the QEMU loop has shut down during emulator exit, a concurrent Shutdown()
     // RPC is idempotent and returns OK immediately, while other mutations fail fast:

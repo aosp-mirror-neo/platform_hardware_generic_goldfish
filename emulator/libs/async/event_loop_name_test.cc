@@ -54,7 +54,7 @@ TEST(EventLoopNameTest, ThreadedLoopRenamesThread) {
     ASSERT_TRUE(result.ok());
     EXPECT_EQ(result.value(), name);
 
-    (void)threaded->ShutdownAndWait();
+    (void)threaded->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout);
 }
 
 TEST(EventLoopNameTest, TestLoopRenamesThread) {
@@ -69,7 +69,7 @@ TEST(EventLoopNameTest, TestLoopRenamesThread) {
 
     EXPECT_EQ(captured_name, name);
 
-    (void)loop->ShutdownAndWait();
+    (void)loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout);
 }
 
 TEST(EventLoopNameTest, RepeatedLoopsReuseLoopId) {

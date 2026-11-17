@@ -72,6 +72,7 @@ std::string SleepExe() {
 // You can always make your own fake commands..
 class FakeProcess : public ObservableProcess {
   public:
+    FakeProcess() : ObservableProcess(/*daemon=*/false) {}
     std::string Exe() const override { return "Fake!"; }
     bool IsAlive() const override { return false; }
     bool Terminate() override { return true; }
@@ -495,14 +496,15 @@ TEST(Command, detach_stops_overseer_immediately) {
 }
 
 TEST(Command, launch_and_capture_stdout_on_success) {
-    auto res = Command::LaunchAndCapture(SleepExe(),
-                                         {"--sleep", "1ms", "--msg_std_out", "Hello Exec"});
+    auto res = Command::LaunchAndCapture(
+            SleepExe(), {"--sleep", "1ms", "--msg_std_out", "Hello Exec"}, absl::Seconds(10));
     ASSERT_TRUE(res.ok()) << res.status();
     EXPECT_TRUE(absl::StrContains(*res, "Hello Exec")) << *res;
 }
 
 TEST(Command, launch_and_capture_returns_internal_error_on_nonzero_exit) {
-    auto res = Command::LaunchAndCapture(SleepExe(), {"--sleep", "1ms", "--exit", "2"});
+    auto res = Command::LaunchAndCapture(SleepExe(), {"--sleep", "1ms", "--exit", "2"},
+                                         absl::Seconds(10));
     EXPECT_TRUE(absl::IsInternal(res.status())) << res.status();
 }
 

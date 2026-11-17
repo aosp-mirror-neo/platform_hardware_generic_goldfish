@@ -395,7 +395,7 @@ TEST_P(EventLoopTest, MassConcurrencyPost) {
     EXPECT_EQ(completed_tasks_count, total_tasks);
 
     // Clean up.
-    EXPECT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    EXPECT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     for (auto& t : worker_threads) {
         t.join();
     }
@@ -444,7 +444,7 @@ TEST_P(EventLoopTest, MassConcurrencyPostWithHeavyWorkload) {
 
     EXPECT_EQ(total_sum.load(), expected_total_sum);
 
-    EXPECT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    EXPECT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     for (auto& t : worker_threads) {
         t.join();
     }
@@ -495,7 +495,7 @@ TEST_P(EventLoopTest, MassConcurrencyPostWithDataIntegrity) {
     // Verify that all numbers are present and no duplicates or missing values exist.
     EXPECT_EQ(ordered_sequence, expected_sequence);
 
-    EXPECT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    EXPECT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     for (auto& t : worker_threads) {
         t.join();
     }
@@ -1211,7 +1211,7 @@ TEST_P(EventLoopTest, LibuvEventStateChanges) {
 
     runInThread();
     running.WaitForNotification();
-    auto status = loop->ShutdownAndWait();
+    auto status = loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout);
     ASSERT_TRUE(status.ok());
     finished.WaitForNotification();
 
@@ -1238,7 +1238,7 @@ TEST_P(EventLoopTest, ThreadedEventStateChanges) {
                 }
             });
 
-    auto status = threaded_loop->ShutdownAndWait();
+    auto status = threaded_loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout);
     ASSERT_TRUE(status.ok());
     finished.WaitForNotification();
 
@@ -1588,7 +1588,7 @@ TEST_P(EventLoopTest, QemuLoopShutdownOnLoopThreadDrainsQueuedTasksAndReachesFin
 
     // Calling ShutdownAndWait() on the loop thread must drain the queued task before
     // transitioning to kFinished.
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
     ASSERT_EQ(queued_future->wait_for(std::chrono::seconds(0)), std::future_status::ready);
     EXPECT_EQ(queued_future->get(), "测试_🚀_é");
     EXPECT_EQ(loop->GetState(), LooperStatusEvent::State::kFinished);
@@ -1637,7 +1637,7 @@ TEST_P(EventLoopTest, QemuLoopConcurrentPostAndWaitDuringShutdownNeverHangs) {
 
     ready.Wait();
     start.Notify();
-    ASSERT_THAT(loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
 
     for (std::thread& worker : workers) {
         worker.join();
@@ -1663,7 +1663,8 @@ TEST(LibuvEventLoopShutdownTest, DrainsHandlesClosedAfterShutdownWithoutWarning)
     }),
                 absl_testing::IsOk());
 
-    ASSERT_THAT(local_loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(local_loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout),
+                absl_testing::IsOk());
     runner.join();
 
     // Closing a handle after Run() has already exited leaves it pending in
@@ -1699,7 +1700,8 @@ TEST(LibuvEventLoopShutdownTest, ClosesLingeringUnreferencedHandlesOnDestroyWith
     }),
                 absl_testing::IsOk());
 
-    ASSERT_THAT(local_loop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(local_loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout),
+                absl_testing::IsOk());
     runner.join();
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);

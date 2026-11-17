@@ -882,7 +882,7 @@ TEST_F(InputDispatcherTest, ReportsAndCompletionsRunOnLoopThread) {
 TEST_F(InputDispatcherTest, RejectedPostCompletesOnCallingThread) {
     const InputSessionId a = Agent();
     loop_->RunAll();
-    ASSERT_THAT(loop_->ShutdownAndWait(), IsOk());
+    ASSERT_THAT(loop_->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), IsOk());
 
     std::optional<absl::Status> result;
     std::thread::id done_thread;
@@ -1412,7 +1412,7 @@ TEST_F(InputDispatcherTest, DestructorShutsDownAfterLoopStopped) {
     dispatcher->DispatchText(a, "x", pending.Callback());
 
     // The emulator exits: the loop stops with the operation still queued.
-    ASSERT_THAT(loop_->ShutdownAndWait(), IsOk());
+    ASSERT_THAT(loop_->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), IsOk());
     dispatcher.reset();
 
     EXPECT_EQ(pending.calls, 1);

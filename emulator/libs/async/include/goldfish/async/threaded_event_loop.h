@@ -59,7 +59,7 @@ class ThreadedEventLoop : public EventLoop {
      * timers were leaked, preventing a graceful shutdown.
      * @return An `absl::Duration` value representing the timeout.
      */
-    static constexpr absl::Duration GetTimeout() { return absl::Seconds(5); }
+    static constexpr absl::Duration GetTimeout() { return kDefaultShutdownTimeout; }
 
     /**
      * @brief Gets the current state of the event loop.

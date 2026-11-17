@@ -30,12 +30,15 @@ using ::testing::UnorderedElementsAre;
 
 TEST(HttpRouterTest, ExactMatchRouting) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/hello",
-                    [](const HttpRequest&) { return HttpResponse::String("Hello GET"); });
-    router.AddRoute(HttpMethod::kPost, "/hello",
-                    [](const HttpRequest&) { return HttpResponse::String("Hello POST"); });
-    router.AddRoute(HttpMethod::kGet, "/status",
-                    [](const HttpRequest&) { return HttpResponse::String("Status OK"); });
+    router.AddRoute(HttpMethod::kGet, "/hello", [](const HttpRequest&) {
+        return HttpResponse::String("Hello GET", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPost, "/hello", [](const HttpRequest&) {
+        return HttpResponse::String("Hello POST", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kGet, "/status", [](const HttpRequest&) {
+        return HttpResponse::String("Status OK", HttpStatus::kOk);
+    });
 
     auto match_get = router.Match(HttpMethod::kGet, "/hello");
     ASSERT_TRUE(match_get.has_value());
@@ -58,10 +61,12 @@ TEST(HttpRouterTest, WildcardAndPrefixRouting) {
     HttpRouter router;
     router.AddRoute(HttpMethod::kOptions, "/*",
                     [](const HttpRequest&) { return HttpResponse::Empty(204); });
-    router.AddRoute(HttpMethod::kGet, "/static/*",
-                    [](const HttpRequest&) { return HttpResponse::String("Static Asset"); });
-    router.AddRoute(HttpMethod::kPost, "/grpc.service.*",
-                    [](const HttpRequest&) { return HttpResponse::String("gRPC wildcard"); });
+    router.AddRoute(HttpMethod::kGet, "/static/*", [](const HttpRequest&) {
+        return HttpResponse::String("Static Asset", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPost, "/grpc.service.*", [](const HttpRequest&) {
+        return HttpResponse::String("gRPC wildcard", HttpStatus::kOk);
+    });
 
     auto match_options = router.Match(HttpMethod::kOptions, "/any/sub/path");
     ASSERT_TRUE(match_options.has_value());
@@ -82,14 +87,17 @@ TEST(HttpRouterTest, WildcardAndPrefixRouting) {
 TEST(HttpRouterTest, LongestPrefixTakesPrecedenceRegardlessOfRegistrationOrder) {
     HttpRouter router;
     // Register catch-all first
-    router.AddRoute(HttpMethod::kGet, "/*",
-                    [](const HttpRequest&) { return HttpResponse::String("CatchAll"); });
+    router.AddRoute(HttpMethod::kGet, "/*", [](const HttpRequest&) {
+        return HttpResponse::String("CatchAll", HttpStatus::kOk);
+    });
     // Register specific wildcard second
-    router.AddRoute(HttpMethod::kGet, "/static/*",
-                    [](const HttpRequest&) { return HttpResponse::String("StaticFiles"); });
+    router.AddRoute(HttpMethod::kGet, "/static/*", [](const HttpRequest&) {
+        return HttpResponse::String("StaticFiles", HttpStatus::kOk);
+    });
     // Register more specific wildcard third
-    router.AddRoute(HttpMethod::kGet, "/static/js/*",
-                    [](const HttpRequest&) { return HttpResponse::String("JavaScriptFiles"); });
+    router.AddRoute(HttpMethod::kGet, "/static/js/*", [](const HttpRequest&) {
+        return HttpResponse::String("JavaScriptFiles", HttpStatus::kOk);
+    });
 
     auto match_js = router.Match(HttpMethod::kGet, "/static/js/app.js");
     ASSERT_TRUE(match_js.has_value());
@@ -106,10 +114,12 @@ TEST(HttpRouterTest, LongestPrefixTakesPrecedenceRegardlessOfRegistrationOrder) 
 
 TEST(HttpRouterTest, ExactMatchTakesPrecedenceOverWildcard) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/*",
-                    [](const HttpRequest&) { return HttpResponse::String("Wildcard"); });
-    router.AddRoute(HttpMethod::kGet, "/specific",
-                    [](const HttpRequest&) { return HttpResponse::String("Specific"); });
+    router.AddRoute(HttpMethod::kGet, "/*", [](const HttpRequest&) {
+        return HttpResponse::String("Wildcard", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kGet, "/specific", [](const HttpRequest&) {
+        return HttpResponse::String("Specific", HttpStatus::kOk);
+    });
 
     auto match_specific = router.Match(HttpMethod::kGet, "/specific");
     ASSERT_TRUE(match_specific.has_value());
@@ -153,8 +163,9 @@ TEST(HttpRouterTest, AllowedMethodsFor405) {
 
 TEST(HttpRouterTest, AnyMethodRouteMatchesAllHttpVerbs) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kAny, "/catch-all",
-                    [](const HttpRequest&) { return HttpResponse::String("Universal"); });
+    router.AddRoute(HttpMethod::kAny, "/catch-all", [](const HttpRequest&) {
+        return HttpResponse::String("Universal", HttpStatus::kOk);
+    });
 
     EXPECT_TRUE(router.Match(HttpMethod::kGet, "/catch-all").has_value());
     EXPECT_TRUE(router.Match(HttpMethod::kPost, "/catch-all").has_value());
@@ -168,10 +179,12 @@ TEST(HttpRouterTest, AnyMethodRouteMatchesAllHttpVerbs) {
 
 TEST(HttpRouterTest, ExactShadowsWildcardSubpath) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/static/*",
-                    [](const HttpRequest&) { return HttpResponse::String("Wildcard"); });
-    router.AddRoute(HttpMethod::kGet, "/static/index.html",
-                    [](const HttpRequest&) { return HttpResponse::String("ExactIndex"); });
+    router.AddRoute(HttpMethod::kGet, "/static/*", [](const HttpRequest&) {
+        return HttpResponse::String("Wildcard", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kGet, "/static/index.html", [](const HttpRequest&) {
+        return HttpResponse::String("ExactIndex", HttpStatus::kOk);
+    });
 
     auto match_exact = router.Match(HttpMethod::kGet, "/static/index.html");
     ASSERT_TRUE(match_exact.has_value());
@@ -184,12 +197,15 @@ TEST(HttpRouterTest, ExactShadowsWildcardSubpath) {
 
 TEST(HttpRouterTest, ConcurrentRouteMatching) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/api/v1/user",
-                    [](const HttpRequest&) { return HttpResponse::String("User"); });
-    router.AddRoute(HttpMethod::kPost, "/api/v1/auth",
-                    [](const HttpRequest&) { return HttpResponse::String("Auth"); });
-    router.AddRoute(HttpMethod::kGet, "/static/*",
-                    [](const HttpRequest&) { return HttpResponse::String("Static"); });
+    router.AddRoute(HttpMethod::kGet, "/api/v1/user", [](const HttpRequest&) {
+        return HttpResponse::String("User", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPost, "/api/v1/auth", [](const HttpRequest&) {
+        return HttpResponse::String("Auth", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kGet, "/static/*", [](const HttpRequest&) {
+        return HttpResponse::String("Static", HttpStatus::kOk);
+    });
 
     constexpr int kThreads = 8;
     constexpr int kIterations = 1000;
@@ -218,8 +234,9 @@ TEST(HttpRouterTest, ConcurrentRouteMatching) {
 
 TEST(HttpRouterTest, HeterogeneousStringViewLookup) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/api/v1/resource",
-                    [](const HttpRequest&) { return HttpResponse::String("Resource"); });
+    router.AddRoute(HttpMethod::kGet, "/api/v1/resource", [](const HttpRequest&) {
+        return HttpResponse::String("Resource", HttpStatus::kOk);
+    });
 
     // Match using a string_view substring slice
     std::string full_buffer = "GET /api/v1/resource HTTP/1.1";
@@ -257,7 +274,7 @@ struct LargeCapturedHandler {
     LargeCapturedHandler& operator=(LargeCapturedHandler&&) noexcept = default;
 
     HttpResponse operator()(const HttpRequest&) const {
-        return HttpResponse::String(response_body);
+        return HttpResponse::String(response_body, HttpStatus::kOk);
     }
 };
 
@@ -300,18 +317,23 @@ TEST(HttpRouterTest, MatchHandlerAvoidsCopyingLargeHandlerClosure) {
 
 TEST(HttpRouterTest, OverwritingExactRoutesUpdatesPrimaryAndExtraHandlers) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/items",
-                    [](const HttpRequest&) { return HttpResponse::String("v1-get"); });
-    router.AddRoute(HttpMethod::kPost, "/items",
-                    [](const HttpRequest&) { return HttpResponse::String("v1-post"); });
-    router.AddRoute(HttpMethod::kPut, "/items",
-                    [](const HttpRequest&) { return HttpResponse::String("v1-put"); });
+    router.AddRoute(HttpMethod::kGet, "/items", [](const HttpRequest&) {
+        return HttpResponse::String("v1-get", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPost, "/items", [](const HttpRequest&) {
+        return HttpResponse::String("v1-post", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPut, "/items", [](const HttpRequest&) {
+        return HttpResponse::String("v1-put", HttpStatus::kOk);
+    });
 
     // Overwrite both primary (GET) and secondary (PUT) handlers.
-    router.AddRoute(HttpMethod::kGet, "/items",
-                    [](const HttpRequest&) { return HttpResponse::String("v2-get"); });
-    router.AddRoute(HttpMethod::kPut, "/items",
-                    [](const HttpRequest&) { return HttpResponse::String("v2-put"); });
+    router.AddRoute(HttpMethod::kGet, "/items", [](const HttpRequest&) {
+        return HttpResponse::String("v2-get", HttpStatus::kOk);
+    });
+    router.AddRoute(HttpMethod::kPut, "/items", [](const HttpRequest&) {
+        return HttpResponse::String("v2-put", HttpStatus::kOk);
+    });
 
     const RouteHandler* get_match = router.MatchHandler(HttpMethod::kGet, "/items");
     ASSERT_NE(get_match, nullptr);
@@ -330,8 +352,9 @@ TEST(HttpRouterTest, OverwritingExactRoutesUpdatesPrimaryAndExtraHandlers) {
 
 TEST(HttpRouterTest, NonAsciiUtf8PathsRouteAndReportAllowedMethods) {
     HttpRouter router;
-    router.AddRoute(HttpMethod::kGet, "/api/प्रोफ़ाइल/🚀",
-                    [](const HttpRequest&) { return HttpResponse::String("ExactUtf8"); });
+    router.AddRoute(HttpMethod::kGet, "/api/प्रोफ़ाइल/🚀", [](const HttpRequest&) {
+        return HttpResponse::String("ExactUtf8", HttpStatus::kOk);
+    });
     router.AddRoute(HttpMethod::kOptions, "/api/प्रोफ़ाइल/*",
                     [](const HttpRequest&) { return HttpResponse::Empty(204); });
 

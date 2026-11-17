@@ -77,7 +77,7 @@ TEST(ScopedFileLockTest, AcquiresReadsPidAndReleasesOnDestruction) {
     EXPECT_EQ(ScopedFileLock::ReadLockHolderPid(target), std::nullopt);
 
     {
-        absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target);
+        absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target, absl::ZeroDuration());
         ASSERT_THAT(lock, IsOk());
         EXPECT_EQ(lock->LockPath(), expected_lock);
         EXPECT_TRUE(android::base::file::exists(expected_lock));
@@ -93,7 +93,7 @@ TEST(ScopedFileLockTest, SnapshotLockTargetUsesDoubleLockSuffixMatchingQemu2) {
     const std::filesystem::path target = temp_dir.Path() / "snapshot.lock";
     const std::filesystem::path expected_lock = temp_dir.Path() / "snapshot.lock.lock";
 
-    absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(lock, IsOk());
     EXPECT_EQ(lock->LockPath(), expected_lock);
     EXPECT_TRUE(android::base::file::exists(expected_lock));
@@ -106,7 +106,7 @@ TEST(ScopedFileLockTest, HandlesNonAsciiTargetPath) {
 
     const std::filesystem::path target = unicode_dir / "hardware-qemu.ini";
     {
-        absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target);
+        absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target, absl::ZeroDuration());
         ASSERT_THAT(lock, IsOk());
         EXPECT_EQ(ScopedFileLock::ReadLockHolderPid(target), CurrentPid());
     }
@@ -120,14 +120,16 @@ TEST(ScopedFileLockTest, MoveConstructorAndMoveAssignmentTransferOwnership) {
     const std::filesystem::path target_b = temp_dir.Path() / "b.ini";
 
     {
-        absl::StatusOr<ScopedFileLock> lock_a = ScopedFileLock::Acquire(target_a);
+        absl::StatusOr<ScopedFileLock> lock_a =
+                ScopedFileLock::Acquire(target_a, absl::ZeroDuration());
         ASSERT_THAT(lock_a, IsOk());
 
         ScopedFileLock moved_a(std::move(*lock_a));
         EXPECT_TRUE(android::base::file::exists(ScopedFileLock::LockPathForTarget(target_a)));
 
         {
-            absl::StatusOr<ScopedFileLock> lock_b = ScopedFileLock::Acquire(target_b);
+            absl::StatusOr<ScopedFileLock> lock_b =
+                    ScopedFileLock::Acquire(target_b, absl::ZeroDuration());
             ASSERT_THAT(lock_b, IsOk());
             moved_a = std::move(*lock_b);
         }
@@ -145,7 +147,7 @@ TEST(ScopedFileLockTest, ContendingAcquireFailsWithHolderPidInMessage) {
     const TestTempDir temp_dir("file_lock_contention");
     const std::filesystem::path target = temp_dir.Path() / "hardware-qemu.ini";
 
-    absl::StatusOr<ScopedFileLock> first = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> first = ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(first, IsOk());
 
     const absl::StatusOr<ScopedFileLock> second =
@@ -158,7 +160,8 @@ TEST(ScopedFileLockTest, TimeoutRetriesAndSucceedsDeterministicallyWhenReleased)
     const TestTempDir temp_dir("file_lock_timeout_ok");
     const std::filesystem::path target = temp_dir.Path() / "snapshot.lock";
 
-    absl::StatusOr<ScopedFileLock> acquired_holder = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> acquired_holder =
+            ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(acquired_holder, IsOk());
     std::optional<ScopedFileLock> holder(*std::move(acquired_holder));
 
@@ -181,7 +184,7 @@ TEST(ScopedFileLockTest, TimeoutExpiresDeterministicallyViaTestClock) {
     const TestTempDir temp_dir("file_lock_timeout_expire");
     const std::filesystem::path target = temp_dir.Path() / "hardware-qemu.ini";
 
-    absl::StatusOr<ScopedFileLock> holder = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> holder = ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(holder, IsOk());
 
     AutoAdvancingClock clock(absl::FromUnixSeconds(1000));
@@ -257,7 +260,8 @@ TEST(ScopedFileLockTest, RecoversStaleLockWhenPidReusedByLiveUnrelatedProcess) {
 
     // Even though |unrelated_proc| is alive, its executable is `sleep_emu`,
     // not an emulator binary, so ScopedFileLock must treat the lock as stale.
-    absl::StatusOr<ScopedFileLock> recovered = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> recovered =
+            ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(recovered, IsOk());
     EXPECT_EQ(ScopedFileLock::ReadLockHolderPid(target), CurrentPid());
     EXPECT_TRUE(unrelated_proc->IsAlive());
@@ -309,7 +313,7 @@ TEST(ScopedFileLockTest, RemovesStaleWin32DirectoryLockOnPosix) {
     ASSERT_THAT(android::base::file::mkdir_recursive(lock_dir, 0755), IsOk());
     ASSERT_THAT(android::base::file::touch(lock_dir / "pid"), IsOk());
 
-    absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> lock = ScopedFileLock::Acquire(target, absl::ZeroDuration());
     ASSERT_THAT(lock, IsOk());
     EXPECT_TRUE(android::base::file::is_file(lock_dir));
     EXPECT_EQ(ScopedFileLock::ReadLockHolderPid(target), CurrentPid());
@@ -363,7 +367,8 @@ TEST(ScopedFileLockTest, ChildProcessDoesNotInheritLockHandle) {
 
     std::unique_ptr<ObservableProcess> child;
     {
-        absl::StatusOr<ScopedFileLock> parent_lock = ScopedFileLock::Acquire(target);
+        absl::StatusOr<ScopedFileLock> parent_lock =
+                ScopedFileLock::Acquire(target, absl::ZeroDuration());
         ASSERT_THAT(parent_lock, IsOk());
 
         child = Command::Create({SleepExecutablePath(), "--sleep", "60s"}).Execute();
@@ -373,7 +378,8 @@ TEST(ScopedFileLockTest, ChildProcessDoesNotInheritLockHandle) {
 
     ASSERT_TRUE(child->IsAlive());
 
-    absl::StatusOr<ScopedFileLock> reacquired = ScopedFileLock::Acquire(target);
+    absl::StatusOr<ScopedFileLock> reacquired =
+            ScopedFileLock::Acquire(target, absl::ZeroDuration());
     EXPECT_THAT(reacquired, IsOk());
     EXPECT_TRUE(child->Terminate());
 }

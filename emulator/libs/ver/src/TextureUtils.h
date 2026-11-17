@@ -89,8 +89,7 @@ class TextureUtils {
     // |orientation| - Image orientation, match OpenGL by default.
     //
     // If the load was successful, returns a Result.
-    static std::optional<Result> loadPNG(const char* filename,
-                                         Orientation orientation = Orientation::OpenGL);
+    static std::optional<Result> loadPNG(const char* filename, Orientation orientation);
 
     // Loads a JPEG from disk.
     //
@@ -101,8 +100,7 @@ class TextureUtils {
     // |orientation| - Image orientation, match OpenGL by default.
     //
     // If the load was successful, returns a Result.
-    static std::optional<Result> loadJPEG(const char* filename,
-                                          Orientation orientation = Orientation::OpenGL);
+    static std::optional<Result> loadJPEG(const char* filename, Orientation orientation);
 
     // Loads a JPEG from a memory buffer.
     //
@@ -115,7 +113,7 @@ class TextureUtils {
     //
     // If the load was successful, returns a Result.
     static std::optional<Result> loadJPEGFromMemory(const uint8_t* buffer, size_t size,
-                                                    Orientation orientation = Orientation::OpenGL);
+                                                    Orientation orientation);
 };
 
 }  // namespace ver

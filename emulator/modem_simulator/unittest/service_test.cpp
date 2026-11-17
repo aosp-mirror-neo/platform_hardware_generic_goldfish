@@ -42,11 +42,12 @@ class ModemServiceTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
     {
-      const char* kBazelPath = "goldfish+/emulator/modem_simulator/files/iccprofile_for_sim0.xml";
-      const fs::path data_path = std::filesystem::path(android::base::Bazel::RunfilesPath(kBazelPath)).parent_path();
-      const fs::path copy_path = tmp_config_dir_.Path() / "files";
-      ASSERT_TRUE(android::base::file::cp_recursive(data_path, copy_path).ok());
-      cuttlefish::modem::DeviceConfig::SetBasePath(copy_path);
+        const char* kBazelPath = "goldfish+/emulator/modem_simulator/files/iccprofile_for_sim0.xml";
+        const fs::path data_path =
+                std::filesystem::path(android::base::Bazel::RunfilesPath(kBazelPath)).parent_path();
+        const fs::path copy_path = tmp_config_dir_.Path() / "files";
+        ASSERT_TRUE(android::base::file::cp_recursive(data_path, copy_path, false).ok());
+        cuttlefish::modem::DeviceConfig::SetBasePath(copy_path);
     }
 
     cuttlefish::SharedFD ril_shared_fd, modem_shared_fd;

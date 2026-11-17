@@ -76,7 +76,7 @@ class FakeStringOverseer : public android::base::NullOverseer {
 class FakeCallbackProcess : public android::base::ObservableProcess {
   public:
     explicit FakeCallbackProcess(ScopedTestProcessFactory::Handler handler)
-            : handler_(std::move(handler)) {}
+            : ObservableProcess(/*daemon=*/false), handler_(std::move(handler)) {}
 
     std::string Exe() const override { return exe_; }
     bool IsAlive() const override { return false; }

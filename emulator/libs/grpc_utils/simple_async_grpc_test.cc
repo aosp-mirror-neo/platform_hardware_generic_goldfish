@@ -1326,7 +1326,8 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterCancelCallbackCallsFinish) {
                 // If cancel callback itself invokes Finish(), Base::Finish must only be called
                 // once.
                 writer->Finish(::grpc::Status(::grpc::StatusCode::RESOURCE_EXHAUSTED, "quota"));
-            });
+            },
+            nullptr);
 
     writer->OnCancel();
     EXPECT_TRUE(cancel_called);
@@ -1344,7 +1345,8 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterFinishImmediatelyMarksFinished
         int value{0};
     };
 
-    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>([](auto* w) {});
+    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>(
+            [](auto* w) {}, nullptr, nullptr);
 
     EXPECT_FALSE(writer->IsFinished());
     EXPECT_FALSE(writer->IsCancelled());
@@ -1390,7 +1392,8 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterWritesIgnoredAfterFinish) {
         int value{0};
     };
 
-    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>([](auto* w) {});
+    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>(
+            [](auto* w) {}, nullptr, nullptr);
 
     // Write message 1: starts writing immediately
     writer->Write(TestMsg{1});
@@ -1430,7 +1433,8 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterWritesIgnoredAfterCancel) {
         int value{0};
     };
 
-    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>([](auto* w) {});
+    auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>(
+            [](auto* w) {}, nullptr, nullptr);
 
     writer->Write(TestMsg{10});
     writer->Write(TestMsg{20});
@@ -1461,8 +1465,8 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterConcurrentWritesAndFinish) {
     };
 
     for (int iter = 0; iter < 100; ++iter) {
-        auto* writer =
-                new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>([](auto* w) {});
+        auto* writer = new SimpleServerLambdaWriter<TestMsg, FakeWriteReactor<TestMsg>>(
+                [](auto* w) {}, nullptr, nullptr);
 
         std::atomic<bool> start_signal{false};
         std::vector<std::thread> producers;

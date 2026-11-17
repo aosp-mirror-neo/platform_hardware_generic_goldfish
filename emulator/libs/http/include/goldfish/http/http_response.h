@@ -53,7 +53,7 @@ class HttpResponse {
      * @param status Strongly typed HttpStatus enum (default: HttpStatus::kOk).
      * @param content_type MIME media type for the Content-Type header (default: "text/plain").
      */
-    static HttpResponse String(std::string body, HttpStatus status = HttpStatus::kOk,
+    static HttpResponse String(std::string body, HttpStatus status,
                                std::string_view content_type = mime::kTextPlain);
 
     /**
@@ -63,14 +63,13 @@ class HttpResponse {
      * @param status Integer HTTP status code.
      * @param content_type MIME media type for the Content-Type header (default: "text/plain").
      */
-    static HttpResponse String(std::string body, int status,
-                               std::string_view content_type = mime::kTextPlain);
+    static HttpResponse String(std::string body, int status, std::string_view content_type);
 
     /**
      * @brief Creates an empty body response with a strongly typed HttpStatus.
      * @param status Strongly typed HttpStatus (default: HttpStatus::kNoContent).
      */
-    static HttpResponse Empty(HttpStatus status = HttpStatus::kNoContent);
+    static HttpResponse Empty(HttpStatus status);
 
     /**
      * @brief Creates an empty body response with a raw integer status code.

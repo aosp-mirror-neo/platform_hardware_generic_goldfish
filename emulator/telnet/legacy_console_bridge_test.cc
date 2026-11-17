@@ -2111,7 +2111,7 @@ TEST_F(LegacyConsoleBridgeTest, ReportsTelnetCommandMetrics) {
 TEST_F(LegacyConsoleBridgeTest, CreateContextSharesSingleGrpcClientAcrossSessions) {
     int factory_calls = 0;
     auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
-                                          .WithTargetOrDiscovery("localhost:8554")
+                                          .WithTargetOrDiscovery("localhost:8554", "", {})
                                           .BuildBlocking();
     ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
     std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =
@@ -2150,7 +2150,7 @@ TEST_F(LegacyConsoleBridgeTest, CreateContextSharesSingleGrpcClientAcrossSession
 TEST_F(LegacyConsoleBridgeTest, CreateContextRetriesGrpcClientAfterInitialFailure) {
     int factory_calls = 0;
     auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
-                                          .WithTargetOrDiscovery("localhost:8554")
+                                          .WithTargetOrDiscovery("localhost:8554", "", {})
                                           .BuildBlocking();
     ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
     std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =

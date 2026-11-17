@@ -613,8 +613,8 @@ class SimpleServerLambdaWriter : public WithSimpleQueueWriter<Base, max_queue_si
      * @param doneFn Optional callback invoked when the stream completes before the reactor
      * self-deletes.
      */
-    SimpleServerLambdaWriter(StartCallback startFn, OnCancelCallback cancelFn = nullptr,
-                             OnDoneCallback doneFn = nullptr)
+    SimpleServerLambdaWriter(StartCallback startFn, OnCancelCallback cancelFn,
+                             OnDoneCallback doneFn)
             : cancel_fn_(std::move(cancelFn)), done_fn_(std::move(doneFn)) {
         if (startFn) {
             startFn(this);

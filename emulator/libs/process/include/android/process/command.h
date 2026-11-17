@@ -133,7 +133,7 @@ class Command {
      */
     static absl::StatusOr<std::string> LaunchAndCapture(const std::filesystem::path& target,
                                                         const std::vector<std::string>& args,
-                                                        absl::Duration timeout = absl::Seconds(10));
+                                                        absl::Duration timeout);
 
     /**
      * @brief Sets a custom ProcessFactory for testing.

@@ -52,7 +52,7 @@ std::filesystem::path GetPrivateAdbKeyPath(const std::filesystem::path& android_
 // `PATH`) and invokes `adb keygen` into a temporary file under a file lock
 // before atomically moving it into place.
 absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const std::filesystem::path& android_user_dir,
-                                                 const std::filesystem::path& sdk_directory = {});
+                                                 const std::filesystem::path& sdk_directory);
 
 // Creates an Android ADB public key string given the private key at `path`.
 bool PubkeyFromPrivkey(const std::filesystem::path& path, std::string* out);
@@ -62,7 +62,7 @@ bool PubkeyFromPrivkey(const std::filesystem::path& path, std::string* out);
 // `is_shared_user_directory` is true) and derives its OpenSSH-style Android
 // public key string.
 absl::StatusOr<std::string> ResolveHostAdbPublicKey(const std::filesystem::path& android_user_dir,
-                                                    const std::filesystem::path& sdk_directory = {},
-                                                    bool is_shared_user_directory = false);
+                                                    const std::filesystem::path& sdk_directory,
+                                                    bool is_shared_user_directory);
 
 }  // namespace goldfish::adb

@@ -56,7 +56,7 @@ TEST(HttpClientTest, GetReturnsResponseBodyOnHttp200) {
         last_path = std::string(req.Path());
         return HttpResponse::String("hello from server", HttpStatus::kOk);
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -87,7 +87,7 @@ TEST(HttpClientTest, PostSendsBodyAndHeaders) {
         last_body = std::string(req.Body());
         return HttpResponse::String("post-ack", HttpStatus::kOk);
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -120,7 +120,7 @@ TEST(HttpClientTest, PostHandlesDefaultConstructedEmptyBodyAnd2xxStatus) {
         last_body = std::string(req.Body());
         return HttpResponse::Empty(HttpStatus::kNoContent);
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -146,7 +146,7 @@ TEST(HttpClientTest, Non2xxStatusMapsToCanonicalAbslStatusAndStripsQuery) {
     server.OnGet("/error", [](const HttpRequest&) {
         return HttpResponse::String("server error", HttpStatus::kInternalServerError);
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -180,7 +180,7 @@ TEST(HttpClientTest, CancelsWhenCancelCallbackReturnsTrue) {
     WebServer server{CreateWebServer(0).BindAddress("127.0.0.1")};
     server.OnPost("/*",
                   [](const HttpRequest&) { return HttpResponse::String("ok", HttpStatus::kOk); });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -198,7 +198,7 @@ TEST(HttpClientTest, TimeoutReturnsDeadlineExceeded) {
                     [](const HttpRequest&, std::shared_ptr<HttpResponseWriter> /*writer*/) {
                         // Leave stream open without responding to trigger request timeout.
                     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
@@ -223,7 +223,7 @@ TEST(HttpClientTest, FollowsHttpRedirectAndRejectsNonHttpRedirectProtocol) {
     server.OnGet("/redirect-file", [](const HttpRequest&) {
         return HttpResponse::Empty(HttpStatus::kFound).WithHeader("Location", "file:///etc/passwd");
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
     base_url = absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));
 
     auto client = CreateCurlHttpClient();
@@ -246,7 +246,7 @@ TEST(HttpClientTest, ResponseExceedingMaxSizeReturnsResourceExhausted) {
     server.OnGet("/oversized", [](const HttpRequest&) {
         return HttpResponse::String(std::string((16 * 1024 * 1024) + 1, 'x'), HttpStatus::kOk);
     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string base_url =
             absl::StrCat("http://127.0.0.1:", GetPortFromEndpoint(server.GetEndpoint()));

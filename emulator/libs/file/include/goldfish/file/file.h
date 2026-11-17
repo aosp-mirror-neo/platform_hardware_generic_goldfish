@@ -70,8 +70,8 @@ absl::StatusOr<std::vector<DirEntry>> scan_dir_entries(const fs::path& dir_path,
                                                        bool check_links = true,
                                                        bool strict = true) noexcept;
 absl::StatusOr<std::vector<DirEntry>> scan_dir_entries_recursive(const fs::path& dir_path,
-                                                                 bool check_links = true,
-                                                                 bool strict = true) noexcept;
+                                                                 bool check_links,
+                                                                 bool strict) noexcept;
 std::vector<fs::path> scan_dir(const fs::path& dir_path) noexcept;
 std::vector<fs::path> scan_dir_recursive(const fs::path& dir_path) noexcept;
 
@@ -86,9 +86,8 @@ absl::Status mkdir_recursive(const fs::path& path, unsigned octalMode) noexcept;
 absl::Status rm(const fs::path& path) noexcept;
 absl::Status rm_recursive(const fs::path& path) noexcept;
 
-absl::Status cp_file(const fs::path& from, const fs::path& to, bool overwrite = false) noexcept;
-absl::Status cp_recursive(const fs::path& from, const fs::path& to,
-                          bool overwrite = false) noexcept;
+absl::Status cp_file(const fs::path& from, const fs::path& to, bool overwrite) noexcept;
+absl::Status cp_recursive(const fs::path& from, const fs::path& to, bool overwrite) noexcept;
 
 absl::Status mv_file(const fs::path& from, const fs::path& to,
                      bool fallback_to_copy_rm = true) noexcept;

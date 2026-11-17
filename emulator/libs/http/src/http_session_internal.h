@@ -81,7 +81,7 @@ inline char* AppendWireHeaderLine(char* dst, std::string_view name,
 // `Transfer-Encoding: chunked`.
 inline std::string FormatStreamingHeaders(
         const absl::flat_hash_map<std::string, std::string>& headers, int status,
-        bool* is_chunked = nullptr) {
+        bool* is_chunked) {
     const absl::AlphaNum status_num(status);
     const std::string_view reason = HttpStatusToReason(status);
 

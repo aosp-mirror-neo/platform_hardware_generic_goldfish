@@ -26,7 +26,7 @@ class SocketBenchmark : public ::benchmark::Fixture {
     }
 
     void TearDown(const ::benchmark::State& state) override {
-        loop_->ShutdownAndWait().IgnoreError();
+        loop_->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
         if (loop_thread_.joinable()) {
             loop_thread_.join();
         }
@@ -284,11 +284,11 @@ BENCHMARK_DEFINE_F(SocketBenchmark, ReadSlabCrossLoopHandoff)(benchmark::State& 
                             static_cast<int64_t>(payload_size));
 
     client = ScopedAsyncSocket();
-    sender_loop->ShutdownAndWait().IgnoreError();
+    sender_loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (sender_thread.joinable()) {
         sender_thread.join();
     }
-    consumer_loop->ShutdownAndWait().IgnoreError();
+    consumer_loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout).IgnoreError();
     if (consumer_thread.joinable()) {
         consumer_thread.join();
     }

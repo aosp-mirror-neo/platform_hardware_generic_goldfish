@@ -51,7 +51,7 @@ using android::ver::VerWebcamHandle;
  * @return true if successful, false otherwise.
  */
 VER_EXPORT bool ver_initialize(const std::vector<std::filesystem::path>& resourceBasePaths,
-                               const std::filesystem::path& vulkanBasePath = {});
+                               const std::filesystem::path& vulkanBasePath);
 
 /**
  * @brief Legacy overload retained for source compatibility; eglDispatch and

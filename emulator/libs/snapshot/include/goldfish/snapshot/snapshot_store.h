@@ -85,8 +85,7 @@ inline constexpr int kSnapshotGpuDeviceMask = 0x3 << kSnapshotGpuDeviceShift;
 
 // The full snapshot version for the given gfxstream framebuffer snapshot
 // version (must fit in 15 bits) and virtio-gpu device.
-constexpr int MakeSnapshotVersion(int gfxstream_snapshot_version,
-                                  SnapshotGpuDevice gpu_device = SnapshotGpuDevice::kGfxstream) {
+constexpr int MakeSnapshotVersion(int gfxstream_snapshot_version, SnapshotGpuDevice gpu_device) {
     return (gfxstream_snapshot_version << 16) |
            (static_cast<int>(gpu_device) << kSnapshotGpuDeviceShift) | kSnapshotVersionBase;
 }

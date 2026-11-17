@@ -199,12 +199,12 @@ TEST(TextureUtilsBasic, NoExtension) {
 
 TEST(TextureUtilsBasic, InvalidJPEG) {
     const std::string path = testdataPathToAbsolute("gray_alpha_golden.bmp");
-    ASSERT_FALSE(TextureUtils::loadJPEG(path.c_str()));
+    ASSERT_FALSE(TextureUtils::loadJPEG(path.c_str(), TextureUtils::Orientation::OpenGL));
 }
 
 TEST(TextureUtilsBasic, InvalidPNG) {
     const std::string path = testdataPathToAbsolute("gray_alpha_golden.bmp");
-    ASSERT_FALSE(TextureUtils::loadPNG(path.c_str()));
+    ASSERT_FALSE(TextureUtils::loadPNG(path.c_str(), TextureUtils::Orientation::OpenGL));
 }
 
 TEST(TextureUtilsBasic, LargeJPEG) {
@@ -227,10 +227,11 @@ TEST(TextureUtilsBasic, LoadJPEGFromMemory) {
     std::vector<uint8_t> buffer(size);
     ASSERT_EQ(size, fread(buffer.data(), 1, size, fp.get()));
 
-    auto memResult = TextureUtils::loadJPEGFromMemory(buffer.data(), buffer.size());
+    auto memResult = TextureUtils::loadJPEGFromMemory(buffer.data(), buffer.size(),
+                                                      TextureUtils::Orientation::OpenGL);
     ASSERT_TRUE(memResult.has_value());
 
-    auto fileResult = TextureUtils::loadJPEG(path.c_str());
+    auto fileResult = TextureUtils::loadJPEG(path.c_str(), TextureUtils::Orientation::OpenGL);
     ASSERT_TRUE(fileResult.has_value());
 
     EXPECT_EQ(fileResult->mWidth, memResult->mWidth);

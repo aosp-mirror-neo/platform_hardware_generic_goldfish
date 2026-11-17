@@ -122,7 +122,8 @@ TEST(EventLoopDispatcherTest, EventIsDispatchedOnEventLoopThread) {
     EXPECT_EQ(listener->lastValue(), 42);
 
     // 7. Cleanly shut down the loop.
-    ASSERT_THAT(eventLoop->ShutdownAndWait(), absl_testing::IsOk());
+    ASSERT_THAT(eventLoop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout),
+                absl_testing::IsOk());
     loopThread.join();
 }
 

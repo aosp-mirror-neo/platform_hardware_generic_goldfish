@@ -201,7 +201,7 @@ TEST_F(EmulatorGrpcClientTest, Builder_BuildTargetAndChannel_PropagatesError) {
 TEST_F(EmulatorGrpcClientTest,
        Builder_BuildTargetAndChannel_NonLocalWithoutTls_FailsWithInvalidArgument) {
     auto target_and_channel = EmulatorGrpcClientBuilder()
-                                      .WithTargetOrDiscovery("8.8.8.8:12345")
+                                      .WithTargetOrDiscovery("8.8.8.8:12345", "", {})
                                       .BuildTargetAndChannel();
     EXPECT_THAT(target_and_channel,
                 StatusIs(absl::StatusCode::kInvalidArgument,

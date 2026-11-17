@@ -79,7 +79,7 @@ TEST_F(AdbKeyTest, KeyDoesNotExist) {
 
 TEST_F(AdbKeyTest, EmptyUserDirReturnsEmpty) {
     EXPECT_EQ(fs::path{}, GetPrivateAdbKeyPath(fs::path{}));
-    auto res = EnsurePrivateAdbKey(fs::path{});
+    auto res = EnsurePrivateAdbKey(fs::path{}, {});
     EXPECT_THAT(res,
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                                        ::testing::HasSubstr("android_user_dir must not be empty")));
@@ -168,7 +168,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyReturnsExistingWithoutRunningAdb) {
 
     ScopedFakeAdbKeygen fake_keygen;
     ASSERT_OK_AND_ASSIGN(const AdbKeyResult res,
-                         EnsurePrivateAdbKey(test_dir_->Path() / ".android"));
+                         EnsurePrivateAdbKey(test_dir_->Path() / ".android", {}));
     EXPECT_FALSE(res.newly_created);
     EXPECT_EQ(res.private_key_path, key_file);
     EXPECT_EQ(fake_keygen.invocations(), 0);
@@ -216,7 +216,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFindsAdbOnPathAndSupportsNonAsciiDirectory
     const fs::path non_ascii_user_dir = test_dir_->Path() / "测试_🚀_é" / ".android";
 
     ScopedFakeAdbKeygen fake_keygen;
-    ASSERT_OK_AND_ASSIGN(const AdbKeyResult res, EnsurePrivateAdbKey(non_ascii_user_dir));
+    ASSERT_OK_AND_ASSIGN(const AdbKeyResult res, EnsurePrivateAdbKey(non_ascii_user_dir, {}));
     EXPECT_TRUE(res.newly_created);
     EXPECT_EQ(res.private_key_path, non_ascii_user_dir / "adbkey");
     EXPECT_TRUE(android::base::file::is_file(adb_exe));
@@ -230,7 +230,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFindsAdbOnPathAndSupportsNonAsciiDirectory
 TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFailsWhenAdbNotFound) {
     test_system_.EnvSet("PATH", "");
 
-    const auto no_sdk_res = EnsurePrivateAdbKey(test_dir_->Path() / ".android");
+    const auto no_sdk_res = EnsurePrivateAdbKey(test_dir_->Path() / ".android", {});
     EXPECT_THAT(
             no_sdk_res,
             absl_testing::StatusIs(
@@ -401,7 +401,7 @@ TEST_F(AdbKeyTest, ConcurrentEnsurePrivateAdbKeyGeneratesOnce) {
 }
 
 TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
-    EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}),
+    EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}, {}, false),
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                                        ::testing::HasSubstr("android_user_dir must not be empty")));
 

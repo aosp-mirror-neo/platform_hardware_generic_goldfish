@@ -164,40 +164,52 @@ std::string e_s256_snippet = R"(
 std::string e_s256_priv = "9PPR4aq2V71P5QD_TJvPsM_edjcSOSkPEK1X3aasJHw";
 
 TEST_F(JwkDirectoryObserverTest, no_jwks_results_in_event) {
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this](auto keyset) {
-        // No keys found
-        EXPECT_TRUE(keyset == nullptr);
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this](auto keyset) {
+                // No keys found
+                EXPECT_TRUE(keyset == nullptr);
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
 TEST_F(JwkDirectoryObserverTest, finds_jwks) {
     Write("sample.jwk", r_s256_snippet);
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this](auto keyset) {
-        EXPECT_EQ(keyset, nullptr);
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this](auto keyset) {
+                EXPECT_EQ(keyset, nullptr);
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
 TEST_F(JwkDirectoryObserverTest, duplicates_do_not_fail) {
     Write("sample.jwk", r_s256_snippet);
     Write("sample2.jwk", r_s256_snippet);
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this](auto keyset) {
-        EXPECT_EQ(keyset, nullptr);
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this](auto keyset) {
+                EXPECT_EQ(keyset, nullptr);
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
 TEST_F(JwkDirectoryObserverTest, merging_multiple) {
     Write("sample.jwk", r_s256_snippet);
     Write("sample2.jwk", e_s256_snippet);
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this](auto keyset) {
-        EXPECT_NE(keyset, nullptr);
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this](auto keyset) {
+                EXPECT_NE(keyset, nullptr);
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
@@ -208,20 +220,23 @@ TEST_F(JwkDirectoryObserverTest, create_and_validate) {
     ASSERT_THAT(token, absl_testing::IsOk());
 
     // Our observer found the public key, and hence can validate the token.
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this, token](auto keyset) {
-        ASSERT_NE(keyset, nullptr);
-        auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
-        ASSERT_THAT(verify, absl_testing::IsOk());
-        auto validator = tink::JwtValidatorBuilder()
-                                 .ExpectIssuer("JwkDirectoryObserverTest")
-                                 .AllowMissingExpiration()
-                                 .Build();
-        ASSERT_THAT(validator, absl_testing::IsOk());
-        auto verified_jwt = (*verify)->VerifyAndDecode(*token, *validator);
-        ASSERT_THAT(verified_jwt, absl_testing::IsOk());
-        EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this, token](auto keyset) {
+                ASSERT_NE(keyset, nullptr);
+                auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
+                ASSERT_THAT(verify, absl_testing::IsOk());
+                auto validator = tink::JwtValidatorBuilder()
+                                         .ExpectIssuer("JwkDirectoryObserverTest")
+                                         .AllowMissingExpiration()
+                                         .Build();
+                ASSERT_THAT(validator, absl_testing::IsOk());
+                auto verified_jwt = (*verify)->VerifyAndDecode(*token, *validator);
+                ASSERT_THAT(verified_jwt, absl_testing::IsOk());
+                EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
@@ -234,15 +249,18 @@ TEST_F(JwkDirectoryObserverTest, create_multi_and_validate) {
     auto token = (*sign)->SignAndEncode(*sample_jwt_);
 
     // Our observer found the public key, and hence can validate the token.
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [this, token](auto keyset) {
-        ASSERT_NE(keyset, nullptr);
-        auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
-        ASSERT_THAT(verify, absl_testing::IsOk());
-        auto verified_jwt = (*verify)->VerifyAndDecode(*token, *sample_validator_);
-        ASSERT_THAT(verified_jwt, absl_testing::IsOk());
-        EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [this, token](auto keyset) {
+                ASSERT_NE(keyset, nullptr);
+                auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
+                ASSERT_THAT(verify, absl_testing::IsOk());
+                auto verified_jwt = (*verify)->VerifyAndDecode(*token, *sample_validator_);
+                ASSERT_THAT(verified_jwt, absl_testing::IsOk());
+                EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
 }
 
@@ -257,26 +275,29 @@ TEST_F(JwkDirectoryObserverTest, create_validate_and_delete) {
     enum TokenState { VALID_JWK_EXISTS, VALID_JWK_DELETED };
     std::atomic<TokenState> state = VALID_JWK_EXISTS;
     // Our observer found the public key, and hence can validate the token.
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [&](auto keyset) {
-        ASSERT_NE(keyset, nullptr);
-        auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
-        ASSERT_THAT(verify, absl_testing::IsOk());
-        auto verified_jwt = (*verify)->VerifyAndDecode(*token, *sample_validator_);
-        switch (state) {
-        case VALID_JWK_EXISTS:
-            ASSERT_THAT(verified_jwt, absl_testing::IsOk());
-            EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
-            test_ev_.Signal();
-            break;
-        case VALID_JWK_DELETED:
-            if (!verified_jwt.ok()) {
-                test_ev_.Signal();
-            }
-            break;
-        default:
-            break;
-        }
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [&](auto keyset) {
+                ASSERT_NE(keyset, nullptr);
+                auto verify = keyset->template GetPrimitive<tink::JwtPublicKeyVerify>();
+                ASSERT_THAT(verify, absl_testing::IsOk());
+                auto verified_jwt = (*verify)->VerifyAndDecode(*token, *sample_validator_);
+                switch (state) {
+                case VALID_JWK_EXISTS:
+                    ASSERT_THAT(verified_jwt, absl_testing::IsOk());
+                    EXPECT_EQ(*verified_jwt->GetIssuer(), "JwkDirectoryObserverTest");
+                    test_ev_.Signal();
+                    break;
+                case VALID_JWK_DELETED:
+                    if (!verified_jwt.ok()) {
+                        test_ev_.Signal();
+                    }
+                    break;
+                default:
+                    break;
+                }
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
 
     test_ev_.Wait();
     test_ev_.Reset();
@@ -294,10 +315,13 @@ TEST_F(JwkDirectoryObserverTest, create_validate_and_delete) {
 
 TEST_F(JwkDirectoryObserverTest, stop_prevents_further_events) {
     std::atomic<int> notifications{0};
-    JwkDirectoryObserver observer(temp_dir_->Path().string(), [&](auto) {
-        notifications.fetch_add(1);
-        test_ev_.Signal();
-    });
+    JwkDirectoryObserver observer(
+            temp_dir_->Path().string(),
+            [&](auto) {
+                notifications.fetch_add(1);
+                test_ev_.Signal();
+            },
+            JwkDirectoryObserver::AcceptJwkExtOnly);
     test_ev_.Wait();
     observer.Stop();
     test_ev_.Reset();

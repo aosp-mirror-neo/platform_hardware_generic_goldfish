@@ -95,9 +95,12 @@ TEST(CreateEmptyExFATImageTest, InvalidSizesReturnInvalidArgument) {
     TestTempDir temp_dir("exfat_test");
     const fs::path image = temp_dir.Path() / "sdcard.img";
 
-    EXPECT_THAT(CreateEmptyExFATImage(image, 0_B), StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(CreateEmptyExFATImage(image, 513_B), StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(CreateEmptyExFATImage(image, 16_KiB), StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(CreateEmptyExFATImage(image, 0_B, {}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(CreateEmptyExFATImage(image, 513_B, {}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(CreateEmptyExFATImage(image, 16_KiB, {}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(CreateEmptyExFATImageTest, CreatesValidImageWith4KiBClusters) {
@@ -105,7 +108,7 @@ TEST(CreateEmptyExFATImageTest, CreatesValidImageWith4KiBClusters) {
     const fs::path image = temp_dir.Path() / "sdcard.img";
     constexpr StorageCapacity kSize = 1_MiB;
 
-    ASSERT_THAT(CreateEmptyExFATImage(image, kSize), IsOk());
+    ASSERT_THAT(CreateEmptyExFATImage(image, kSize, {}), IsOk());
     ASSERT_TRUE(fs::exists(image));
     EXPECT_TRUE(IsExFatFileImage(image));
     EXPECT_FALSE(fs::exists(fs::path(image).concat(".tmp")));
@@ -182,7 +185,7 @@ TEST(CreateEmptyExFATImageTest, CreatesValid512MiBImageWith32KiBClusters) {
     const fs::path image = temp_dir.Path() / "sdcard_512m.img";
     constexpr StorageCapacity kSize = 512_MiB;
 
-    ASSERT_THAT(CreateEmptyExFATImage(image, kSize), IsOk());
+    ASSERT_THAT(CreateEmptyExFATImage(image, kSize, {}), IsOk());
     EXPECT_EQ(fs::file_size(image), kSize.Bytes());
 
     const std::vector<uint8_t> boot = ReadBytesAt(image, 0, 512);
@@ -220,7 +223,8 @@ TEST(CreateEmptyExFATImageTest, CleansUpTempFileOnRenameError) {
     const fs::path existing_dir = temp_dir.Path() / "dir.img";
     ASSERT_TRUE(fs::create_directory(existing_dir));
 
-    EXPECT_THAT(CreateEmptyExFATImage(existing_dir, 1_MiB), StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(CreateEmptyExFATImage(existing_dir, 1_MiB, {}),
+                StatusIs(absl::StatusCode::kInternal));
     EXPECT_FALSE(fs::exists(fs::path(existing_dir).concat(".tmp")));
 }
 
@@ -238,9 +242,9 @@ TEST(CreateExFATImageFromDirectoryTest, ValidatesSourceDirectory) {
     const fs::path regular_file = temp_dir.Path() / "file.txt";
     WriteTextFile(regular_file, "hello");
 
-    EXPECT_THAT(CreateExFATImageFromDirectory(image, missing_dir, 1_MiB),
+    EXPECT_THAT(CreateExFATImageFromDirectory(image, missing_dir, 1_MiB, {}),
                 StatusIs(absl::StatusCode::kNotFound));
-    EXPECT_THAT(CreateExFATImageFromDirectory(image, regular_file, 1_MiB),
+    EXPECT_THAT(CreateExFATImageFromDirectory(image, regular_file, 1_MiB, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -339,7 +343,7 @@ TEST(CreateExFATImageFromDirectoryTest, ReturnsErrorWhenImageTooSmallForFiles) {
     WriteTextFile(src_dir / "large.bin", large_data);
 
     const fs::path image = temp_dir.Path() / "small.img";
-    EXPECT_THAT(CreateExFATImageFromDirectory(image, src_dir, 512_KiB),
+    EXPECT_THAT(CreateExFATImageFromDirectory(image, src_dir, 512_KiB, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -355,7 +359,7 @@ TEST(CreateExFATImageFromDirectoryTest, SortsDirectoryEntriesByU8String) {
     }
 
     const fs::path image = temp_dir.Path() / "sorted.img";
-    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 1_MiB), IsOk());
+    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 1_MiB, {}), IsOk());
 
     const std::vector<uint8_t> boot = ReadBytesAt(image, 0, 512);
     const uint32_t clu_offset = ReadLe32(boot.data() + 88);
@@ -453,7 +457,7 @@ TEST(CreateExFATImageFromDirectoryTest, UsesCurrentTimeByDefault) {
 
     const absl::Time before = absl::Now();
     const fs::path image = temp_dir.Path() / "default_time.img";
-    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 1_MiB), IsOk());
+    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 1_MiB, {}), IsOk());
 
     const std::vector<uint8_t> boot = ReadBytesAt(image, 0, 512);
     const uint32_t clu_offset = ReadLe32(boot.data() + 88);
@@ -477,7 +481,7 @@ TEST(CreateExFATImageFromDirectoryTest, SizesImageToFitDirectoryWhenSizeIsZero) 
     WriteTextFile(src_dir / "nested" / "file_b.txt", "nested_text");
 
     const fs::path image = temp_dir.Path() / "autosized.img";
-    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 0_B), IsOk());
+    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 0_B, {}), IsOk());
     EXPECT_TRUE(IsExFatFileImage(image));
 
     const uint64_t actual_bytes = fs::file_size(image);
@@ -491,7 +495,7 @@ TEST(CreateExFATImageFromDirectoryTest, SizesImageToFitDirectoryWhenSizeIsZero) 
     // Reducing capacity by one cluster (4 KiB) must fail as too small.
     const fs::path too_small_image = temp_dir.Path() / "too_small.img";
     EXPECT_THAT(CreateExFATImageFromDirectory(too_small_image, src_dir,
-                                              StorageCapacity(actual_bytes - 4096ULL)),
+                                              StorageCapacity(actual_bytes - 4096ULL), {}),
                 StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -501,7 +505,7 @@ TEST(CreateExFATImageFromDirectoryTest, SizesImageToFitEmptyDirectoryWhenSizeIsZ
     ASSERT_TRUE(fs::create_directory(src_dir));
 
     const fs::path image = temp_dir.Path() / "empty_autosized.img";
-    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 0_B), IsOk());
+    ASSERT_THAT(CreateExFATImageFromDirectory(image, src_dir, 0_B, {}), IsOk());
     EXPECT_TRUE(IsExFatFileImage(image));
     EXPECT_EQ(fs::file_size(image), 32768ULL);
 }

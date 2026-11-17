@@ -250,7 +250,7 @@ TEST(HttpMessageTest, HttpResponseEmptyFactoryAndCloseConnection) {
 }
 
 TEST(HttpMessageTest, HttpResponseErrorFormatting) {
-    auto resp = HttpResponse::String("Not Found", 404);
+    auto resp = HttpResponse::String("Not Found", 404, mime::kTextPlain);
     std::string wire = resp.FormatWireResponse(/*keep_alive=*/false);
     EXPECT_TRUE(absl::StartsWith(wire, "HTTP/1.1 404 Not Found\r\n"));
 }
@@ -330,7 +330,7 @@ TEST(HttpMessageTest, StatusCodeBoundaryChecks) {
     EXPECT_TRUE(
             absl::StartsWith(r599.FormatWireResponse(false), "HTTP/1.1 599 Unknown Status\r\n"));
 
-    auto r418 = HttpResponse::String("I'm a teapot", 418);
+    auto r418 = HttpResponse::String("I'm a teapot", 418, mime::kTextPlain);
     EXPECT_EQ(r418.StatusCode(), 418);
     EXPECT_TRUE(absl::StartsWith(r418.FormatWireResponse(false), "HTTP/1.1 418 I'm a teapot\r\n"));
 

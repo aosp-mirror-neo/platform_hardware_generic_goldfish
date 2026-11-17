@@ -49,11 +49,9 @@ struct SharedFileLockOptions {
 //   `GENERIC_READ | GENERIC_WRITE` + `dwShareMode = 0` (`kExclusiveWrite`).
 class ScopedSharedFileLock {
   public:
-    static absl::StatusOr<ScopedSharedFileLock> Acquire(
-            const std::filesystem::path& lock_path,
-            LockShareMode mode,
-            absl::Duration timeout = absl::ZeroDuration(),
-            const SharedFileLockOptions& options = {});
+    static absl::StatusOr<ScopedSharedFileLock> Acquire(const std::filesystem::path& lock_path,
+                                                        LockShareMode mode, absl::Duration timeout,
+                                                        const SharedFileLockOptions& options);
 
     ScopedSharedFileLock(ScopedSharedFileLock&& other) noexcept = default;
     ScopedSharedFileLock& operator=(ScopedSharedFileLock&& other) noexcept = default;

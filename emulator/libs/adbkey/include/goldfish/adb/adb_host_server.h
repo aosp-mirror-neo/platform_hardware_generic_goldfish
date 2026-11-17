@@ -29,7 +29,7 @@ struct AdbHostServer {
      * @param adb_client_port The localhost TCP port the ADB server is listening on.
      * @return True on success, false on error.
      */
-    static bool notify(int adb_emulator_port, int adb_client_port = getClientPort());
+    static bool notify(int adb_emulator_port, int adb_client_port);
 
     /**
      * @brief Default ADB client port value.
@@ -53,8 +53,8 @@ struct AdbHostServer {
      * @return absl::OkStatus() on success, or an error Status (e.g. absl::UnauthenticatedError if
      * unauthorized).
      */
-    static absl::Status runShellCommand(const std::string& shell_command, int serial_number = 0,
-                                        int adb_client_port = getClientPort());
+    static absl::Status runShellCommand(const std::string& shell_command, int serial_number,
+                                        int adb_client_port);
 
     /**
      * @brief Get the ADB protocol version reported by the running daemon.

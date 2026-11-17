@@ -190,7 +190,7 @@ TEST(File, scanDirEntriesReportsTypesWithoutFollowingSymlinksAndPropagatesErrors
 #endif
     EXPECT_EQ(*shallow, expected_shallow);
 
-    const auto recursive = file::scan_dir_entries_recursive(root);
+    const auto recursive = file::scan_dir_entries_recursive(root, true, true);
     ASSERT_THAT(recursive, absl_testing::IsOk());
 #ifndef _WIN32
     // Directory symlinks are reported as symlinks and not traversed a second time.
@@ -214,9 +214,9 @@ TEST(File, scanDirEntriesReportsTypesWithoutFollowingSymlinksAndPropagatesErrors
                 absl_testing::StatusIs(absl::StatusCode::kInternal));
     EXPECT_THAT(file::scan_dir_entries(top_file),
                 absl_testing::StatusIs(absl::StatusCode::kInternal));
-    EXPECT_THAT(file::scan_dir_entries_recursive(root / "does_not_exist"),
+    EXPECT_THAT(file::scan_dir_entries_recursive(root / "does_not_exist", true, true),
                 absl_testing::StatusIs(absl::StatusCode::kInternal));
-    EXPECT_THAT(file::scan_dir_entries_recursive(top_file),
+    EXPECT_THAT(file::scan_dir_entries_recursive(top_file, true, true),
                 absl_testing::StatusIs(absl::StatusCode::kInternal));
 
     // When `check_links` is false, entries omit `symlink_status` and leave `type` as `none`.

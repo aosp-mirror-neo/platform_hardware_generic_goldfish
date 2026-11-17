@@ -35,7 +35,7 @@ class IniFile final {
     // Call |Read| to read the data.
     // When created without a backing file, all |read|/|write*| operations will
     // fail unless |setBackingFile| is called to point to a valid file path.
-    explicit IniFile(fs::path backing_file_path = {})
+    explicit IniFile(fs::path backing_file_path)
             : backing_file_path_(std::move(backing_file_path)) {}
 
     // This constructor reads the data from memory at |data| of |size| bytes.

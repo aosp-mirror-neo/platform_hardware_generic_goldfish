@@ -137,7 +137,7 @@ TEST(JpegUtilsTest, DecompressFromMemory_BufferReuse) {
 
     JpegImageInfo info;
     ASSERT_TRUE(JpegUtils::DecompressFromMemory(file_bytes.data(), file_bytes.size(),
-                                                reusable_buffer, &info));
+                                                reusable_buffer, &info, {}));
 
     // Pointer should remain unchanged since initial capacity was sufficient
     EXPECT_EQ(reusable_buffer.data(), initial_ptr);
@@ -148,20 +148,20 @@ TEST(JpegUtilsTest, DecompressFromMemory_InvalidData) {
     std::vector<uint8_t> out;
     JpegImageInfo info;
 
-    EXPECT_FALSE(JpegUtils::DecompressFromMemory(garbage.data(), garbage.size(), out, &info));
+    EXPECT_FALSE(JpegUtils::DecompressFromMemory(garbage.data(), garbage.size(), out, &info, {}));
 }
 
 TEST(JpegUtilsTest, DecompressFromMemory_NullOrEmpty) {
     std::vector<uint8_t> out;
     uint8_t dummy[4] = {0};
 
-    EXPECT_FALSE(JpegUtils::DecompressFromMemory(nullptr, 10, out));
-    EXPECT_FALSE(JpegUtils::DecompressFromMemory(dummy, 0, out));
+    EXPECT_FALSE(JpegUtils::DecompressFromMemory(nullptr, 10, out, nullptr, {}));
+    EXPECT_FALSE(JpegUtils::DecompressFromMemory(dummy, 0, out, nullptr, {}));
 }
 
 TEST(JpegUtilsTest, DecompressFromFile_NonExistent) {
     std::vector<uint8_t> out;
-    EXPECT_FALSE(JpegUtils::DecompressFromFile("/non/existent/file.jpg", out));
+    EXPECT_FALSE(JpegUtils::DecompressFromFile("/non/existent/file.jpg", out, nullptr, {}));
 }
 
 TEST(JpegUtilsTest, DecompressFromFile_SaveApp1Marker) {

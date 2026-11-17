@@ -300,19 +300,17 @@ TEST(FeaturePatternDownloaderTest, StartAsyncDownloadFetchesAndCancelsCleanly) {
                      return ::goldfish::http::HttpResponse::String(
                              std::string(kServerTextproto), ::goldfish::http::HttpStatus::kOk);
                  });
-    server.OnStream(
-            ::goldfish::http::HttpMethod::kGet, "/stall.protobuf",
-            [&](const ::goldfish::http::HttpRequest&,
-                std::shared_ptr<::goldfish::http::HttpResponseWriter> /*writer*/) {
-                if (!stall_notified.exchange(true, std::memory_order_relaxed)) {
-                    stall_entered.Notify();
-                }
-            });
-    ASSERT_THAT(server.Start(), IsOk());
+    server.OnStream(::goldfish::http::HttpMethod::kGet, "/stall.protobuf",
+                    [&](const ::goldfish::http::HttpRequest&,
+                        std::shared_ptr<::goldfish::http::HttpResponseWriter> /*writer*/) {
+                        if (!stall_notified.exchange(true, std::memory_order_relaxed)) {
+                            stall_entered.Notify();
+                        }
+                    });
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string server_base = absl::StrCat(
-            "http://127.0.0.1:",
-            ::goldfish::network::GetPortFromEndpoint(server.GetEndpoint()));
+            "http://127.0.0.1:", ::goldfish::network::GetPortFromEndpoint(server.GetEndpoint()));
 
     // 1. Successful background download writes and applies the cached binary protobuf.
     const fs::path cached_path = dir / "async_ok" / "emu-last-feature-flags.protobuf";

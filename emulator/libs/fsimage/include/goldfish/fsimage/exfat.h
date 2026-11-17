@@ -35,12 +35,12 @@ struct ExfatVolumeAttributes {
 bool IsExFatFileImage(const fs::path& path);
 
 absl::Status CreateEmptyExFATImage(const fs::path& image, android::base::StorageCapacity size,
-                                   const ExfatVolumeAttributes& attrs = {});
+                                   const ExfatVolumeAttributes& attrs);
 
 /// Creates an exFAT image populated from @p source_directory.
 /// If @p size is 0, sizes the image to fit @p source_directory.
 absl::Status CreateExFATImageFromDirectory(const fs::path& image, const fs::path& source_directory,
                                            android::base::StorageCapacity size,
-                                           const ExfatVolumeAttributes& attrs = {});
+                                           const ExfatVolumeAttributes& attrs);
 
 }  // namespace goldfish::fsimage

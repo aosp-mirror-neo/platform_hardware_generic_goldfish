@@ -329,7 +329,7 @@ TEST(UpdateCheckerTest, StartAsyncUpdateCheckFetchesAndCancelsCleanly) {
                     [&](const HttpRequest&, std::shared_ptr<HttpResponseWriter> /*writer*/) {
                         stall_entered.store(true, std::memory_order_relaxed);
                     });
-    ASSERT_THAT(server.Start(), IsOk());
+    ASSERT_THAT(server.Start(false), IsOk());
 
     const std::string server_base = absl::StrCat(
             "http://127.0.0.1:", goldfish::network::GetPortFromEndpoint(server.GetEndpoint()));

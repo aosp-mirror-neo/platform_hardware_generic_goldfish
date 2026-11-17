@@ -156,11 +156,11 @@ TEST_F(WebServerTest, EndToEndUnaryGetAndPost) {
         return HttpResponse::String(std::string(req.Body()), 200, "text/plain");
     });
 
-    auto start_status = ws.Start();
+    auto start_status = ws.Start(false);
     ASSERT_TRUE(start_status.ok());
 
     // Duplicate start returns error
-    EXPECT_FALSE(ws.Start().ok());
+    EXPECT_FALSE(ws.Start(false).ok());
 
     auto endpoint = ws.GetEndpoint();
 
@@ -187,7 +187,7 @@ TEST_F(WebServerTest, ImproperConfigurationReturnsError) {
     EXPECT_EQ(bad_ip_cfg.Validate().code(), absl::StatusCode::kInvalidArgument);
 
     WebServer bad_ip_ws{bad_ip_cfg};
-    auto start_bad_ip = bad_ip_ws.Start();
+    auto start_bad_ip = bad_ip_ws.Start(false);
     EXPECT_FALSE(start_bad_ip.ok());
     EXPECT_EQ(start_bad_ip.code(), absl::StatusCode::kInvalidArgument);
 
@@ -197,7 +197,7 @@ TEST_F(WebServerTest, ImproperConfigurationReturnsError) {
     EXPECT_EQ(zero_payload_cfg.Validate().code(), absl::StatusCode::kInvalidArgument);
 
     WebServer zero_payload_ws{zero_payload_cfg};
-    auto start_zero = zero_payload_ws.Start();
+    auto start_zero = zero_payload_ws.Start(false);
     EXPECT_FALSE(start_zero.ok());
     EXPECT_EQ(start_zero.code(), absl::StatusCode::kInvalidArgument);
 }
@@ -215,7 +215,7 @@ TEST_F(WebServerTest, EndToEndCorsPreflightOptions) {
                 .WithHeader("Access-Control-Allow-Headers", "content-type,x-grpc-web");
     });
 
-    auto start_status = ws.Start();
+    auto start_status = ws.Start(false);
     ASSERT_TRUE(start_status.ok());
 
     auto endpoint = ws.GetEndpoint();
@@ -247,7 +247,7 @@ TEST_F(WebServerTest, EndToEndStreamingHandler) {
                     writer->Finish();
                 });
 
-    auto start_status = ws.Start();
+    auto start_status = ws.Start(false);
     ASSERT_TRUE(start_status.ok());
 
     auto endpoint = ws.GetEndpoint();
@@ -270,10 +270,10 @@ TEST_F(WebServerTest, ConcurrentClientRequests) {
     std::atomic<int> req_count{0};
     ws.OnGet("/ping", [&req_count](const HttpRequest&) {
         req_count.fetch_add(1, std::memory_order_relaxed);
-        return HttpResponse::String("pong");
+        return HttpResponse::String("pong", HttpStatus::kOk);
     });
 
-    ASSERT_TRUE(ws.Start().ok());
+    ASSERT_TRUE(ws.Start(false).ok());
     auto endpoint = ws.GetEndpoint();
 
     constexpr int kNumClients = 8;
@@ -321,7 +321,7 @@ TEST_F(WebServerTest, AccessLogCallbackInvokedWithTelemetry) {
                     writer->Finish();
                 });
 
-    ASSERT_TRUE(ws.Start().ok());
+    ASSERT_TRUE(ws.Start(false).ok());
     auto endpoint = ws.GetEndpoint();
 
     // 1. Unary request
@@ -389,7 +389,7 @@ TEST_F(WebServerTest, ClientDisconnectTriggersWriterOnClose) {
                     });
                 });
 
-    ASSERT_TRUE(ws.Start().ok());
+    ASSERT_TRUE(ws.Start(false).ok());
     auto endpoint = ws.GetEndpoint();
 
     // Client connects, receives initial chunk, then closes the socket abruptly
@@ -441,10 +441,10 @@ TEST_F(WebServerTest, ParallelKeepAliveStressTest) {
     std::atomic<int> request_counter{0};
     ws.OnGet("/fast", [&request_counter](const HttpRequest&) {
         request_counter.fetch_add(1, std::memory_order_relaxed);
-        return HttpResponse::String("OK");
+        return HttpResponse::String("OK", HttpStatus::kOk);
     });
 
-    ASSERT_TRUE(ws.Start().ok());
+    ASSERT_TRUE(ws.Start(false).ok());
     auto endpoint = ws.GetEndpoint();
 
     constexpr int kClients = 8;
@@ -476,9 +476,10 @@ TEST_F(WebServerTest, MultipleStopCallsAreSafeAndIdempotent) {
                          .EventLoop(raw_loop_)
                          .SocketFactory(socket_factory_)};
 
-    ws.OnGet("/test", [](const HttpRequest&) { return HttpResponse::String("OK"); });
+    ws.OnGet("/test",
+             [](const HttpRequest&) { return HttpResponse::String("OK", HttpStatus::kOk); });
 
-    ASSERT_TRUE(ws.Start().ok());
+    ASSERT_TRUE(ws.Start(false).ok());
     auto endpoint = ws.GetEndpoint();
 
     std::string resp = SendHttpRequest(endpoint, "GET /test HTTP/1.1\r\nHost: localhost\r\n\r\n");

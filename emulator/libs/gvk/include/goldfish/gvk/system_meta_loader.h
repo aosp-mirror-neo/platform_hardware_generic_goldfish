@@ -33,7 +33,7 @@ namespace goldfish::gvk {
 
 class SystemMetaLoader : public IMetaLoader {
   public:
-    static IMetaLoader::Ptr get(const char* customSearchDir = nullptr);
+    static IMetaLoader::Ptr get(const char* customSearchDir);
     static IMetaLoader::Ptr getFromIcd(const std::filesystem::path& icd_path);
 
     uint32_t enumerateInstanceVersion() const override;
