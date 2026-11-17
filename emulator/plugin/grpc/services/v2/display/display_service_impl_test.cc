@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -1438,6 +1439,49 @@ TEST_F(DisplayServiceImplTest,
     Screenshot shot_resp;
     EXPECT_EQ(service_->GetScreenshot(&shot_ctx, &shot_req, &shot_resp).error_code(),
               ::grpc::StatusCode::FAILED_PRECONDITION);
+}
+
+TEST_F(DisplayServiceImplTest, EncodeFramePngOverwritesAndReusesScreenshotImageDataCapacity) {
+    auto disp = multi_display_->GetDisplay<ActiveFakePixmanDisplay>(multi_display_->GetDisplay(0));
+    ASSERT_NE(disp, nullptr);
+
+    auto captured_frame = disp->WaitForFreshFrame(absl::Now() + absl::Seconds(1));
+    ASSERT_TRUE(captured_frame.ok()) << captured_frame.status();
+
+    ScreenshotCapturer capturer(420, clock_);
+    Screenshot out;
+
+    // Seed out.image_data() with a full 640x480 RGBA8888 frame (1,228,800 bytes) to model a
+    // recycled Screenshot message in StreamScreenshots.
+    ASSERT_TRUE(capturer.EncodeFrame(*disp, **captured_frame,
+                                     ImageFormat::IMAGE_FORMAT_RAW_RGBA8888, &out)
+                        .ok());
+    ASSERT_EQ(out.image_data().size(), 640U * 480U * 4U);
+    const char* const initial_data = out.image_data().data();
+    const size_t initial_capacity = out.image_data().capacity();
+
+    // Direct PNG encoding must overwrite stale RGBA bytes and reuse the existing buffer with
+    // zero reallocations across repeated calls.
+    for (int i = 0; i < 3; ++i) {
+        const absl::Status status =
+                capturer.EncodeFrame(*disp, **captured_frame, ImageFormat::IMAGE_FORMAT_PNG, &out);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(out.width(), 640);
+        EXPECT_EQ(out.height(), 480);
+        EXPECT_EQ(out.row_stride_bytes(), 0);
+        ASSERT_GE(out.image_data().size(), 8U);
+        EXPECT_EQ(static_cast<uint8_t>(out.image_data()[0]), 0x89U);
+        EXPECT_EQ(out.image_data()[1], 'P');
+        EXPECT_EQ(out.image_data()[2], 'N');
+        EXPECT_EQ(out.image_data()[3], 'G');
+        EXPECT_EQ(static_cast<uint8_t>(out.image_data()[4]), 0x0DU);
+        EXPECT_EQ(static_cast<uint8_t>(out.image_data()[5]), 0x0AU);
+        EXPECT_EQ(static_cast<uint8_t>(out.image_data()[6]), 0x1AU);
+        EXPECT_EQ(static_cast<uint8_t>(out.image_data()[7]), 0x0AU);
+        EXPECT_LT(out.image_data().size(), initial_capacity);
+        EXPECT_EQ(out.image_data().data(), initial_data);
+        EXPECT_EQ(out.image_data().capacity(), initial_capacity);
+    }
 }
 
 class DelegatedScreenshotService final

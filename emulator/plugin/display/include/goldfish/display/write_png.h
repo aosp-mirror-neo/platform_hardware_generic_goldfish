@@ -13,12 +13,19 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace goldfish::display {
 // NOLINTBEGIN
-// channel is 3 or 4
+// Encodes an RGB24 (n_channels == 3) or RGBA8888 (n_channels == 4) pixel buffer into `out`.
+// Clears `out` before writing (and on error) while retaining existing capacity.
 bool write_png(unsigned int n_channels, unsigned int width, unsigned int height, const void* pixels,
                std::vector<uint8_t>& out);
+
+// Encodes an RGB24 (n_channels == 3) or RGBA8888 (n_channels == 4) pixel buffer directly into
+// `out`. Clears `out` before writing (and on error) while retaining existing capacity.
+bool write_png(unsigned int n_channels, unsigned int width, unsigned int height, const void* pixels,
+               std::string& out);
 // NOLINTEND
 }  // namespace goldfish::display

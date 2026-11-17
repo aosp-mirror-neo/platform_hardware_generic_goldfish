@@ -29,6 +29,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/synchronization/mutex.h"
@@ -557,17 +558,27 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
         }
         out_dims = *dims;
         std::vector<uint8_t> png_bytes;
-        const bool png_ok = ::goldfish::display::write_png(4, out_dims.width, out_dims.height,
-                                                           rgba->data(), png_bytes);
+        const bool png_ok =
+                needs_side_channel
+                        ? ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                         rgba->data(), png_bytes)
+                        : ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                         rgba->data(), *reply->mutable_image());
         rgba.reset();
         if (!png_ok) {
-            return Status(grpc::StatusCode::INTERNAL, "Failed to create PNG screenshot!");
+            return Status(grpc::StatusCode::INTERNAL,
+                          absl::StrFormat("Failed to encode PNG screenshot for display %u "
+                                          "(%ux%u): libpng write failed; retry with RGBA8888 "
+                                          "or RGB888.",
+                                          display->Id(), out_dims.width, out_dims.height));
         }
-        auto allocated_pixels = allocator(reply, png_bytes.size());
-        if (!allocated_pixels.ok()) {
-            return AbslStatusToGrpcStatus(allocated_pixels.status());
+        if (needs_side_channel) {
+            auto allocated_pixels = allocator(reply, png_bytes.size());
+            if (!allocated_pixels.ok()) {
+                return AbslStatusToGrpcStatus(allocated_pixels.status());
+            }
+            std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
         }
-        std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
     } else {
         const ReadFormat read_fmt =
                 (format == PixelFormat::kRgb888) ? ReadFormat::kRgb888 : ReadFormat::kRgba8888;

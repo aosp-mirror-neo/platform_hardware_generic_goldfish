@@ -1150,6 +1150,11 @@ TEST_F(DisplayServiceTest, GetScreenshotReusesReplyImageCapacityAcrossVariableSi
         ServerContext ctx;
         ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&ctx, &png_full, &reply));
     }
+    ASSERT_GE(reply.image().size(), 4U);
+    EXPECT_EQ(static_cast<uint8_t>(reply.image()[0]), 0x89U);
+    EXPECT_EQ(reply.image()[1], 'P');
+    EXPECT_EQ(reply.image()[2], 'N');
+    EXPECT_EQ(reply.image()[3], 'G');
     EXPECT_LT(reply.image().size(), initial_capacity);
     EXPECT_EQ(reply.image().data(), initial_data);
     EXPECT_EQ(reply.image().capacity(), initial_capacity);
@@ -1161,6 +1166,11 @@ TEST_F(DisplayServiceTest, GetScreenshotReusesReplyImageCapacityAcrossVariableSi
         ServerContext ctx;
         ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&ctx, &png_scaled, &reply));
     }
+    ASSERT_GE(reply.image().size(), 4U);
+    EXPECT_EQ(static_cast<uint8_t>(reply.image()[0]), 0x89U);
+    EXPECT_EQ(reply.image()[1], 'P');
+    EXPECT_EQ(reply.image()[2], 'N');
+    EXPECT_EQ(reply.image()[3], 'G');
     EXPECT_LT(reply.image().size(), initial_capacity);
     EXPECT_EQ(reply.image().data(), initial_data);
     EXPECT_EQ(reply.image().capacity(), initial_capacity);

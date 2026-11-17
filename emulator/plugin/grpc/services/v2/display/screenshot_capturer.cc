@@ -428,10 +428,8 @@ absl::Status ScreenshotCapturer::SharedState::EncodeFrame(const IDisplay& displa
         out_dims = *dims;
 
         if (format == ImageFormat::IMAGE_FORMAT_PNG) {
-            thread_local std::vector<uint8_t> png_scratch;
-            png_scratch.clear();
-            const bool ok = display::write_png(4, out_dims.width, out_dims.height, rgba->data(),
-                                               png_scratch);
+            const bool ok =
+                    display::write_png(4U, out_dims.width, out_dims.height, rgba->data(), *payload);
             rgba.reset();
             if (!ok) {
                 return absl::InternalError(absl::StrFormat(
@@ -439,7 +437,6 @@ absl::Status ScreenshotCapturer::SharedState::EncodeFrame(const IDisplay& displa
                         "failed; retry with IMAGE_FORMAT_RAW_RGBA8888 or inspect host memory.",
                         display_id, out_dims.width, out_dims.height));
             }
-            payload->assign(reinterpret_cast<const char*>(png_scratch.data()), png_scratch.size());
         } else if (format == ImageFormat::IMAGE_FORMAT_JPEG) {
             const bool ok = display::EncodeRgbaToJpeg(out_dims.width, out_dims.height, rgba->data(),
                                                       payload);

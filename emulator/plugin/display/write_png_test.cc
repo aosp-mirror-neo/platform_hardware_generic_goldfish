@@ -19,7 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "absl/time/time.h"
@@ -210,6 +212,150 @@ TEST(WritePngTest, FasterThanAdaptiveRowFilteringOn1080pFrame) {
                      << "x speedup)";
 
     EXPECT_LT(opt_total, baseline_total);
+}
+
+std::span<const uint8_t> AsBytes(const std::string& data) {
+    return {reinterpret_cast<const uint8_t*>(data.data()), data.size()};
+}
+
+std::vector<uint8_t> MakeHighEntropyNoise(unsigned int width, unsigned int height,
+                                          unsigned int channels) {
+    const size_t total_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * channels;
+    std::vector<uint8_t> pixels(total_bytes);
+    uint32_t state = 0x12345678U;
+    for (uint8_t& byte : pixels) {
+        state ^= state << 13U;
+        state ^= state >> 17U;
+        state ^= state << 5U;
+        byte = static_cast<uint8_t>(state & 0xFFU);
+    }
+    return pixels;
+}
+
+TEST(WritePngTest, StringOverloadRejectsInvalidArgumentsAndClearsOutput) {
+    const std::vector<uint8_t> pixel = {1, 2, 3, 4};
+
+    auto expect_invalid_clears = [](unsigned int channels, unsigned int width, unsigned int height,
+                                    const void* pixels) {
+        std::string out = "stale_payload";
+        EXPECT_FALSE(write_png(channels, width, height, pixels, out));
+        EXPECT_TRUE(out.empty());
+
+        std::vector<uint8_t> vec_out = {0xAA, 0xBB};
+        EXPECT_FALSE(write_png(channels, width, height, pixels, vec_out));
+        EXPECT_TRUE(vec_out.empty());
+    };
+
+    expect_invalid_clears(0U, 1U, 1U, pixel.data());
+    expect_invalid_clears(2U, 1U, 1U, pixel.data());
+    expect_invalid_clears(5U, 1U, 1U, pixel.data());
+    expect_invalid_clears(4U, 0U, 1U, pixel.data());
+    expect_invalid_clears(4U, 1U, 0U, pixel.data());
+    expect_invalid_clears(4U, 1U, 1U, nullptr);
+    expect_invalid_clears(4U, 0x80000000U, 1U, pixel.data());
+    expect_invalid_clears(4U, 1U, 0x80000000U, pixel.data());
+    expect_invalid_clears(4U, std::numeric_limits<unsigned int>::max(), 1U, pixel.data());
+}
+
+TEST(WritePngTest, StringOverloadMatchesVectorOverloadAndOverwritesExistingPayload) {
+    for (unsigned int channels : {3U, 4U}) {
+        constexpr unsigned int kWidth = 67U;
+        constexpr unsigned int kHeight = 43U;
+        const std::vector<uint8_t> src = MakeSyntheticScreenshot(kWidth, kHeight, channels);
+
+        std::vector<uint8_t> vec_png = {0xDE, 0xAD, 0xBE, 0xEF};
+        ASSERT_TRUE(write_png(channels, kWidth, kHeight, src.data(), vec_png));
+
+        std::string str_png = "stale_payload_bytes_that_must_be_cleared";
+        ASSERT_TRUE(write_png(channels, kWidth, kHeight, src.data(), str_png));
+        ASSERT_EQ(str_png.size(), vec_png.size());
+        EXPECT_EQ(std::memcmp(str_png.data(), vec_png.data(), vec_png.size()), 0);
+
+        unsigned int decoded_w = 0U;
+        unsigned int decoded_h = 0U;
+        unsigned int decoded_channels = 0U;
+        std::vector<uint8_t> decoded;
+        ASSERT_TRUE(
+                DecodePng(AsBytes(str_png), &decoded_w, &decoded_h, &decoded_channels, &decoded));
+        EXPECT_EQ(decoded_w, kWidth);
+        EXPECT_EQ(decoded_h, kHeight);
+        EXPECT_EQ(decoded_channels, channels);
+        EXPECT_EQ(decoded, src);
+    }
+}
+
+TEST(WritePngTest, StringOverloadReusesExistingCapacityAcrossCallsAndHandlesGrowth) {
+    constexpr unsigned int kLargeWidth = 640U;
+    constexpr unsigned int kLargeHeight = 360U;
+    constexpr unsigned int kSmallWidth = 320U;
+    constexpr unsigned int kSmallHeight = 180U;
+    constexpr unsigned int kChannels = 4U;
+
+    const std::vector<uint8_t> large_frame =
+            MakeSyntheticScreenshot(kLargeWidth, kLargeHeight, kChannels);
+    const std::vector<uint8_t> small_frame =
+            MakeSyntheticScreenshot(kSmallWidth, kSmallHeight, kChannels);
+
+    std::string out;
+    ASSERT_TRUE(write_png(kChannels, kLargeWidth, kLargeHeight, large_frame.data(), out));
+    const size_t expected_min_reserve =
+            (static_cast<size_t>(kLargeWidth) * kLargeHeight * kChannels) / 8U;
+    EXPECT_GE(out.capacity(), expected_min_reserve);
+
+    const char* const initial_data = out.data();
+    const size_t initial_capacity = out.capacity();
+
+    // Repeated variable-size encodes into the same string must reuse the existing buffer with
+    // zero reallocations.
+    for (int i = 0; i < 10; ++i) {
+        const bool use_small = (i % 2) == 0;
+        const unsigned int w = use_small ? kSmallWidth : kLargeWidth;
+        const unsigned int h = use_small ? kSmallHeight : kLargeHeight;
+        const auto& frame = use_small ? small_frame : large_frame;
+
+        ASSERT_TRUE(write_png(kChannels, w, h, frame.data(), out));
+        EXPECT_EQ(out.data(), initial_data);
+        EXPECT_EQ(out.capacity(), initial_capacity);
+
+        if (i < 2) {
+            unsigned int decoded_w = 0U;
+            unsigned int decoded_h = 0U;
+            unsigned int decoded_channels = 0U;
+            std::vector<uint8_t> decoded;
+            ASSERT_TRUE(
+                    DecodePng(AsBytes(out), &decoded_w, &decoded_h, &decoded_channels, &decoded));
+            EXPECT_EQ(decoded_w, w);
+            EXPECT_EQ(decoded_h, h);
+            EXPECT_EQ(decoded_channels, kChannels);
+            EXPECT_EQ(decoded, frame);
+        }
+    }
+
+    // High-entropy noise exceeds the raw_bytes / 8 initial reservation and exercises buffer growth.
+    constexpr unsigned int kNoiseWidth = 256U;
+    constexpr unsigned int kNoiseHeight = 256U;
+    const std::vector<uint8_t> noise = MakeHighEntropyNoise(kNoiseWidth, kNoiseHeight, kChannels);
+
+    std::vector<uint8_t> noise_vec;
+    ASSERT_TRUE(write_png(kChannels, kNoiseWidth, kNoiseHeight, noise.data(), noise_vec));
+
+    std::string noise_str;
+    ASSERT_TRUE(write_png(kChannels, kNoiseWidth, kNoiseHeight, noise.data(), noise_str));
+    const size_t noise_initial_estimate =
+            (static_cast<size_t>(kNoiseWidth) * kNoiseHeight * kChannels) / 8U;
+    EXPECT_GT(noise_str.size(), noise_initial_estimate);
+    ASSERT_EQ(noise_str.size(), noise_vec.size());
+    EXPECT_EQ(std::memcmp(noise_str.data(), noise_vec.data(), noise_vec.size()), 0);
+
+    unsigned int decoded_w = 0U;
+    unsigned int decoded_h = 0U;
+    unsigned int decoded_channels = 0U;
+    std::vector<uint8_t> decoded;
+    ASSERT_TRUE(DecodePng(AsBytes(noise_str), &decoded_w, &decoded_h, &decoded_channels, &decoded));
+    EXPECT_EQ(decoded_w, kNoiseWidth);
+    EXPECT_EQ(decoded_h, kNoiseHeight);
+    EXPECT_EQ(decoded_channels, kChannels);
+    EXPECT_EQ(decoded, noise);
 }
 
 }  // namespace
