@@ -114,6 +114,10 @@ class AdbQemudPipePlug final : public devices::HalPlug,
     void OnHostClosed() ABSL_LOCKS_EXCLUDED(state_mu_);
     void FlushPendingToGuest();
 
+    // Proxy one chunk of ADB traffic in `State::kProxyingData`.
+    void ForwardToGuest(std::string_view data);
+    void ForwardToHost(std::string_view data) ABSL_LOCKS_EXCLUDED(state_mu_);
+
     const std::shared_ptr<AdbQemudService> service_;
     std::shared_ptr<async::AsyncSocket> host_socket_;
     std::unique_ptr<devices::cable::IDataSniffer> sniffer_;

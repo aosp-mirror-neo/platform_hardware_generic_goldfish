@@ -87,15 +87,7 @@ void AdbQemudPipePlug::OnReceive(std::string_view data) {
         if (data.empty()) {
             return;
         }
-        if (sniffer_ != nullptr) {
-            sniffer_->ToPlug(data.data(), data.size());
-        }
-        if (host_socket_ == nullptr || !host_socket_->Send(data.data(), data.size()).ok()) {
-            CloseHostSocket();
-            service_->UnregisterPipe(this);
-            SetState(State::kClosed);
-            Socket()->Close();
-        }
+        ForwardToHost(data);
         return;
     case State::kWaitingForGuestAccept:
     case State::kWaitingForHostConnection:
@@ -230,16 +222,7 @@ void AdbQemudPipePlug::HandleControlBytes() {
         sniffer_ = service_->CreateSniffer(guest_port());
         FlushPendingToGuest();
         if (!trailing.empty()) {
-            if (sniffer_ != nullptr) {
-                sniffer_->ToPlug(trailing.data(), trailing.size());
-            }
-            if (host_socket_ == nullptr ||
-                !host_socket_->Send(trailing.data(), trailing.size()).ok()) {
-                CloseHostSocket();
-                service_->UnregisterPipe(this);
-                SetState(State::kClosed);
-                Socket()->Close();
-            }
+            ForwardToHost(trailing);
         }
         return;
     }
@@ -266,10 +249,7 @@ void AdbQemudPipePlug::OnHostRead(std::string_view data, absl::Status status) {
         return;
     case State::kProxyingData:
         FlushPendingToGuest();
-        if (sniffer_ != nullptr) {
-            sniffer_->ToSocket(data.data(), data.size());
-        }
-        Socket()->Send(data);
+        ForwardToGuest(data);
         return;
     case State::kWaitingForGuestAccept:
     case State::kWaitingForHostConnection:
@@ -305,10 +285,28 @@ void AdbQemudPipePlug::FlushPendingToGuest() {
     }
     std::string pending = std::move(pending_to_guest_);
     pending_to_guest_.clear();
+    ForwardToGuest(pending);
+}
+
+void AdbQemudPipePlug::ForwardToGuest(std::string_view data) {
+    DCHECK(service_->client_loop()->IsOnLoopThread());
     if (sniffer_ != nullptr) {
-        sniffer_->ToSocket(pending.data(), pending.size());
+        sniffer_->ToSocket(data.data(), data.size());
     }
-    Socket()->Send(pending);
+    Socket()->Send(data);
+}
+
+void AdbQemudPipePlug::ForwardToHost(std::string_view data) {
+    DCHECK(service_->client_loop()->IsOnLoopThread());
+    if (sniffer_ != nullptr) {
+        sniffer_->ToPlug(data.data(), data.size());
+    }
+    if (host_socket_ == nullptr || !host_socket_->Send(data.data(), data.size()).ok()) {
+        CloseHostSocket();
+        service_->UnregisterPipe(this);
+        SetState(State::kClosed);
+        Socket()->Close();
+    }
 }
 
 void RegisterAdbQemudService(devices::IConnectorRegistry* registry, async::EventLoop* client_loop,
