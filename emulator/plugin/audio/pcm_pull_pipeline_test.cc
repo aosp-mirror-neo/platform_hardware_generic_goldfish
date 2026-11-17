@@ -543,6 +543,170 @@ TEST(PcmPullPipelineTest, MutedMixIntoAdvancesSourceAndResamplerButAddsNothing) 
     EXPECT_THAT(mix, ::testing::Each(0.125F));
 }
 
+TEST(PcmPullPipelineTest, MixIntoMonoStereoAndMultiChannelApplyPerChannelGains) {
+    // 1. Mono -> mono (dst_channels == 1) with odd frame count and non-zero initial mix.
+    {
+        constexpr size_t kFrames = 19;
+        PcmPullPipeline mono_to_mono(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 1, .format = GuestPcmFormat::kF32});
+        GuestChannelVolume volume{.channels = 1};
+        volume.gain[0] = 204;  // 204 / 255 == 0.8F
+        mono_to_mono.SetVolume(volume);
+
+        std::vector<float> mix(kFrames);
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            mix[frame] = 0.1F * static_cast<float>(frame);
+        }
+        mono_to_mono.MixInto(
+                kFrames, mix.data(),
+                [](void* dst, size_t max_frames) -> size_t {
+                    auto* samples = static_cast<float*>(dst);
+                    for (size_t frame = 0; frame < max_frames; ++frame) {
+                        samples[frame] = 0.25F;
+                    }
+                    return max_frames;
+                },
+                /*input_muted=*/false, /*input_gain=*/0.5F);
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            EXPECT_NEAR(mix[frame], 0.1F * static_cast<float>(frame) + 0.1F, 1e-6F)
+                    << "at frame " << frame;
+        }
+    }
+
+    // 2. Mono -> stereo (dst_channels == 2, shared plane) with asymmetric channel gains.
+    {
+        constexpr size_t kFrames = 19;
+        PcmPullPipeline mono_to_stereo(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = GuestPcmFormat::kF32});
+        GuestChannelVolume volume{.channels = 2};
+        volume.gain[0] = 255;  // 1.0F
+        volume.gain[1] = 51;   // 0.2F
+        mono_to_stereo.SetVolume(volume);
+
+        std::vector<float> mix(kFrames * 2U, 0.25F);
+        mono_to_stereo.MixInto(
+                kFrames, mix.data(),
+                [](void* dst, size_t max_frames) -> size_t {
+                    auto* samples = static_cast<float*>(dst);
+                    for (size_t frame = 0; frame < max_frames; ++frame) {
+                        samples[frame] = (frame % 2U == 0U) ? 0.5F : -0.5F;
+                    }
+                    return max_frames;
+                },
+                /*input_muted=*/false, /*input_gain=*/1.5F);
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            const float sample = (frame % 2U == 0U) ? 0.5F : -0.5F;
+            EXPECT_NEAR(mix[2 * frame], 0.25F + sample * 1.5F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[2 * frame + 1], 0.25F + sample * 0.3F, 1e-6F) << "at frame " << frame;
+        }
+    }
+
+    // 3. Stereo -> stereo (dst_channels == 2, distinct planes) with asymmetric channel gains.
+    {
+        constexpr size_t kFrames = 19;
+        PcmPullPipeline stereo_to_stereo(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = GuestPcmFormat::kF32});
+        GuestChannelVolume volume{.channels = 2};
+        volume.gain[0] = 204;  // 0.8F
+        volume.gain[1] = 102;  // 0.4F
+        stereo_to_stereo.SetVolume(volume);
+
+        std::vector<float> mix(kFrames * 2U, -0.125F);
+        stereo_to_stereo.MixInto(
+                kFrames, mix.data(),
+                [](void* dst, size_t max_frames) -> size_t {
+                    auto* samples = static_cast<float*>(dst);
+                    for (size_t frame = 0; frame < max_frames; ++frame) {
+                        samples[2 * frame] = 0.5F;
+                        samples[2 * frame + 1] = -0.25F;
+                    }
+                    return max_frames;
+                },
+                /*input_muted=*/false, /*input_gain=*/1.25F);
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            EXPECT_NEAR(mix[2 * frame], -0.125F + 0.5F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[2 * frame + 1], -0.125F - 0.125F, 1e-6F) << "at frame " << frame;
+        }
+    }
+
+    // 4. 3-channel -> 5-channel modular wrap (dst_channels > 2) with per-channel gains.
+    {
+        constexpr size_t kFrames = 17;
+        PcmPullPipeline three_to_five(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 3, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 5, .format = GuestPcmFormat::kF32});
+        GuestChannelVolume volume{.channels = 5};
+        volume.gain[0] = 255;  // 1.0F
+        volume.gain[1] = 204;  // 0.8F
+        volume.gain[2] = 153;  // 0.6F
+        volume.gain[3] = 102;  // 0.4F (wraps to src ch 0)
+        volume.gain[4] = 51;   // 0.2F (wraps to src ch 1)
+        three_to_five.SetVolume(volume);
+
+        std::vector<float> mix(kFrames * 5U, 0.1F);
+        three_to_five.MixInto(
+                kFrames, mix.data(),
+                [](void* dst, size_t max_frames) -> size_t {
+                    auto* samples = static_cast<float*>(dst);
+                    for (size_t frame = 0; frame < max_frames; ++frame) {
+                        samples[3 * frame] = 0.5F;
+                        samples[3 * frame + 1] = -0.5F;
+                        samples[3 * frame + 2] = 0.25F;
+                    }
+                    return max_frames;
+                },
+                /*input_muted=*/false, /*input_gain=*/1.0F);
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            EXPECT_NEAR(mix[5 * frame], 0.1F + 0.5F * 1.0F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[5 * frame + 1], 0.1F - 0.5F * 0.8F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[5 * frame + 2], 0.1F + 0.25F * 0.6F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[5 * frame + 3], 0.1F + 0.5F * 0.4F, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(mix[5 * frame + 4], 0.1F - 0.5F * 0.2F, 1e-6F) << "at frame " << frame;
+        }
+    }
+}
+
+TEST(PcmPullPipelineTest, MixIntoStepsAcrossMultipleScratchChunks) {
+    // Request > 512 frames (kDefaultChunkFrames) to exercise multi-step pointer advancement.
+    constexpr size_t kTotalFrames = 1205;
+    PcmPullPipeline pipeline(
+            AudioStreamConfig{.sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kS16},
+            GuestAudioConfig{
+                .sample_rate_hz = 48000, .channels = 2, .format = GuestPcmFormat::kS16});
+
+    std::vector<float> mix(kTotalFrames * 2U, 0.125F);
+    size_t cursor = 0;
+    pipeline.MixInto(
+            kTotalFrames, mix.data(),
+            [&cursor](void* dst, size_t max_frames) -> size_t {
+                auto* samples = static_cast<int16_t*>(dst);
+                for (size_t i = 0; i < max_frames; ++i) {
+                    samples[i] = static_cast<int16_t>((cursor + i) % 1024U);
+                }
+                cursor += max_frames;
+                return max_frames;
+            },
+            /*input_muted=*/false, /*input_gain=*/1.0F);
+
+    EXPECT_EQ(cursor, kTotalFrames);
+    for (size_t frame = 0; frame < kTotalFrames; ++frame) {
+        const float expected = 0.125F + static_cast<float>(frame % 1024U) / 32768.0F;
+        EXPECT_FLOAT_EQ(mix[2 * frame], expected) << "at frame " << frame;
+        EXPECT_FLOAT_EQ(mix[2 * frame + 1], expected) << "at frame " << frame;
+    }
+}
+
 TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAllFormatsAndEndians) {
     const std::vector<float> samples = {
         -2.5F,

@@ -65,6 +65,63 @@ void DecodeInterleavedToFloat(SampleFormat format, const uint8_t* src, size_t sa
     }
 }
 
+void MixMonoStep(size_t step_frames, const float* __restrict mono_src, float gain,
+                 float* __restrict out) {
+    for (size_t frame = 0; frame < step_frames; ++frame) {
+        out[frame] += mono_src[frame] * gain;
+    }
+}
+
+void MixMonoToStereoStep(size_t step_frames, const float* __restrict mono_src, float left_gain,
+                         float right_gain, float* __restrict out) {
+    for (size_t frame = 0; frame < step_frames; ++frame) {
+        const float sample = mono_src[frame];
+        out[2 * frame] += sample * left_gain;
+        out[2 * frame + 1] += sample * right_gain;
+    }
+}
+
+void MixStereoStep(size_t step_frames, const float* __restrict left_src,
+                   const float* __restrict right_src, float left_gain, float right_gain,
+                   float* __restrict out) {
+    for (size_t frame = 0; frame < step_frames; ++frame) {
+        out[2 * frame] += left_src[frame] * left_gain;
+        out[2 * frame + 1] += right_src[frame] * right_gain;
+    }
+}
+
+void MixMultiChannelStep(size_t step_frames, uint32_t dst_channels,
+                         const std::array<const float*, kMaxAudioChannels>& src_planes,
+                         const std::array<float, kMaxAudioChannels>& gains, float* __restrict out) {
+    for (size_t frame = 0; frame < step_frames; ++frame) {
+        for (uint32_t ch = 0; ch < dst_channels; ++ch) {
+            *out++ += src_planes[ch][frame] * gains[ch];
+        }
+    }
+}
+
+// Accumulates `step_frames` of planar float audio from `src_planes` (already mapped to each
+// destination channel) scaled by per-channel `gains` into the interleaved `out` buffer.
+void MixPlanarStep(size_t step_frames, uint32_t dst_channels,
+                   const std::array<const float*, kMaxAudioChannels>& src_planes,
+                   const std::array<float, kMaxAudioChannels>& gains, float* __restrict out) {
+    switch (dst_channels) {
+    case 1U:
+        MixMonoStep(step_frames, src_planes[0], gains[0], out);
+        return;
+    case 2U:
+        if (src_planes[0] == src_planes[1]) {
+            MixMonoToStereoStep(step_frames, src_planes[0], gains[0], gains[1], out);
+        } else {
+            MixStereoStep(step_frames, src_planes[0], src_planes[1], gains[0], gains[1], out);
+        }
+        return;
+    default:
+        MixMultiChannelStep(step_frames, dst_channels, src_planes, gains, out);
+        return;
+    }
+}
+
 }  // namespace
 
 class PcmPullPipeline::ChannelResamplerState {
@@ -214,8 +271,12 @@ void PcmPullPipeline::MixInto(size_t target_frames, float* mix, const PullSource
     const bool silenced =
             volume_.mute || input_muted || !std::isfinite(input_gain) || input_gain <= 0.0F;
     std::array<float, kMaxAudioChannels> gains{};
-    for (uint32_t ch = 0; ch < dst_channels; ++ch) {
-        gains[ch] = (static_cast<float>(volume_.gain[ch]) / 255.0F) * input_gain;
+    std::array<const float*, kMaxAudioChannels> src_planes{};
+    if (!silenced) {
+        for (uint32_t ch = 0; ch < dst_channels; ++ch) {
+            gains[ch] = (static_cast<float>(volume_.gain[ch]) / 255.0F) * input_gain;
+            src_planes[ch] = mid_planar_scratch_[ch % mid_channels_].data();
+        }
     }
 
     const size_t max_step = mid_planar_scratch_[0].size();
@@ -227,12 +288,7 @@ void PcmPullPipeline::MixInto(size_t target_frames, float* mix, const PullSource
             PullSourceDecodedPlanar(step, pull_source, mid_planar_scratch_);
         }
         if (!silenced) {
-            float* out = mix + done * dst_channels;
-            for (size_t i = 0; i < step; ++i) {
-                for (uint32_t ch = 0; ch < dst_channels; ++ch) {
-                    *out++ += mid_planar_scratch_[ch % mid_channels_][i] * gains[ch];
-                }
-            }
+            MixPlanarStep(step, dst_channels, src_planes, gains, mix + done * dst_channels);
         }
         done += step;
     }

@@ -71,6 +71,18 @@ cc_library(
     ],
 )
 
+cc_binary_with_manifest(
+    name = "pcm_pull_pipeline_perf",
+    srcs = ["pcm_pull_pipeline_perf.cc"],
+    copts = WEBRTC_COPTS,
+    tags = ["benchmark"],
+    deps = [
+        ":pcm_format",
+        ":pcm_pull_pipeline",
+        "@google_benchmark//:benchmark",
+    ],
+)
+
 cc_test(
     name = "pcm_pull_pipeline_test",
     size = "small",
@@ -403,6 +415,7 @@ clang_tidy_test(
         ":pcm_format",
         ":pcm_format_perf",
         ":pcm_pull_pipeline",
+        ":pcm_pull_pipeline_perf",
         ":pcm_pull_pipeline_test",
         ":qemu_audio_capture",
         ":qemu_audio_capture_test",
