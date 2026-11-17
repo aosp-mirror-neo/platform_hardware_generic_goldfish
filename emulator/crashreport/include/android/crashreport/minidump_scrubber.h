@@ -39,11 +39,13 @@ bool ShouldScrubCrashPii();
  * @brief Reads a Crashpad minidump from `reader` and writes a PII-scrubbed
  *     minidump into `sanitized_out`, rewound to offset `0`.
  *
- * Sanitizes every string annotation (process and module simple annotations,
- * string annotation objects, and module `list_annotations`), whatever its
- * name, so a newly added log annotation cannot be uploaded unscrubbed. Text
- * without paths, AVD or snapshot names, sensitive flags, or credentials is left
- * unchanged, and binary annotations are not touched.
+ * Scrubs PII across minidump streams before upload:
+ *   - Every string annotation (process and module simple annotations, string
+ *     annotation objects, and module `list_annotations`), whatever its name,
+ *     so a newly added log annotation cannot be uploaded unscrubbed. Binary
+ *     annotations are not touched.
+ *   - Loaded and unloaded module paths and CodeView/Misc debug record paths
+ *     (stripped in-place to basenames).
  *
  * @param reader Source minidump reader.
  * @param sanitized_out In-memory destination file receiving the scrubbed `.dmp`.
