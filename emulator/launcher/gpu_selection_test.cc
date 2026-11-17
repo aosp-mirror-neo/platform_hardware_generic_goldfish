@@ -347,7 +347,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
 
         flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
         const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
-        ApplyVulkanMemoryWorkarounds(selection, flags);
+        ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
         EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -369,7 +369,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
 
         flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
         const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
-        ApplyVulkanMemoryWorkarounds(selection, flags);
+        ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -396,7 +396,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
 
             flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
             const GpuSelection selection = SelectGpu(avd_, opts, flags, host_gpus);
-            ApplyVulkanMemoryWorkarounds(selection, flags);
+            ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
         }
@@ -412,7 +412,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
 
             flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
             const GpuSelection selection = SelectGpu(avd_, opts, flags, host_gpus);
-            ApplyVulkanMemoryWorkarounds(selection, flags);
+            ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
         }
@@ -448,7 +448,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
 
         flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
         const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
-        ApplyVulkanMemoryWorkarounds(selection, flags);
+        ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_SWIFTSHADER));
         EXPECT_EQ(selection.chosen_gpu_mode, "lavapipe");
@@ -456,6 +456,116 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
     }
+
+    // 5. Windows + AMD GPU in host mode enables VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY but not
+    // VULKAN_ALLOCATE_HOST_MEMORY.
+    {
+        sys_.SetOsType(::android::base::OsType::kWindows);
+        std::vector<VulkanGpuDeviceInfo> host_gpus = {
+            MakeGpuDevice("AMD Radeon RX 6800", 0x1002, 0x73bf,
+                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 3, 0), 1,
+                          17179869184ULL),
+        };
+
+        char gpu_mode[] = "host";
+        AndroidOptions opts{.gpu = gpu_mode};
+        FeatureFlags flags;
+
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
+        const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
+        ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
+
+        EXPECT_EQ(selection.emu_renderer, "host");
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+    }
+}
+
+TEST_F(GpuSelectionTest, VulkanAllocateHostMemoryForAlignmentOnWindowsVirtioGpu) {
+    using ::android::base::OsType;
+    const auto make_gpu = [](uint32_t vendor_id, VkPhysicalDeviceType type) {
+        return MakeGpuDevice("GPU", vendor_id, 0x1, type, VK_MAKE_API_VERSION(0, 1, 3, 0), 1,
+                             8589934592ULL);
+    };
+    const VulkanGpuDeviceInfo amd = make_gpu(0x1002, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    const VulkanGpuDeviceInfo nvidia = make_gpu(0x10de, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    const VulkanGpuDeviceInfo intel = make_gpu(0x8086, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    const VulkanGpuDeviceInfo unknown = make_gpu(0x1234, VK_PHYSICAL_DEVICE_TYPE_OTHER);
+    const VulkanGpuDeviceInfo cpu = make_gpu(0x10005, VK_PHYSICAL_DEVICE_TYPE_CPU);
+
+    struct Case {
+        std::string_view name;
+        OsType os = OsType::kWindows;
+        std::string_view renderer = "host";
+        std::optional<VulkanGpuDeviceInfo> selected_gpu;
+        int api_level = kVirtioReadyApiLevel;
+        bool minigbm = false;
+        bool expected;
+    };
+    const Case cases[] = {
+        {.name = "windows lavapipe", .renderer = "lavapipe", .expected = true},
+        {.name = "windows lavapipe with probed cpu device",
+         .renderer = "lavapipe",
+         .selected_gpu = cpu,
+         .expected = true},
+        {.name = "windows host without selected gpu", .expected = true},
+        {.name = "windows host cpu device", .selected_gpu = cpu, .expected = true},
+        {.name = "windows host amd", .selected_gpu = amd, .expected = false},
+        {.name = "windows host nvidia", .selected_gpu = nvidia, .expected = false},
+        {.name = "windows host intel", .selected_gpu = intel, .expected = false},
+        {.name = "windows host unknown vendor", .selected_gpu = unknown, .expected = false},
+        {.name = "windows lavapipe legacy goldfish_pipe",
+         .renderer = "lavapipe",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .expected = false},
+        {.name = "windows host legacy goldfish_pipe",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .expected = false},
+        {.name = "windows lavapipe virtio-gpu through minigbm",
+         .renderer = "lavapipe",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .minigbm = true,
+         .expected = true},
+        {.name = "linux lavapipe", .os = OsType::kLinux, .renderer = "lavapipe", .expected = false},
+        {.name = "linux host without selected gpu", .os = OsType::kLinux, .expected = false},
+        {.name = "mac lavapipe", .os = OsType::kMac, .renderer = "lavapipe", .expected = false},
+        {.name = "mac host without selected gpu", .os = OsType::kMac, .expected = false},
+    };
+    // Keeps the Windows + NVIDIA + AEHD vendor rule out of the picture.
+    const auto prev_accel = ::android::GetCurrentCpuAccelerator();
+    ::android::SetCurrentCpuAcceleratorForTesting(
+            ::android::CPU_ACCELERATOR_WHPX, ::android::ANDROID_CPU_ACCELERATION_READY, "WHPX");
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        sys_.SetOsType(c.os);
+        const GpuSelection selection = {
+            .emu_renderer = std::string(c.renderer),
+            .selected_gpu = c.selected_gpu,
+        };
+        EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(c.api_level));
+        FeatureFlags flags;
+        flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::MINIGBM, c.minigbm);
+        EXPECT_EQ(NeedsVulkanAllocateHostMemoryForAlignment(selection, avd_, flags), c.expected);
+
+        // ApplyVulkanMemoryWorkarounds applies the decision, unless the user overrode the flag.
+        // (The vendor rules do not enable it for these devices on Windows with WHPX.)
+        using S = android_studio::EmulatorFeatureFlagState;
+        ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
+        EXPECT_EQ(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY), c.expected);
+
+        FeatureFlags user_off;
+        user_off.SetEnabledOverride(S::MINIGBM, c.minigbm);
+        user_off.SetEnabledOverride(S::VULKAN_ALLOCATE_HOST_MEMORY, false);
+        ApplyVulkanMemoryWorkarounds(selection, avd_, user_off);
+        EXPECT_FALSE(user_off.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+
+        FeatureFlags user_on;
+        user_on.SetEnabledOverride(S::MINIGBM, c.minigbm);
+        user_on.SetEnabledOverride(S::VULKAN_ALLOCATE_HOST_MEMORY, true);
+        ApplyVulkanMemoryWorkarounds(selection, avd_, user_on);
+        EXPECT_TRUE(user_on.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+    }
+    ::android::ResetCurrentCpuAccelerator(prev_accel);
 }
 
 TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {

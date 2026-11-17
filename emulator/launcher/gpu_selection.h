@@ -105,9 +105,21 @@ GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions
                        const ::android::goldfish::FeatureFlags& feature_flags,
                        std::vector<VulkanGpuDeviceInfo> host_gpus);
 
-// Applies vendor-specific Vulkan memory feature flag workarounds for the
-// selected physical host GPU when running in host rendering mode.
+// Applies the Vulkan memory feature flag workarounds, unless the user overrode the flags:
+// the vendor-specific ones for the selected physical host GPU when running in host rendering
+// mode, and VulkanAllocateHostMemory when NeedsVulkanAllocateHostMemoryForAlignment() says so.
 void ApplyVulkanMemoryWorkarounds(const GpuSelection& selection,
+                                  const ::android::goldfish::Avd& avd,
                                   ::android::goldfish::FeatureFlags& feature_flags);
+
+// Whether gfxstream has to allocate host visible Vulkan memory itself (the
+// VulkanAllocateHostMemory feature) so that it is page aligned when it is mapped into the
+// guest. That is the case on Windows when `avd` uses the virtio-gpu device (see UseVirtioGpu)
+// unless a hardware GPU was selected: the pointers that software renderers such as lavapipe
+// return from vkMapMemory are not page aligned. A selected hardware GPU only follows the
+// vendor rules of ApplyVulkanMemoryWorkarounds.
+bool NeedsVulkanAllocateHostMemoryForAlignment(
+        const GpuSelection& selection, const ::android::goldfish::Avd& avd,
+        const ::android::goldfish::FeatureFlags& feature_flags);
 
 }  // namespace goldfish::gpu

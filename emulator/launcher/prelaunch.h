@@ -65,7 +65,9 @@ struct PrelaunchInputs {
 // 2. Rejects AVDs last run with an incompatible QEMU version when `-wipe-data`
 //    is not set, before selecting a GPU, running compatibility checks, or
 //    mutating AVD files.
-// 3. Selects GPU, applies vendor Vulkan memory workarounds, and runs
+// 3. Selects GPU, applies the Vulkan memory workarounds
+//    (`ApplyVulkanMemoryWorkarounds`: vendor rules and the Windows host memory
+//    alignment rule), and runs
 //    `EvaluateAvdCompatibility` + `ReportCompatibilityIssues` BEFORE acquiring
 //    session locks or mutating AVD files.
 // 4. Acquires `AvdSessionLock` BEFORE calling `Avd::PrepareWritableState` and

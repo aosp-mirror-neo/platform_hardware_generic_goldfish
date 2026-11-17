@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -329,6 +330,130 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
     EXPECT_EQ(session.gpu_selection.selected_gpu->DeviceName(), "AMD Radeon RX 6800");
     EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
     EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
+}
+
+TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindowsVirtioGpu) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    using ::android::base::OsType;
+
+    // Devices that pass the hardware GPU compatibility check (CheckHardwareGpu).
+    const auto make_gpu = [](uint32_t vendor_id, VkPhysicalDeviceType type, const char* name) {
+        ::goldfish::gpu::VulkanGpuDeviceInfo gpu{};
+        gpu.properties.vendorID = vendor_id;
+        gpu.properties.deviceType = type;
+        gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+        gpu.properties.driverVersion = VK_MAKE_API_VERSION(0, 24, 0, 0);
+        std::strncpy(gpu.properties.deviceName, name, sizeof(gpu.properties.deviceName) - 1);
+        gpu.device_local_memory_bytes = (16_GiB).Bytes();
+        gpu.has_graphics_queue_family = true;
+        gpu.has_external_memory = true;
+        gpu.has_swapchain = true;
+        gpu.has_sampler_ycbcr_conversion = true;
+        return gpu;
+    };
+    const ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu =
+            make_gpu(0x1002U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "AMD Radeon RX 6800");
+    const ::goldfish::gpu::VulkanGpuDeviceInfo cpu_gpu =
+            make_gpu(0x10005U, VK_PHYSICAL_DEVICE_TYPE_CPU, "llvmpipe");
+
+    struct Case {
+        std::string_view name;
+        OsType os = OsType::kWindows;
+        // The GPU selection the launcher made.
+        std::string_view renderer = "lavapipe";
+        std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> selected_gpu;
+        int api_level = kVirtioReadyApiLevel;
+        std::optional<bool> minigbm_override;
+        std::optional<bool> user_override;
+        bool expected;
+    };
+    const Case cases[] = {
+        {.name = "windows lavapipe", .expected = true},
+        {.name = "windows lavapipe, user override off", .user_override = false, .expected = false},
+        {.name = "windows lavapipe, user override on", .user_override = true, .expected = true},
+        {.name = "windows host without selected gpu", .renderer = "host", .expected = true},
+        {.name = "windows host cpu device",
+         .renderer = "host",
+         .selected_gpu = cpu_gpu,
+         .expected = true},
+        {.name = "windows host cpu device, user override off",
+         .renderer = "host",
+         .selected_gpu = cpu_gpu,
+         .user_override = false,
+         .expected = false},
+        {.name = "windows host amd",
+         .renderer = "host",
+         .selected_gpu = amd_gpu,
+         .expected = false},
+        {.name = "windows host amd, user override on",
+         .renderer = "host",
+         .selected_gpu = amd_gpu,
+         .user_override = true,
+         .expected = true},
+        {.name = "windows lavapipe legacy goldfish_pipe",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .expected = false},
+        {.name = "windows lavapipe legacy goldfish_pipe, user override on",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .user_override = true,
+         .expected = true},
+        {.name = "windows lavapipe virtio-gpu through minigbm",
+         .api_level = kVirtioReadyApiLevel - 1,
+         .minigbm_override = true,
+         .expected = true},
+        {.name = "linux lavapipe", .os = OsType::kLinux, .expected = false},
+        {.name = "linux host without selected gpu",
+         .os = OsType::kLinux,
+         .renderer = "host",
+         .expected = false},
+        {.name = "linux host amd",
+         .os = OsType::kLinux,
+         .renderer = "host",
+         .selected_gpu = amd_gpu,
+         .expected = true},
+        {.name = "mac lavapipe", .os = OsType::kMac, .expected = false},
+    };
+
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        sys_.SetOsType(c.os);
+        // The host renderer without any probed device is a launch error (CheckHardwareGpu)
+        // unless the GPU checks are skipped; it still has to get the alignment rule then.
+        const bool no_device = c.renderer == "host" && !c.selected_gpu.has_value();
+        sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", no_device ? "1" : "");
+        ON_CALL(avd_, ApiLevel()).WillByDefault(Return(c.api_level));
+        EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+
+        FeatureFlags flags = FeatureFlags::CreateForTesting({S::GUEST_ANGLE});
+        if (c.minigbm_override.has_value()) {
+            flags.SetEnabledOverride(S::MINIGBM, *c.minigbm_override);
+        }
+        if (c.user_override.has_value()) {
+            flags.SetEnabledOverride(S::VULKAN_ALLOCATE_HOST_MEMORY, *c.user_override);
+        }
+
+        AndroidOptions opts{};
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .select_gpu_fn = [&c](const Avd&, const AndroidOptions&, const FeatureFlags&,
+                                  std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                    -> ::goldfish::gpu::GpuSelection {
+                return {
+                    .chosen_gpu_mode = std::string(c.renderer),
+                    .emu_renderer = std::string(c.renderer),
+                    .vulkan_icd = c.renderer == "lavapipe" ? "lavapipe" : "",
+                    .selected_gpu = c.selected_gpu,
+                    .probed_host_gpu = c.selected_gpu,
+                };
+            },
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+        EXPECT_EQ(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY), c.expected);
+    }
 }
 
 TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityChecks) {

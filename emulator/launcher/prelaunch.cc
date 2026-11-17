@@ -62,7 +62,7 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
                                            std::move(inputs.host_gpus))
                     : ::goldfish::gpu::SelectGpu(inputs.avd, inputs.opts, inputs.feature_flags,
                                                  std::move(inputs.host_gpus));
-    ::goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, inputs.feature_flags);
+    ::goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, inputs.avd, inputs.feature_flags);
 
     const std::vector<CompatibilityIssue> compat_issues = EvaluateAvdCompatibility({
         .avd = inputs.avd,

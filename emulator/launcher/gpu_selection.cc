@@ -156,6 +156,14 @@ bool IsHostGpuDenyListed(std::span<const VulkanGpuDeviceInfo> host_gpus,
     return true;
 }
 
+// Whether `avd` uses the virtio-gpu device rather than the legacy goldfish_pipe GPU path.
+bool UsesVirtioGpu(const ::android::goldfish::Avd& avd,
+                   const ::android::goldfish::FeatureFlags& feature_flags) {
+    return ::android::goldfish::UseVirtioGpu(
+            avd.ApiLevel(),
+            feature_flags.IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM));
+}
+
 }  // namespace
 
 ::android::goldfish::HostGpuInfo ToHostGpuInfo(const VulkanGpuDeviceInfo& gpu) {
@@ -368,8 +376,7 @@ GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions
                         (chosen_gpu_mode == "auto" &&
                          (avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr ||
                           !IsHostGpuDenyListed(host_gpus, probed_host_gpu)));
-    if (use_host_gpu &&
-        !::android::goldfish::UseVirtioGpu(avd.ApiLevel(), feature_flags.IsEnabled(S::MINIGBM))) {
+    if (use_host_gpu && !UsesVirtioGpu(avd, feature_flags)) {
         // The legacy goldfish_pipe path cannot drive the host GPU yet; every
         // software mode on this emulator resolves to lavapipe (SwiftShader is
         // being removed, b/570473107), so fall back to it instead of silently
@@ -404,8 +411,11 @@ GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions
     };
 }
 
-void ApplyVulkanMemoryWorkarounds(const GpuSelection& selection,
-                                  ::android::goldfish::FeatureFlags& feature_flags) {
+namespace {
+
+// Vendor-specific workarounds for the selected physical host GPU in host rendering mode.
+void ApplyVendorVulkanMemoryWorkarounds(const GpuSelection& selection,
+                                        ::android::goldfish::FeatureFlags& feature_flags) {
     if (selection.emu_renderer != "host" || !selection.selected_gpu.has_value()) {
         return;
     }
@@ -432,6 +442,44 @@ void ApplyVulkanMemoryWorkarounds(const GpuSelection& selection,
             feature_flags.SetIfNotOverridden(S::VULKAN_ALLOCATE_HOST_MEMORY, true);
         }
     }
+}
+
+}  // namespace
+
+void ApplyVulkanMemoryWorkarounds(const GpuSelection& selection,
+                                  const ::android::goldfish::Avd& avd,
+                                  ::android::goldfish::FeatureFlags& feature_flags) {
+    ApplyVendorVulkanMemoryWorkarounds(selection, feature_flags);
+
+    using S = android_studio::EmulatorFeatureFlagState;
+    if (!feature_flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY) &&
+        NeedsVulkanAllocateHostMemoryForAlignment(selection, avd, feature_flags)) {
+        feature_flags.SetIfNotOverridden(S::VULKAN_ALLOCATE_HOST_MEMORY, true);
+        if (feature_flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY)) {
+            LOG(INFO) << "Enabling VulkanAllocateHostMemory to keep host visible memory page "
+                         "aligned with the '"
+                      << selection.emu_renderer << "' renderer.";
+        }
+    }
+}
+
+bool NeedsVulkanAllocateHostMemoryForAlignment(
+        const GpuSelection& selection, const ::android::goldfish::Avd& avd,
+        const ::android::goldfish::FeatureFlags& feature_flags) {
+    if (System::Get()->GetOsType() != ::android::base::OsType::kWindows) {
+        // TODO: optimize host visible allocations on the guest side to avoid getting
+        // out of memory cases with lavapipe on other platforms.
+        return false;
+    }
+    // The legacy goldfish_pipe path runs gfxstream with VirtioGpuNext disabled: host visible
+    // memory is not mapped into the guest as virtio-gpu blobs there.
+    if (!UsesVirtioGpu(avd, feature_flags)) {
+        return false;
+    }
+    const bool is_hardware_gpu =
+            selection.emu_renderer == "host" && selection.selected_gpu.has_value() &&
+            selection.selected_gpu->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
+    return !is_hardware_gpu;
 }
 
 }  // namespace goldfish::gpu
