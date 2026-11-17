@@ -48,6 +48,8 @@ ABSL_FLAG(int, delay_ms, 0, "Delay in milliseconds.");               // Default:
 ABSL_FLAG(std::string, process_type, "", "Crashpad process_type.");  // Default: empty string
 ABSL_FLAG(bool, attach_test_annotations, false,
           "Attach and replace test annotations before crashing.");
+ABSL_FLAG(std::string, plant_log_pii, "",
+          "Optional PII log string to attach on kQemu before crashing.");
 
 using android::base::Bazel;
 
@@ -114,6 +116,10 @@ int main(int argc, char** argv) {
         reporter.SetAnnotation("session_phase", "RUNNING_GENERAL");
         reporter.SetAnnotation("exit_started", "false");
         reporter.SetAnnotation("exit_started", "true");
+    }
+
+    if (const std::string log_pii = absl::GetFlag(FLAGS_plant_log_pii); !log_pii.empty()) {
+        android::crashreport::CrashReporter::Get().SetAnnotation("kQemu", log_pii);
     }
 
     TCRUMB() << "We are just getting started";

@@ -15,6 +15,7 @@
 #include "android/crashreport/minidump_scrubber.h"
 
 #include "client/annotation.h"
+#include "minidump/minidump_context.h"
 #include "minidump/minidump_extensions.h"
 
 // Crashpad's mini_chromium/base/logging.h defines logging macros that collide
@@ -37,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/strings/ascii.h"
@@ -54,6 +56,22 @@ using ::android::base::operator""_KiB;
 
 constexpr StorageCapacity kReadChunkSize = 64_KiB;
 constexpr size_t kMinCrashpadInfoV1Bytes = offsetof(crashpad::MinidumpCrashpadInfo, reserved);
+constexpr size_t kMaxFramePointerHops = 4096U;
+constexpr size_t kMaxStackTopZeroPadBytes = 64U;
+constexpr StorageCapacity kMaxMacStackTopZeroPad = 64_KiB;
+constexpr size_t kMaxInterStringNulBytes = 64U;
+constexpr size_t kMinExecStackHeadroomBytes = 32U;
+constexpr size_t kMinExecStringBytesWithoutEquals = 32U;
+constexpr uint64_t kMaxExecVectorEntries = 4096ULL;
+constexpr size_t kMemoryListAlignedHeaderBytes = 8U;
+constexpr uint8_t kFirstPrintableAscii = 0x20U;
+constexpr uint8_t kAsciiDel = 0x7FU;
+constexpr StorageCapacity kMaxArgEnvPointerScan = 16_KiB;
+
+struct AddressRange {
+    uint64_t start = 0;
+    uint64_t end = 0;
+};
 
 struct IndexedStream {
     MINIDUMP_LOCATION_DESCRIPTOR location{};
@@ -61,9 +79,13 @@ struct IndexedStream {
 };
 
 struct StreamLocations {
+    std::optional<IndexedStream> system_info;
+    std::optional<IndexedStream> misc_info;
     std::optional<IndexedStream> crashpad_info;
     std::optional<IndexedStream> module_list;
     std::optional<IndexedStream> unloaded_module_list;
+    std::optional<IndexedStream> thread_list;
+    std::optional<IndexedStream> memory_list;
 };
 
 bool HasBounds(size_t buf_size, uint64_t offset, uint64_t size) {
@@ -80,6 +102,11 @@ bool IsPathSeparator(uint16_t unit) {
 
 bool IsAsciiAlphaUnit(uint16_t unit) {
     return unit < 0x80U && absl::ascii_isalpha(static_cast<unsigned char>(unit));
+}
+
+bool IsAddressInRanges(uint64_t addr, const std::vector<AddressRange>& ranges) {
+    return std::ranges::any_of(
+            ranges, [addr](const AddressRange& r) { return addr >= r.start && addr < r.end; });
 }
 
 template <typename T>
@@ -575,7 +602,9 @@ bool ScrubModuleMiscRecord(std::string* dmp, MINIDUMP_LOCATION_DESCRIPTOR misc) 
     return true;
 }
 
-bool ScrubModuleListStream(std::string* dmp, const MINIDUMP_LOCATION_DESCRIPTOR& loc) {
+bool ScrubModuleListStream(std::string* dmp, const MINIDUMP_LOCATION_DESCRIPTOR& loc,
+                           std::vector<AddressRange>* ranges_out) {
+    ranges_out->clear();
     uint32_t count = 0;
     uint64_t mods_off = 0;
     if (!ValidateCountedTableLocation(*dmp, "ModuleListStream", loc, sizeof(MINIDUMP_MODULE),
@@ -583,11 +612,16 @@ bool ScrubModuleListStream(std::string* dmp, const MINIDUMP_LOCATION_DESCRIPTOR&
         return false;
     }
 
+    ranges_out->reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t entry_off = mods_off + static_cast<uint64_t>(i) * sizeof(MINIDUMP_MODULE);
         MINIDUMP_MODULE mod{};
         if (!ReadPod(*dmp, entry_off, &mod)) {
             return false;
+        }
+        if (mod.SizeOfImage > 0 &&
+            mod.BaseOfImage <= std::numeric_limits<uint64_t>::max() - mod.SizeOfImage) {
+            ranges_out->push_back({mod.BaseOfImage, mod.BaseOfImage + mod.SizeOfImage});
         }
         if (!ScrubMinidumpUtf16StringBasename(dmp, "ModuleListStream.ModuleName",
                                               mod.ModuleNameRva) ||
@@ -643,6 +677,554 @@ bool ScrubUnloadedModuleListStream(std::string* dmp, const MINIDUMP_LOCATION_DES
     return true;
 }
 
+struct ThreadFrameRegs {
+    std::optional<uint64_t> sp;
+    std::optional<uint64_t> fp;
+};
+
+size_t PointerBytesForArch(uint16_t cpu_arch) {
+    if (cpu_arch == crashpad::kMinidumpCPUArchitectureX86 ||
+        cpu_arch == crashpad::kMinidumpCPUArchitectureX86Win64 ||
+        cpu_arch == crashpad::kMinidumpCPUArchitectureARM) {
+        return sizeof(uint32_t);
+    }
+    return sizeof(uint64_t);
+}
+
+bool ReadTargetWord(const std::string& dmp, uint64_t offset, size_t ptr_bytes, uint64_t* out) {
+    if (ptr_bytes == sizeof(uint32_t)) {
+        uint32_t v32 = 0;
+        if (!ReadPod(dmp, offset, &v32)) {
+            return false;
+        }
+        *out = v32;
+        return true;
+    }
+    return ReadPod(dmp, offset, out);
+}
+
+ThreadFrameRegs ReadThreadFrameRegs(const std::string& dmp, uint16_t cpu_arch,
+                                    const MINIDUMP_LOCATION_DESCRIPTOR& ctx_loc) {
+    ThreadFrameRegs regs;
+    if (ctx_loc.Rva == 0 || !HasBounds(dmp.size(), ctx_loc.Rva, ctx_loc.DataSize)) {
+        return regs;
+    }
+    if (cpu_arch == crashpad::kMinidumpCPUArchitectureAMD64 &&
+        ctx_loc.DataSize >= sizeof(crashpad::MinidumpContextAMD64)) {
+        crashpad::MinidumpContextAMD64 ctx{};
+        if (ReadPod(dmp, ctx_loc.Rva, &ctx)) {
+            if ((ctx.context_flags & crashpad::kMinidumpContextAMD64Control) ==
+                crashpad::kMinidumpContextAMD64Control) {
+                regs.sp = ctx.rsp;
+            }
+            if ((ctx.context_flags & crashpad::kMinidumpContextAMD64Integer) ==
+                crashpad::kMinidumpContextAMD64Integer) {
+                regs.fp = ctx.rbp;
+            }
+        }
+    } else if ((cpu_arch == crashpad::kMinidumpCPUArchitectureARM64 ||
+                cpu_arch == crashpad::kMinidumpCPUArchitectureARM64Breakpad) &&
+               ctx_loc.DataSize >= sizeof(crashpad::MinidumpContextARM64)) {
+        crashpad::MinidumpContextARM64 ctx{};
+        if (ReadPod(dmp, ctx_loc.Rva, &ctx) &&
+            (ctx.context_flags & crashpad::kMinidumpContextARM64Control) ==
+                    crashpad::kMinidumpContextARM64Control) {
+            regs.sp = ctx.sp;
+            regs.fp = ctx.fp;
+        }
+    } else if ((cpu_arch == crashpad::kMinidumpCPUArchitectureX86 ||
+                cpu_arch == crashpad::kMinidumpCPUArchitectureX86Win64) &&
+               ctx_loc.DataSize >= sizeof(crashpad::MinidumpContextX86)) {
+        crashpad::MinidumpContextX86 ctx{};
+        if (ReadPod(dmp, ctx_loc.Rva, &ctx) &&
+            (ctx.context_flags & crashpad::kMinidumpContextX86Control) ==
+                    crashpad::kMinidumpContextX86Control) {
+            regs.sp = ctx.esp;
+            regs.fp = ctx.ebp;
+        }
+    }
+    return regs;
+}
+
+uint64_t ComputeArm64PtrauthAddressMask(uint16_t cpu_arch,
+                                        const std::vector<AddressRange>& module_ranges) {
+    if (cpu_arch != crashpad::kMinidumpCPUArchitectureARM64 &&
+        cpu_arch != crashpad::kMinidumpCPUArchitectureARM64Breakpad) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    // ARM64 (e.g. Apple Silicon arm64e dyld) stores Pointer Authentication
+    // Codes in the upper bits of saved link registers (`lr`). Mirror Breakpad's
+    // StackwalkerARM64::PtrauthStrip by smearing the highest loaded module end.
+    uint64_t mask = 0;
+    for (const AddressRange& r : module_ranges) {
+        mask = std::max(mask, r.end);
+    }
+    if (mask == 0) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    mask |= mask >> 1U;
+    mask |= mask >> 2U;
+    mask |= mask >> 4U;
+    mask |= mask >> 8U;
+    mask |= mask >> 16U;
+    mask |= mask >> 32U;
+    return mask;
+}
+
+std::optional<uint32_t> FindRootFrameEndOffset(const std::string& dmp, uint64_t stack_rva,
+                                               uint64_t stack_start, uint32_t stack_size,
+                                               uint64_t min_addr, uint64_t initial_fp,
+                                               size_t ptr_bytes, uint16_t cpu_arch,
+                                               const std::vector<AddressRange>& module_ranges) {
+    if (module_ranges.empty()) {
+        return std::nullopt;
+    }
+    const uint64_t ptrauth_mask = ComputeArm64PtrauthAddressMask(cpu_arch, module_ranges);
+    const size_t frame_record_bytes = 2U * ptr_bytes;
+    const uint64_t stack_end = stack_start + stack_size;
+    uint64_t fp = initial_fp;
+    for (size_t hop = 0; hop < kMaxFramePointerHops; ++hop) {
+        if (fp < min_addr || fp < stack_start || fp > stack_end - frame_record_bytes ||
+            (fp & (ptr_bytes - 1U)) != 0) {
+            return std::nullopt;
+        }
+        uint64_t saved_fp = 0;
+        uint64_t saved_pc = 0;
+        const uint64_t frame_off = stack_rva + (fp - stack_start);
+        if (!ReadTargetWord(dmp, frame_off, ptr_bytes, &saved_fp) ||
+            !ReadTargetWord(dmp, frame_off + ptr_bytes, ptr_bytes, &saved_pc)) {
+            return std::nullopt;
+        }
+        const uint64_t stripped_pc = saved_pc & ptrauth_mask;
+        if (saved_fp == 0) {
+            if (!IsAddressInRanges(stripped_pc, module_ranges) && (hop == 0 || stripped_pc != 0)) {
+                return std::nullopt;
+            }
+            return static_cast<uint32_t>((fp - stack_start) + frame_record_bytes);
+        }
+        if (saved_fp <= fp || !IsAddressInRanges(stripped_pc, module_ranges)) {
+            return std::nullopt;
+        }
+        fp = saved_fp;
+    }
+    return std::nullopt;
+}
+
+bool IsPrintableOrWhitespaceByte(uint8_t b) {
+    return (b >= kFirstPrintableAscii && b != kAsciiDel) || b == '\t' || b == '\n' || b == '\r';
+}
+
+bool IsTerminalControlByte(uint8_t b) {
+    // Common ANSI/readline/termios escapes in PS1, LS_COLORS, LESS_TERMCAP_*.
+    return b == 0x01U || b == 0x02U || b == 0x07U || b == 0x08U || b == 0x0BU || b == 0x0CU ||
+           b == 0x1BU;
+}
+
+bool StartsWithEnvVarAssignment(const uint8_t* data, size_t len) {
+    if (len < 2U) {
+        return false;
+    }
+    const unsigned char first = data[0];
+    if (!absl::ascii_isalpha(first) && first != '_') {
+        return false;
+    }
+    for (size_t i = 1U; i < len; ++i) {
+        const unsigned char ch = data[i];
+        if (ch == '=') {
+            return true;
+        }
+        if (!absl::ascii_isalnum(ch) && ch != '_') {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool IsValidExecStringSlice(const uint8_t* data, size_t len, bool* has_equals) {
+    *has_equals = false;
+    if (len == 0) {
+        return false;
+    }
+    const bool is_env_assignment = StartsWithEnvVarAssignment(data, len);
+    size_t printable_count = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t b = data[i];
+        if (b == '=') {
+            *has_equals = true;
+        }
+        if (IsPrintableOrWhitespaceByte(b)) {
+            ++printable_count;
+            continue;
+        }
+        if (!IsTerminalControlByte(b) && !is_env_assignment) {
+            return false;
+        }
+    }
+    return is_env_assignment || printable_count * 2U >= len;
+}
+
+bool IsExecStringBoundary(const std::string& dmp, uint64_t stack_rva, uint64_t stack_start,
+                          uint64_t str_addr_start, uint64_t ptr) {
+    if (ptr == str_addr_start) {
+        return true;
+    }
+    const uint64_t rel = ptr - stack_start;
+    return rel > 0 && dmp[stack_rva + rel - 1U] == '\0';
+}
+
+bool StringAtOffsetContainsEquals(const std::string& dmp, uint64_t stack_rva, uint64_t stack_size,
+                                  uint64_t rel_off) {
+    for (uint64_t pos = rel_off; pos < stack_size; ++pos) {
+        const char ch = dmp[stack_rva + pos];
+        if (ch == '\0') {
+            return false;
+        }
+        if (ch == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsValidExecPtrFirstByte(uint8_t first_byte, bool allow_empty) {
+    if (first_byte == 0) {
+        return allow_empty;
+    }
+    return IsPrintableOrWhitespaceByte(first_byte) || IsTerminalControlByte(first_byte);
+}
+
+bool MatchesArgvEnvpTableAtOffset(const std::string& dmp, uint64_t stack_rva, uint64_t stack_start,
+                                  uint64_t stack_end, uint64_t aligned_high,
+                                  uint64_t str_addr_start, bool has_env_equals, size_t ptr_bytes,
+                                  uint64_t off) {
+    const uint32_t stack_size = static_cast<uint32_t>(stack_end - stack_start);
+    uint64_t argc = 0;
+    if (!ReadTargetWord(dmp, stack_rva + off, ptr_bytes, &argc) || argc == 0 ||
+        argc > kMaxExecVectorEntries || off + (argc + 3ULL) * ptr_bytes > aligned_high) {
+        return false;
+    }
+
+    const uint64_t min_str_addr = stack_start + off + (argc + 3ULL) * ptr_bytes;
+    uint64_t max_ptr = 0;
+    for (uint64_t i = 0; i < argc; ++i) {
+        uint64_t arg_ptr = 0;
+        if (!ReadTargetWord(dmp, stack_rva + off + (i + 1ULL) * ptr_bytes, ptr_bytes, &arg_ptr) ||
+            arg_ptr < min_str_addr || arg_ptr >= stack_end ||
+            !IsExecStringBoundary(dmp, stack_rva, stack_start, str_addr_start, arg_ptr)) {
+            return false;
+        }
+        const auto first_byte = static_cast<uint8_t>(dmp[stack_rva + (arg_ptr - stack_start)]);
+        if (!IsValidExecPtrFirstByte(first_byte, /*allow_empty=*/i > 0)) {
+            return false;
+        }
+        max_ptr = std::max(max_ptr, arg_ptr);
+    }
+
+    uint64_t argv_null = 1ULL;
+    if (!ReadTargetWord(dmp, stack_rva + off + (argc + 1ULL) * ptr_bytes, ptr_bytes, &argv_null) ||
+        argv_null != 0) {
+        return false;
+    }
+
+    bool saw_env_null = false;
+    bool saw_env_equals = false;
+    uint64_t env_count = 0;
+    uint64_t env_off = off + (argc + 2ULL) * ptr_bytes;
+    for (; env_count <= kMaxExecVectorEntries && env_off + ptr_bytes <= aligned_high;
+         ++env_count, env_off += ptr_bytes) {
+        uint64_t env_ptr = 0;
+        if (!ReadTargetWord(dmp, stack_rva + env_off, ptr_bytes, &env_ptr)) {
+            return false;
+        }
+        if (env_ptr == 0) {
+            saw_env_null = true;
+            break;
+        }
+        if (env_count == kMaxExecVectorEntries ||
+            env_ptr < stack_start + env_off + 2U * ptr_bytes || env_ptr >= stack_end ||
+            !IsExecStringBoundary(dmp, stack_rva, stack_start, str_addr_start, env_ptr)) {
+            return false;
+        }
+        const auto env_first = static_cast<uint8_t>(dmp[stack_rva + (env_ptr - stack_start)]);
+        if (!IsValidExecPtrFirstByte(env_first, /*allow_empty=*/true)) {
+            return false;
+        }
+        if (!saw_env_equals &&
+            StringAtOffsetContainsEquals(dmp, stack_rva, stack_size, env_ptr - stack_start)) {
+            saw_env_equals = true;
+        }
+        max_ptr = std::max(max_ptr, env_ptr);
+    }
+
+    return saw_env_null && (argc + env_count >= 2U) && (!has_env_equals || saw_env_equals) &&
+           max_ptr >= str_addr_start;
+}
+
+std::optional<uint32_t> FindArgvVectorStartOffset(const std::string& dmp, uint64_t stack_rva,
+                                                  uint64_t stack_start, uint64_t stack_end,
+                                                  uint64_t sp_off, uint64_t string_area_off,
+                                                  bool has_env_equals, size_t ptr_bytes) {
+    const uint64_t str_addr_start = stack_start + string_area_off;
+    const uint64_t align_mask = ~(static_cast<uint64_t>(ptr_bytes) - 1ULL);
+    const uint64_t aligned_high = string_area_off & align_mask;
+    const uint64_t min_aligned = (sp_off + ptr_bytes - 1ULL) & align_mask;
+    const uint64_t window_low = aligned_high > kMaxArgEnvPointerScan.Bytes()
+                                        ? aligned_high - kMaxArgEnvPointerScan.Bytes()
+                                        : 0;
+    const uint64_t scan_low = std::max(min_aligned, window_low);
+    if (aligned_high < scan_low + 3U * ptr_bytes) {
+        return std::nullopt;
+    }
+
+    // Scan top-down from `aligned_high` so the kernel's initial argc/argv/envp
+    // table near stack top is matched before any live call frames below it.
+    for (uint64_t off = aligned_high - 3U * ptr_bytes;; off -= ptr_bytes) {
+        if (MatchesArgvEnvpTableAtOffset(dmp, stack_rva, stack_start, stack_end, aligned_high,
+                                         str_addr_start, has_env_equals, ptr_bytes, off)) {
+            return static_cast<uint32_t>(off);
+        }
+        if (off < scan_low + ptr_bytes) {
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+struct ExecStackTrimCandidate {
+    uint32_t offset = 0;
+    bool verified_argv_vector = false;
+};
+
+std::optional<ExecStackTrimCandidate> FindExecArgEnvTrimOffset(
+        const std::string& dmp, uint64_t stack_rva, uint64_t stack_start, uint32_t stack_size,
+        uint64_t sp_off, size_t ptr_bytes, uint32_t platform_id) {
+    if (stack_size <= sp_off + kMinExecStackHeadroomBytes) {
+        return std::nullopt;
+    }
+    // On macOS, Crashpad captures VM_MEMORY_STACK up to the 16 KiB page-aligned
+    // top while XNU's exec_copyout_strings fills strings bottom-up, leaving up
+    // to a page (or several pages) of trailing NUL bytes above apple[]/envp[].
+    const size_t max_top_zero_pad = (platform_id == crashpad::kMinidumpOSMacOSX)
+                                            ? static_cast<size_t>(kMaxMacStackTopZeroPad.Bytes())
+                                            : kMaxStackTopZeroPadBytes;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(dmp.data() + stack_rva);
+    size_t pos = stack_size;
+    size_t zero_pad = 0;
+    while (pos > sp_off && bytes[pos - 1U] == 0 && zero_pad < max_top_zero_pad) {
+        --pos;
+        ++zero_pad;
+    }
+    if (pos <= sp_off || zero_pad == 0 || (zero_pad >= max_top_zero_pad && bytes[pos - 1U] == 0)) {
+        return std::nullopt;
+    }
+
+    const size_t strings_top_off = pos;
+    size_t string_area_off = pos;
+    size_t num_strings = 0;
+    bool has_env_equals = false;
+    while (pos > sp_off) {
+        size_t consecutive_nuls = 0;
+        while (pos > sp_off && bytes[pos - 1U] == 0 && consecutive_nuls < kMaxInterStringNulBytes) {
+            --pos;
+            ++consecutive_nuls;
+        }
+        if (pos <= sp_off || bytes[pos - 1U] == 0) {
+            break;
+        }
+        const size_t str_end = pos;
+        while (pos > sp_off && bytes[pos - 1U] != 0) {
+            --pos;
+        }
+        if (pos == sp_off && bytes[pos] != 0) {
+            break;
+        }
+        bool local_equals = false;
+        if (!IsValidExecStringSlice(bytes + pos, str_end - pos, &local_equals)) {
+            break;
+        }
+        string_area_off = pos;
+        ++num_strings;
+        has_env_equals = has_env_equals || local_equals;
+    }
+
+    if (num_strings < 2U ||
+        (!has_env_equals && strings_top_off - string_area_off < kMinExecStringBytesWithoutEquals) ||
+        string_area_off <= sp_off) {
+        return std::nullopt;
+    }
+
+    if (auto argv_vec_off =
+                FindArgvVectorStartOffset(dmp, stack_rva, stack_start, stack_start + stack_size,
+                                          sp_off, string_area_off, has_env_equals, ptr_bytes)) {
+        return ExecStackTrimCandidate{*argv_vec_off, /*verified_argv_vector=*/true};
+    }
+    return ExecStackTrimCandidate{static_cast<uint32_t>(string_area_off),
+                                  /*verified_argv_vector=*/false};
+}
+
+bool IsPosixPlatform(uint32_t platform_id) {
+    return platform_id == crashpad::kMinidumpOSLinux ||
+           platform_id == crashpad::kMinidumpOSAndroid ||
+           platform_id == crashpad::kMinidumpOSMacOSX;
+}
+
+bool IsLinuxOrAndroidPlatform(uint32_t platform_id) {
+    return platform_id == crashpad::kMinidumpOSLinux || platform_id == crashpad::kMinidumpOSAndroid;
+}
+
+void UpdateMatchingMemoryListSize(std::string* dmp,
+                                  const std::optional<IndexedStream>& mem_list_stream,
+                                  uint64_t target_addr, RVA target_rva, uint32_t new_size) {
+    if (!mem_list_stream.has_value() || IsEmptyLocation(mem_list_stream->location) ||
+        mem_list_stream->location.DataSize < sizeof(uint32_t)) {
+        return;
+    }
+    const MINIDUMP_LOCATION_DESCRIPTOR& loc = mem_list_stream->location;
+    uint32_t count = 0;
+    if (!ReadPod(*dmp, loc.Rva, &count)) {
+        return;
+    }
+    const uint64_t ranges_bytes = static_cast<uint64_t>(count) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR);
+    const size_t header_bytes = (loc.DataSize == kMemoryListAlignedHeaderBytes + ranges_bytes)
+                                        ? kMemoryListAlignedHeaderBytes
+                                        : sizeof(uint32_t);
+    const uint64_t ranges_off = static_cast<uint64_t>(loc.Rva) + header_bytes;
+    if (!HasBounds(dmp->size(), ranges_off, ranges_bytes)) {
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t desc_off =
+                ranges_off + static_cast<uint64_t>(i) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR);
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        if (!ReadPod(*dmp, desc_off, &desc)) {
+            continue;
+        }
+        if (desc.StartOfMemoryRange == target_addr && desc.Memory.Rva == target_rva) {
+            desc.Memory.DataSize = new_size;
+            WritePod(dmp, desc_off, desc);
+        }
+    }
+}
+
+std::optional<uint32_t> SelectPosixMainThreadIndex(const std::vector<MINIDUMP_THREAD>& threads,
+                                                   uint32_t platform_id,
+                                                   std::optional<uint32_t> process_id) {
+    if (threads.empty()) {
+        return std::nullopt;
+    }
+    if (process_id.has_value()) {
+        for (uint32_t i = 0; i < threads.size(); ++i) {
+            if (threads[i].ThreadId == *process_id) {
+                return i;
+            }
+        }
+        // On Linux/Android, the main thread's kernel TID equals ProcessId; if no
+        // thread matches a known ProcessId, ProcessReaderLinux omitted the main
+        // thread and threads[0] is a worker thread.
+        if (IsLinuxOrAndroidPlatform(platform_id)) {
+            return std::nullopt;
+        }
+    }
+    return uint32_t{0};
+}
+
+bool CollectThreadStacksAndScrubMainStack(std::string* dmp,
+                                          const std::optional<IndexedStream>& thread_list_stream,
+                                          const std::optional<IndexedStream>& mem_list_stream,
+                                          const std::optional<MINIDUMP_SYSTEM_INFO>& sys_info,
+                                          std::optional<uint32_t> process_id,
+                                          const std::vector<AddressRange>& module_ranges) {
+    if (!thread_list_stream.has_value()) {
+        return true;
+    }
+    uint32_t count = 0;
+    uint64_t threads_off = 0;
+    if (!ValidateCountedTableLocation(*dmp, "ThreadListStream", thread_list_stream->location,
+                                      sizeof(MINIDUMP_THREAD), &count, &threads_off)) {
+        return false;
+    }
+
+    std::vector<MINIDUMP_THREAD> threads(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!ReadPod(*dmp, threads_off + static_cast<uint64_t>(i) * sizeof(MINIDUMP_THREAD),
+                     &threads[i])) {
+            return false;
+        }
+        const MINIDUMP_THREAD& th = threads[i];
+        if (th.Stack.Memory.DataSize == 0) {
+            continue;
+        }
+        if (th.Stack.Memory.Rva == 0 ||
+            !HasBounds(dmp->size(), th.Stack.Memory.Rva, th.Stack.Memory.DataSize) ||
+            th.Stack.StartOfMemoryRange >
+                    std::numeric_limits<uint64_t>::max() - th.Stack.Memory.DataSize) {
+            LOG(WARNING) << "Failed to scrub minidump ThreadListStream: thread " << i
+                         << " stack at RVA 0x" << std::hex << th.Stack.Memory.Rva << std::dec
+                         << " (size " << th.Stack.Memory.DataSize << ") exceeds file size "
+                         << dmp->size()
+                         << "; rejecting minidump so unverified bytes are not uploaded.";
+            return false;
+        }
+    }
+
+    if (count == 0 || !sys_info.has_value() || !IsPosixPlatform(sys_info->PlatformId)) {
+        return true;
+    }
+
+    const std::optional<uint32_t> main_idx =
+            SelectPosixMainThreadIndex(threads, sys_info->PlatformId, process_id);
+    if (!main_idx.has_value()) {
+        return true;
+    }
+
+    MINIDUMP_THREAD main_th = threads[*main_idx];
+    if (main_th.Stack.Memory.Rva == 0 || main_th.Stack.Memory.DataSize == 0) {
+        return true;
+    }
+
+    const size_t ptr_bytes = PointerBytesForArch(sys_info->ProcessorArchitecture);
+    const uint64_t stack_start = main_th.Stack.StartOfMemoryRange;
+    const uint32_t stack_size = main_th.Stack.Memory.DataSize;
+    const RVA stack_rva = main_th.Stack.Memory.Rva;
+    const ThreadFrameRegs regs =
+            ReadThreadFrameRegs(*dmp, sys_info->ProcessorArchitecture, main_th.ThreadContext);
+    const uint64_t sp_addr =
+            (regs.sp.has_value() && *regs.sp >= stack_start && *regs.sp < stack_start + stack_size)
+                    ? *regs.sp
+                    : stack_start;
+    const uint64_t sp_off = sp_addr - stack_start;
+
+    const std::optional<ExecStackTrimCandidate> exec_trim = FindExecArgEnvTrimOffset(
+            *dmp, stack_rva, stack_start, stack_size, sp_off, ptr_bytes, sys_info->PlatformId);
+    std::optional<uint32_t> trim_off;
+    if (exec_trim.has_value()) {
+        trim_off = exec_trim->offset;
+    }
+    if ((!exec_trim.has_value() || !exec_trim->verified_argv_vector) && regs.fp.has_value()) {
+        if (auto fp_off = FindRootFrameEndOffset(*dmp, stack_rva, stack_start, stack_size, sp_addr,
+                                                 *regs.fp, ptr_bytes,
+                                                 sys_info->ProcessorArchitecture, module_ranges)) {
+            if (*fp_off >= sp_off && *fp_off < stack_size) {
+                trim_off = trim_off.has_value() ? std::min(*trim_off, *fp_off) : *fp_off;
+            }
+        }
+    }
+
+    if (!trim_off.has_value() || *trim_off >= stack_size || *trim_off < sp_off) {
+        return true;
+    }
+
+    std::memset(dmp->data() + stack_rva + *trim_off, 0, stack_size - *trim_off);
+    const uint32_t kept_size =
+            *trim_off > 0 ? *trim_off
+                          : std::min<uint32_t>(stack_size, static_cast<uint32_t>(ptr_bytes));
+    main_th.Stack.Memory.DataSize = kept_size;
+    WritePod(dmp, threads_off + static_cast<uint64_t>(*main_idx) * sizeof(MINIDUMP_THREAD),
+             main_th);
+    UpdateMatchingMemoryListSize(dmp, mem_list_stream, stack_start, stack_rva, kept_size);
+    return true;
+}
+
 bool ReadEntireStream(crashpad::FileReaderInterface* reader, std::string* out) {
     if (reader == nullptr || !reader->SeekSet(0)) {
         LOG(WARNING) << "Failed to scrub minidump: input FileReaderInterface is null or failed to "
@@ -680,6 +1262,12 @@ bool IndexMinidumpStreams(const std::string& dmp, const MINIDUMP_HEADER& header,
         }
         const IndexedStream indexed{entry.Location, entry_off};
         switch (entry.StreamType) {
+        case crashpad::kMinidumpStreamTypeSystemInfo:
+            locs->system_info = indexed;
+            break;
+        case crashpad::kMinidumpStreamTypeMiscInfo:
+            locs->misc_info = indexed;
+            break;
         case crashpad::kMinidumpStreamTypeCrashpadInfo:
             locs->crashpad_info = indexed;
             break;
@@ -689,9 +1277,72 @@ bool IndexMinidumpStreams(const std::string& dmp, const MINIDUMP_HEADER& header,
         case crashpad::kMinidumpStreamTypeUnloadedModuleList:
             locs->unloaded_module_list = indexed;
             break;
+        case crashpad::kMinidumpStreamTypeThreadList:
+            locs->thread_list = indexed;
+            break;
+        case crashpad::kMinidumpStreamTypeMemoryList:
+            locs->memory_list = indexed;
+            break;
         default:
             break;
         }
+    }
+    return true;
+}
+
+bool ParseSystemInfoStream(const std::string& dmp,
+                           const std::optional<IndexedStream>& sys_info_stream,
+                           bool require_present,
+                           std::optional<MINIDUMP_SYSTEM_INFO>* sys_info_out) {
+    *sys_info_out = std::nullopt;
+    if (!sys_info_stream.has_value() || IsEmptyLocation(sys_info_stream->location)) {
+        if (require_present) {
+            LOG(WARNING) << "Failed to scrub minidump: SystemInfoStream is missing while thread or "
+                            "memory streams are present; rejecting minidump so OS-specific PII "
+                            "scrubbing cannot be bypassed.";
+            return false;
+        }
+        return true;
+    }
+    const MINIDUMP_LOCATION_DESCRIPTOR& loc = sys_info_stream->location;
+    if (loc.Rva == 0 || loc.DataSize < sizeof(MINIDUMP_SYSTEM_INFO) ||
+        !HasBounds(dmp.size(), loc.Rva, loc.DataSize)) {
+        LOG(WARNING) << "Failed to scrub minidump SystemInfoStream: RVA 0x" << std::hex << loc.Rva
+                     << std::dec << " (size " << loc.DataSize << ", min required "
+                     << sizeof(MINIDUMP_SYSTEM_INFO) << ") exceeds file size " << dmp.size()
+                     << "; rejecting minidump so unverified bytes are not uploaded.";
+        return false;
+    }
+    MINIDUMP_SYSTEM_INFO parsed{};
+    if (!ReadPod(dmp, loc.Rva, &parsed)) {
+        return false;
+    }
+    *sys_info_out = parsed;
+    return true;
+}
+
+bool ParseMiscProcessId(const std::string& dmp,
+                        const std::optional<IndexedStream>& misc_info_stream,
+                        std::optional<uint32_t>* process_id_out) {
+    *process_id_out = std::nullopt;
+    if (!misc_info_stream.has_value() || IsEmptyLocation(misc_info_stream->location)) {
+        return true;
+    }
+    const MINIDUMP_LOCATION_DESCRIPTOR& loc = misc_info_stream->location;
+    if (loc.Rva == 0 || loc.DataSize < sizeof(MINIDUMP_MISC_INFO) ||
+        !HasBounds(dmp.size(), loc.Rva, loc.DataSize)) {
+        LOG(WARNING) << "Failed to scrub minidump MiscInfoStream: RVA 0x" << std::hex << loc.Rva
+                     << std::dec << " (size " << loc.DataSize << ", min required "
+                     << sizeof(MINIDUMP_MISC_INFO) << ") exceeds file size " << dmp.size()
+                     << "; rejecting minidump so unverified bytes are not uploaded.";
+        return false;
+    }
+    MINIDUMP_MISC_INFO misc{};
+    if (!ReadPod(dmp, loc.Rva, &misc)) {
+        return false;
+    }
+    if ((misc.Flags1 & MINIDUMP_MISC1_PROCESS_ID) != 0 && misc.ProcessId != 0) {
+        *process_id_out = misc.ProcessId;
     }
     return true;
 }
@@ -742,16 +1393,33 @@ bool ScrubMinidumpPii(crashpad::FileReaderInterface* reader, crashpad::StringFil
         return false;
     }
 
+    const bool has_os_dependent_streams =
+            (locs.thread_list.has_value() && !IsEmptyLocation(locs.thread_list->location)) ||
+            (locs.memory_list.has_value() && !IsEmptyLocation(locs.memory_list->location));
+    std::optional<MINIDUMP_SYSTEM_INFO> sys_info;
+    std::optional<uint32_t> process_id;
+    if (!ParseSystemInfoStream(dmp, locs.system_info, has_os_dependent_streams, &sys_info) ||
+        !ParseMiscProcessId(dmp, locs.misc_info, &process_id)) {
+        return false;
+    }
+
     if (locs.crashpad_info.has_value() &&
         !ScrubCrashpadInfoStream(&dmp, locs.crashpad_info->location)) {
         return false;
     }
 
-    if (locs.module_list.has_value() && !ScrubModuleListStream(&dmp, locs.module_list->location)) {
+    std::vector<AddressRange> module_ranges;
+    if (locs.module_list.has_value() &&
+        !ScrubModuleListStream(&dmp, locs.module_list->location, &module_ranges)) {
         return false;
     }
     if (locs.unloaded_module_list.has_value() &&
         !ScrubUnloadedModuleListStream(&dmp, locs.unloaded_module_list->location)) {
+        return false;
+    }
+
+    if (!CollectThreadStacksAndScrubMainStack(&dmp, locs.thread_list, locs.memory_list, sys_info,
+                                              process_id, module_ranges)) {
         return false;
     }
 

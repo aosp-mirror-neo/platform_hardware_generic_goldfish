@@ -45,7 +45,14 @@ bool ShouldScrubCrashPii();
  *     so a newly added log annotation cannot be uploaded unscrubbed. Binary
  *     annotations are not touched.
  *   - Loaded and unloaded module paths and CodeView/Misc debug record paths
- *     (stripped in-place to basenames).
+ *     (stripped in-place to basenames),
+ *   - POSIX main-thread stack `argv[]`, host `environ`, `auxv`, and `AT_EXECFN`
+ *     tail above the root call frame.
+ *
+ * Out of scope by design: active stack frame bytes (all worker-thread stacks,
+ * and the main-thread stack below the `argv`/`environ` trim offset) as well as
+ * binary breadcrumb annotations are preserved intact so stack unwinding and
+ * local frame diagnostics are not degraded.
  *
  * @param reader Source minidump reader.
  * @param sanitized_out In-memory destination file receiving the scrubbed `.dmp`.

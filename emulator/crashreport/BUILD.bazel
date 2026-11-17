@@ -488,16 +488,30 @@ cc_test(
     name = "minidump_scrubber_test",
     size = "small",
     srcs = ["minidump_scrubber_test.cc"],
+    data = [
+        ":crash-me",
+        "@crashpad//handler:crashpad_handler",
+    ],
+    linkopts = select({
+        "@platforms//os:macos": ["-undefined error"],
+        "//conditions:default": [],
+    }),
     # buildifier: leave-alone
     deps = select({
         "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
         "//conditions:default": [],
     }) + [
+        ":crash_system",
         ":minidump_scrubber",
         "//emulator/libs/parsing:utf16",
+        "//emulator/libs/process",
+        "//emulator/libs/storage",
+        "//emulator/libs/system",
+        "//emulator/libs/system:bazel_info",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
         "@breakpad//src/processor",
         "@crashpad//client",
         "@crashpad//handler",
@@ -578,6 +592,7 @@ clang_tidy_test(
         ":binary_annotation",
         ":breadcrumb",
         ":breadcrumb_proto",
+        ":crash-me",
         ":crash_reporter",
         ":crash_reporter_test",
         ":crash_reporter_testing",
