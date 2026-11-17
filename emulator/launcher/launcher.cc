@@ -16,11 +16,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -44,6 +49,7 @@
 #include "goldfish/async/libuv_signal_handlers.h"
 #include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/when_all.h"
+#include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -64,12 +70,24 @@
 namespace android::goldfish {
 namespace {
 
-absl::Status send_emulator_grpc_shutdown(int serial_number) {
+absl::Status send_emulator_grpc_shutdown(int serial_number,
+                                         const std::filesystem::path& discovery_directory) {
+    if (discovery_directory.empty()) {
+        return absl::InvalidArgumentError("Emulator discovery directory must not be empty");
+    }
+    if (!android::base::file::is_dir(discovery_directory)) {
+        return absl::NotFoundError(
+                absl::StrCat("Emulator discovery directory does not exist or is not a directory: ",
+                             discovery_directory.string()));
+    }
     // TODO it would be good to share this grpc connection with the telnet console.
-    ASSIGN_OR_RETURN(auto client, android::emulation::control::EmulatorGrpcClientBuilder()
-                                          .ForDiscoveredEmulator(
-                                                  {{"port.serial", std::to_string(serial_number)}})
-                                          .BuildBlocking());
+    ASSIGN_OR_RETURN(
+            auto client,
+            android::emulation::control::EmulatorGrpcClientBuilder()
+                    .ForDiscoveredEmulator(
+                            {{"port.serial", std::to_string(serial_number)}},
+                            ::goldfish::discovery::EmulatorAdvertisement(discovery_directory))
+                    .BuildBlocking());
     RETURN_IF_ERROR(client->Connect(absl::Seconds(2)));
 
     ASSIGN_OR_RETURN(auto stub, client->Stub<android::emulation::control::EmulatorController>());
@@ -193,11 +211,48 @@ class Launcher {
     }
 
   private:
-    void fail_startup(absl::Status status) {
+    void fail_startup(absl::Status status) { fail_or_stop_emulator(std::move(status)); }
+
+    void fail_or_stop_emulator(absl::Status status) {
         if (startup_status_.ok()) {
             startup_status_ = std::move(status);
         }
-        shutdown();
+        if (auto* p = emulator_process_.get()) {
+            initiate_emulator_shutdown(*p, SIGTERM);
+        } else {
+            shutdown();
+        }
+    }
+
+    void initiate_emulator_shutdown(::goldfish::async::ManagedProcess& emulator_proc,
+                                    int fallback_signal) {
+        if (qemu_shutdown_requested_) {
+            return;
+        }
+        qemu_shutdown_requested_ = true;
+        if (quickboot_save_enabled_ && !shutdown_snapshot_lock_.has_value()) {
+            shutdown_snapshot_lock_ = config_.avd_session_lock.AcquireShutdownSnapshotLock();
+        }
+        if (auto s = send_emulator_grpc_shutdown(ports_.serial_number,
+                                                 config_.user_paths.discovery_directory);
+            !s.ok()) {
+            LOG(WARNING) << "Graceful gRPC shutdown failed; falling back to forceful kill with "
+                            "signal: "
+                         << fallback_signal << " - " << s;
+            // Note that: on Windows, this does not send a signal but instead calls
+            // TerminateProcess().
+            emulator_proc.Kill(fallback_signal);
+        }
+        qemu_shutdown_timeout_ = config_.event_loop.ScheduleDelayed(
+                [this] {
+                    if (auto* proc = emulator_process_.get()) {
+                        LOG(WARNING)
+                                << "Emulator did not exit within " << config_.qemu_shutdown_timeout
+                                << " after shutdown request; sending SIGKILL";
+                        proc->Kill(SIGKILL);
+                    }
+                },
+                config_.qemu_shutdown_timeout);
     }
 
     void forwarding_signal_handler(int signum) {
@@ -216,29 +271,8 @@ class Launcher {
                 p->Kill(SIGKILL);
                 return;
             }
-            qemu_shutdown_requested_ = true;
             LOG(ERROR) << "Signal received, sending shutdown command to emulator: " << signum;
-            if (quickboot_save_enabled_ && !shutdown_snapshot_lock_.has_value()) {
-                shutdown_snapshot_lock_ = config_.avd_session_lock.AcquireShutdownSnapshotLock();
-            }
-            if (auto s = send_emulator_grpc_shutdown(ports_.serial_number); !s.ok()) {
-                LOG(WARNING) << "Graceful gRPC shutdown failed; falling back to forceful kill with "
-                                "signal: "
-                             << signum << " - " << s;
-                // Note that: on Windows, this does not send a signal but instead calls
-                // TerminateProcess().
-                p->Kill(signum);
-            }
-            qemu_shutdown_timeout_ = config_.event_loop.ScheduleDelayed(
-                    [this] {
-                        if (auto* proc = emulator_process_.get()) {
-                            LOG(WARNING) << "Emulator did not exit within "
-                                         << config_.qemu_shutdown_timeout
-                                         << " after shutdown signal; sending SIGKILL";
-                            proc->Kill(SIGKILL);
-                        }
-                    },
-                    config_.qemu_shutdown_timeout);
+            initiate_emulator_shutdown(*p, signum);
         } else {
             // If there is no emulator process yet then we want to shutdown directly.
             shutdown();
@@ -350,16 +384,23 @@ class Launcher {
     }
 
     void fishtank_exit(int64_t exit_status, int term_signal) {
-        LOG(INFO) << "Fishtank exited with status " << exit_status << ", signal " << term_signal;
-        // TODO(whollins): Should we sigterm the emulator when the UI is closed?
         fishtank_process_.reset();
+        // `CheckAndLogFishtankExit` logs the exit and returns a non-OK status
+        // if Fishtank exited unexpectedly (outside launcher shutdown),
+        // indicating that the emulator session should fail or stop.
+        if (absl::Status status = ::goldfish::launcher::fishtank::CheckAndLogFishtankExit(
+                    exit_status, term_signal,
+                    /*shutdown_in_progress=*/shutting_down_ || qemu_shutdown_requested_);
+            !status.ok()) {
+            fail_or_stop_emulator(std::move(status));
+        }
     }
 
     void launch_fishtank() {
         if (shutting_down_) {
             return;
         }
-        if (auto fishtank_config = ::goldfish::launcher::fishtank::launch_config(
+        if (auto fishtank_config = ::goldfish::launcher::fishtank::LaunchConfig(
                     config_.emulator_paths.fishtank_binary, config_.avd->Name(),
                     ports_.serial_number, config_.opts);
             fishtank_config.ok()) {

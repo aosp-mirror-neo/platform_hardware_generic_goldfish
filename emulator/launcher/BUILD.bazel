@@ -554,13 +554,33 @@ cc_test(
 
 cc_library(
     name = "launch_fishtank",
+    srcs = ["launch_fishtank.cc"],
     hdrs = ["launch_fishtank.h"],
+    implementation_deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
     deps = [
-        ":input_paths",
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:launch_config",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "launch_fishtank_test",
+    size = "small",
+    srcs = ["launch_fishtank_test.cc"],
+    deps = [
+        ":launch_fishtank",
+        "//emulator/launcher/cmdline",
+        "//emulator/libs/async:launch_config",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/status",
     ],
 )
 
@@ -921,12 +941,15 @@ cc_library(
         "//emulator/libs/async:libuv_signal_handlers",
         "//emulator/libs/async:libuv_sockets",
         "//emulator/libs/cpu",
+        "//emulator/libs/discovery:emulator_advertisement",
         "//emulator/libs/file",
         "//emulator/libs/file:file_lock",
+        "//emulator/libs/grpc_client",
         "//emulator/libs/metrics",
         "//emulator/libs/metrics:configure_metrics_writer",
         "//emulator/libs/metrics:snapshot_metrics",
         "//emulator/libs/metrics:studio_file_metrics_writer",
+        "//emulator/libs/status_macros",
         "//emulator/libs/system",
         "//emulator/libs/timezone",
         "//emulator/modem_simulator",
@@ -935,7 +958,6 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/time",
     ],
 )
@@ -1261,6 +1283,7 @@ clang_tidy_test(
         ":gpu_selection",
         ":host_info",
         ":input_paths",
+        ":launch_fishtank",
         ":prelaunch",
         ":trampoline",
         "//emulator/launcher/launch_qemu:gpu_device",
