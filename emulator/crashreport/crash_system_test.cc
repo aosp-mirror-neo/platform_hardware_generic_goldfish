@@ -14,19 +14,41 @@
 
 #include "android/crashreport/crash_system.h"
 
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "android/crashreport/crash_uploader.h"
+#include "base/files/file_path.h"
+#include "client/crash_report_database.h"
+#include "emulator/crashreport/minidump_test_helpers.h"
+#include "util/file/file_writer.h"
+#include "util/misc/uuid.h"
+
+// clang-format off
+#include "emulator/crashreport/undef_crashpad_logging_macros.h"
+// clang-format on
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <filesystem>
-#include <string>
-#include <string_view>
-
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
+#include "android/base/bazel_info.h"
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
+#include "android/crashreport/crash_reporter.h"
 #include "android/status/status_matcher_macros.h"
 #include "goldfish/file/file.h"
 
@@ -39,6 +61,7 @@ using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::android::base::TestSystem;
 using ::android::base::TestTempDir;
+using ::testing::_;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -106,11 +129,10 @@ TEST(CrashSystemTest, EnsureDatabaseDirectoryReportsPathItCannotCreate) {
     ASSERT_FALSE(created.ok());
     EXPECT_THAT(created.status().message(),
                 AllOf(HasSubstr("Cannot create crash report database directory"),
-                      HasSubstr(database_path.string()),
-                      HasSubstr(kCrashDatabaseEnvVar)));
+                      HasSubstr(database_path.string()), HasSubstr(kCrashDatabaseEnvVar)));
 }
 
-TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesWithNonAsciiPaths) {
+TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidConsent) {
     TestSystem sys("");
     const fs::path ascii_or_latin_handler = fs::path("/sdk/Télévision/crashpad_handler");
     const fs::path ascii_or_latin_db = fs::path("/tmp/Télévision/crash.db");
@@ -118,11 +140,37 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesWithNonAsciiPaths) 
     sys.EnvSet(std::string(kCrashDatabaseEnvVar), ascii_or_latin_db.string());
     sys.EnvSet(std::string(kMetricsSessionIdEnvVar), "11111111-2222-3333-4444-555555555555");
 
-    CrashSystem::Config config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
-    EXPECT_EQ(config.handler_path, ascii_or_latin_handler);
-    EXPECT_EQ(config.database_directory, ascii_or_latin_db);
-    EXPECT_EQ(config.process_type, ProcessType::kQemu);
-    EXPECT_EQ(config.session_id, "11111111-2222-3333-4444-555555555555");
+    {
+        absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(mock_log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
+        mock_log.StartCapturingLogs();
+
+        const CrashSystem::Config config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
+        EXPECT_EQ(config.handler_path, ascii_or_latin_handler);
+        EXPECT_EQ(config.database_directory, ascii_or_latin_db);
+        EXPECT_EQ(config.process_type, ProcessType::kQemu);
+        EXPECT_EQ(config.session_id, "11111111-2222-3333-4444-555555555555");
+        EXPECT_EQ(config.upload_consent, std::nullopt);
+    }
+
+    sys.EnvSet(std::string(kUploadConsentEnvVar), "NEVER");
+    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::NEVER);
+    sys.EnvSet(std::string(kUploadConsentEnvVar), "always");
+    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::ALWAYS);
+    sys.EnvSet(std::string(kUploadConsentEnvVar), "Ask");
+    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::ASK);
+
+    // Garbled AEMU_UPLOAD_CONSENT logs a warning and returns std::nullopt (failing closed).
+    sys.EnvSet(std::string(kUploadConsentEnvVar), "bogus_consent");
+    {
+        absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(mock_log, Log(absl::LogSeverity::kWarning, _,
+                                  AllOf(HasSubstr(kUploadConsentEnvVar), HasSubstr("bogus_consent"),
+                                        HasSubstr("'always', 'ask', or 'never'"))))
+                .Times(1);
+        mock_log.StartCapturingLogs();
+        EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, std::nullopt);
+    }
 
     // Some Windows CI bots still run Windows Server 2019 (build 10.0.17763),
     // which ignores <activeCodePage>UTF-8</activeCodePage> and falls back to
@@ -134,8 +182,9 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesWithNonAsciiPaths) 
                 fs::path("/tmp") / fs::path(std::u8string_view(u8"测试_🚀_é")) / "crash.db";
         sys.EnvSet(std::string(kCrashpadHandlerEnvVar), utf8_handler.string());
         sys.EnvSet(std::string(kCrashDatabaseEnvVar), utf8_db.string());
+        sys.EnvSet(std::string(kUploadConsentEnvVar), "always");
 
-        config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
+        const CrashSystem::Config config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
         EXPECT_EQ(config.handler_path, utf8_handler);
         EXPECT_EQ(config.database_directory, utf8_db);
     }
@@ -168,9 +217,150 @@ TEST(CrashSystemTest, InitializeSucceedsInactiveWhenCrashReportingDisabled) {
     const fs::path missing_db = temp_dir.Path() / "nonexistent_db";
     auto crash_system = CrashSystem::Create();
 
-    EXPECT_THAT(crash_system->Initialize({.database_directory = missing_db}), IsOk());
+    EXPECT_THAT(crash_system->Initialize({
+                    .database_directory = missing_db,
+                    .process_type = ProcessType::kLauncher,
+                    .session_id = "disabled-session",
+                    .upload_consent = Consent::ALWAYS,
+                }),
+                IsOk());
     EXPECT_FALSE(crash_system->Active());
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kUploadConsentAnnotation), "always");
+    EXPECT_EQ(sys.EnvGet(kUploadConsentEnvVar), "always");
     EXPECT_THAT(crash_system->GetReportsBySession(), IsEmpty());
+}
+
+TEST(CrashSystemTest, SetUploadConsentUpdatesAnnotationAndChildEnvWithoutUploadEntriesSideEffect) {
+    TestSystem sys("");
+    auto crash_system = CrashSystem::Create();
+
+    crash_system->SetUploadConsent(Consent::NEVER);
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kUploadConsentAnnotation), "never");
+    EXPECT_EQ(sys.EnvGet(kUploadConsentEnvVar), "never");
+
+    // UploadEntries() has no hidden annotation/env side effect.
+    crash_system->UploadEntries(Consent::ALWAYS, {});
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kUploadConsentAnnotation), "never");
+    EXPECT_EQ(sys.EnvGet(kUploadConsentEnvVar), "never");
+
+    crash_system->SetUploadConsent(Consent::ALWAYS);
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kUploadConsentAnnotation), "always");
+    EXPECT_EQ(sys.EnvGet(kUploadConsentEnvVar), "always");
+}
+
+TEST(CrashSystemTest, UploadEntriesSettlesIneligibleDumpsProtectsActiveSessionsAndPrunesBySize) {
+    if (!android::base::Bazel::InBazel()) {
+        GTEST_SKIP() << "Requires Bazel runfiles for crashpad_handler";
+    }
+    TestSystem sys("");
+    TestTempDir temp_dir("crash_system_upload_entries");
+    const fs::path db_dir = temp_dir.Path() / "Télévision" / "crash.db";
+#ifdef _WIN32
+    const fs::path handler_path(
+            android::base::Bazel::RunfilesPath("crashpad+/handler/crashpad_handler.exe"));
+#else
+    const fs::path handler_path(
+            android::base::Bazel::RunfilesPath("crashpad+/handler/crashpad_handler"));
+#endif
+
+    auto crash_system = CrashSystem::Create();
+    ASSERT_OK(crash_system->Initialize({
+        .handler_path = handler_path,
+        .database_directory = db_dir,
+        .process_type = ProcessType::kLauncher,
+        .session_id = "launcher-session",
+        .upload_consent = Consent::NEVER,
+    }));
+    ASSERT_TRUE(crash_system->Active());
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kUploadConsentAnnotation), "never");
+    EXPECT_EQ(sys.EnvGet(kUploadConsentEnvVar), "never");
+
+    constexpr size_t kSparseReportBytes =
+            size_t{34} * 1024 * 1024;  // 34 MiB (> half of 64 MiB cap).
+    crashpad::UUID retained_1;
+    crashpad::UUID retained_2;
+    crashpad::UUID older_never;
+    crashpad::UUID newer_untagged;
+    {
+        auto db = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(db_dir.native()));
+        ASSERT_NE(db, nullptr);
+        // Two 34 MiB active-session reports = 68 MiB (> 64 MiB cap): protected_uuids must not
+        // consume the 64 MiB retention budget.
+        retained_1 = testing::AddSizedReportBytesToDatabase(
+                db.get(),
+                testing::BuildTestMinidumpBytes(
+                        {{std::string(kAnnotationSessionId), "active-session-a"}}, {}),
+                kSparseReportBytes);
+        retained_2 = testing::AddSizedReportBytesToDatabase(
+                db.get(),
+                testing::BuildTestMinidumpBytes(
+                        {{std::string(kAnnotationSessionId), "active-session-a"}}, {}),
+                kSparseReportBytes);
+        older_never = testing::AddSizedReportBytesToDatabase(
+                db.get(),
+                testing::BuildTestMinidumpBytes({},
+                                                {{std::string(kUploadConsentAnnotation), "never"}}),
+                kSparseReportBytes);
+        // Ensure creation_time (whole seconds) strictly advances so PruneCrashReportDatabase
+        // ranks newer_untagged ahead of older_never.
+        absl::SleepFor(absl::Milliseconds(1100));
+        newer_untagged = testing::AddSizedReportBytesToDatabase(
+                db.get(), testing::BuildTestMinidumpBytes({{"prod", "AndroidEmulator"}}, {}),
+                kSparseReportBytes);
+    }
+
+    // Even under Consent::ALWAYS, neither older_never nor newer_untagged (missing upload_consent)
+    // is uploaded: both are settled into completed/ via SkipReportUpload, and size pruning evicts
+    // older_never (34 + 34 = 68 MiB > 64 MiB) while sparing retained_1, retained_2, and
+    // newer_untagged.
+    crash_system->UploadEntries(Consent::ALWAYS, {"active-session-a"});
+    {
+        auto db = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(db_dir.native()));
+        ASSERT_NE(db, nullptr);
+        std::vector<crashpad::CrashReportDatabase::Report> pending;
+        std::vector<crashpad::CrashReportDatabase::Report> completed;
+        ASSERT_EQ(db->GetPendingReports(&pending), crashpad::CrashReportDatabase::kNoError);
+        ASSERT_EQ(db->GetCompletedReports(&completed), crashpad::CrashReportDatabase::kNoError);
+        EXPECT_EQ(pending.size(), 2U);
+        ASSERT_EQ(completed.size(), 1U);
+        EXPECT_EQ(completed[0].uuid, newer_untagged);
+        EXPECT_FALSE(completed[0].uploaded);
+
+        crashpad::CrashReportDatabase::Report r;
+        EXPECT_EQ(db->LookUpCrashReport(retained_1, &r), crashpad::CrashReportDatabase::kNoError);
+        EXPECT_EQ(db->LookUpCrashReport(retained_2, &r), crashpad::CrashReportDatabase::kNoError);
+        EXPECT_EQ(db->LookUpCrashReport(older_never, &r),
+                  crashpad::CrashReportDatabase::kReportNotFound);
+    }
+
+    // Unreadable/corrupt pending reports are also settled into completed/ without uploading.
+    crashpad::UUID corrupt_report;
+    {
+        auto db = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(db_dir.native()));
+        ASSERT_NE(db, nullptr);
+        corrupt_report = testing::AddReportBytesToDatabase(db.get(), "corrupt-not-a-minidump");
+    }
+
+    crash_system->UploadEntries(Consent::ALWAYS, {"active-session-a"});
+    {
+        auto db = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(db_dir.native()));
+        ASSERT_NE(db, nullptr);
+        std::vector<crashpad::CrashReportDatabase::Report> pending;
+        ASSERT_EQ(db->GetPendingReports(&pending), crashpad::CrashReportDatabase::kNoError);
+        EXPECT_EQ(pending.size(), 2U);
+
+        crashpad::CrashReportDatabase::Report r;
+        ASSERT_EQ(db->LookUpCrashReport(corrupt_report, &r),
+                  crashpad::CrashReportDatabase::kNoError);
+        EXPECT_FALSE(r.uploaded);
+        ASSERT_EQ(db->LookUpCrashReport(newer_untagged, &r),
+                  crashpad::CrashReportDatabase::kNoError);
+        EXPECT_FALSE(r.uploaded);
+    }
 }
 
 }  // namespace

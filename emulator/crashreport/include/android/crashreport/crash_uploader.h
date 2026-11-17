@@ -16,6 +16,8 @@
 #include <string>
 #include <string_view>
 
+#include "absl/strings/match.h"
+
 #include "client/crash_report_database.h"
 #include "util/net/http_headers.h"
 
@@ -24,11 +26,46 @@ class HTTPBodyStream;
 }  // namespace crashpad
 
 namespace android::crashreport {
+
+// Crashpad annotation recording the session's crash upload consent ("always",
+// "ask", or "never"). Only reports explicitly tagged "always" or "ask" are
+// eligible for upload; reports tagged "never" or missing a recognized consent
+// tag stay local.
+inline constexpr std::string_view kUploadConsentAnnotation = "upload_consent";
+
+// Returns whether minidump annotations carry an explicit upload-eligible
+// consent value ("always" or "ask", case-insensitive). Missing, empty, "never",
+// or unrecognized values fail closed and are not eligible for upload.
+template <typename AnnotationMap>
+bool IsUploadEligible(const AnnotationMap& annotations) {
+    const auto it = annotations.find(std::string(kUploadConsentAnnotation));
+    if (it == annotations.end()) {
+        return false;
+    }
+    return absl::EqualsIgnoreCase(it->second, "always") ||
+           absl::EqualsIgnoreCase(it->second, "ask");
+}
+
 enum class UploadResult : std::uint8_t {
     kSuccess,
     kPermanentFailure,
     kRetry,
+    kSkippedOptOut,
 };
+
+constexpr std::string_view UploadResultToString(UploadResult result) {
+    switch (result) {
+    case UploadResult::kSuccess:
+        return "success";
+    case UploadResult::kPermanentFailure:
+        return "permanent failure (unreadable or invalid minidump)";
+    case UploadResult::kRetry:
+        return "transient upload failure (network or server error)";
+    case UploadResult::kSkippedOptOut:
+        return "skipped (minidump is not eligible for upload)";
+    }
+    return "unknown upload error";
+}
 
 using HttpUploadSender =
         std::function<bool(std::string_view url, const crashpad::HTTPHeaders& headers,

@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <ctime>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -32,15 +34,24 @@ inline constexpr std::string_view kCrashDatabaseEnvVar = "ANDROID_EMU_CRASH_REPO
 inline constexpr std::string_view kEnableCrashReportingEnvVar =
         "ANDROID_EMU_ENABLE_CRASH_REPORTING";
 inline constexpr std::string_view kMetricsSessionIdEnvVar = "AEMU_METRICS_SESSION_ID";
+inline constexpr std::string_view kUploadConsentEnvVar = "AEMU_UPLOAD_CONSENT";
 
 inline constexpr std::string_view kAnnotationProcessType = "process_type";
 inline constexpr std::string_view kAnnotationSessionId = "session_id";
 
+inline constexpr int kMaxCrashReportAgeDays = 7;
+inline constexpr size_t kMaxCrashDatabaseSizeMiB = 64;
+
 enum class Consent {
-    ASK,     ///< Defer upload and retain unuploaded local reports.
-    ALWAYS,  ///< Upload local reports and remove uploaded entries.
-    NEVER    ///< Delete unuploaded local reports without uploading.
+    // Defer upload and retain unuploaded local reports until expiration (unused
+    // by the launcher until undecided Studio metrics consent maps to ASK).
+    ASK,
+    ALWAYS,  ///< Upload eligible local reports and remove uploaded entries.
+    NEVER    ///< Retain local reports for debugging without uploading (pruned on expiration).
 };
+
+std::string_view ConsentToString(Consent consent);
+std::optional<Consent> ParseConsent(std::string_view value);
 
 enum class ProcessType {
     kUnknown,
@@ -70,10 +81,13 @@ class CrashSystem {
         // Optional metrics session UUID recorded as the `session_id` Crashpad
         // annotation.
         std::string session_id;
+        // Optional upload consent recorded as the `upload_consent` Crashpad
+        // annotation (`"always"`, `"ask"`, or `"never"`).
+        std::optional<Consent> upload_consent;
 
         // Builds a `Config` for child processes (such as QEMU or `:crash-me`)
-        // whose `handler_path`, `database_directory`, and `session_id` are
-        // passed via environment variables.
+        // whose `handler_path`, `database_directory`, `session_id`, and
+        // `upload_consent` are passed via environment variables.
         static Config FromEnv(ProcessType process_type = ProcessType::kUnknown);
     };
 
@@ -86,8 +100,8 @@ class CrashSystem {
      *
      * Starts `config.handler_path`, prepares `config.database_directory` (or
      * `DatabaseDirectory()` when unset, creating missing parent directories via
-     * `EnsureDatabaseDirectory()`), and attaches `process_type` / `session_id`
-     * when present in `config`.
+     * `EnsureDatabaseDirectory()`), and attaches `process_type`, `session_id`,
+     * and `upload_consent` when present in `config`.
      *
      * Crash reporting is enabled by default unless
      * `ANDROID_EMU_ENABLE_CRASH_REPORTING` is set to `"0"` or `"false"`.
@@ -103,10 +117,20 @@ class CrashSystem {
      * @brief Inspects pending and completed local minidump reports and returns
      *     metadata keyed by their `session_id` annotation.
      *
-     * Call this before `UploadEntries()`, which deletes local reports when
-     * upload consent is `Consent::NEVER`.
+     * Call this before `UploadEntries()`, which deletes already-uploaded
+     * reports and prunes expired local reports.
      */
     virtual absl::flat_hash_map<std::string, CrashReportInfo> GetReportsBySession() = 0;
+
+    /**
+     * @brief Records the current process's `upload_consent` Crashpad annotation
+     *     and sets `AEMU_UPLOAD_CONSENT` in the environment for child processes.
+     *
+     * Automatically invoked by `Initialize()` when `config.upload_consent` is
+     * populated; call explicitly before spawning child processes if consent is
+     * resolved or updated after `Initialize()`.
+     */
+    virtual void SetUploadConsent(Consent consent) = 0;
 
     virtual void UploadEntries(Consent consent,
                                const absl::flat_hash_set<std::string>& retain_session_ids) = 0;

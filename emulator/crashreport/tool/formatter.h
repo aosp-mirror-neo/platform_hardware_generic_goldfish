@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "client/crash_report_database.h"
+#include "emulator/crashreport/tool/crash_report_manager.h"
 #include "google_breakpad/processor/basic_source_line_resolver.h"
 #include "google_breakpad/processor/process_state.h"
 #include "nlohmann/json.hpp"
@@ -29,7 +30,7 @@ class Formatter {
     Formatter() = default;
     ~Formatter() = default;
 
-    void PrintReportList(const std::vector<crashpad::CrashReportDatabase::Report>& reports);
+    void PrintReportList(const std::vector<ListedCrashReport>& reports);
     void PrintMinidumpAnalysis(const google_breakpad::ProcessState& process_state,
                                google_breakpad::BasicSourceLineResolver* resolver,
                                const nlohmann::json& modules, bool machine_readable,

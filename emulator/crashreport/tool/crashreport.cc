@@ -326,7 +326,7 @@ int main(int argc, char* argv[]) {
     bool success = true;
 
     if (do_list) {
-        auto reports = db_manager.GetAllReports();
+        auto reports = db_manager.GetListedReports();
         if (reports.empty()) {
             LOG(INFO) << "No reports found in database.";
         } else {

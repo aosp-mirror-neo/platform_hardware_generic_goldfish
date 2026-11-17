@@ -442,8 +442,16 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto metrics_writer_config = GetMetricsWriterConfig(opts, user_paths->user_directory);
+    const auto crash_consent = metrics_writer_config.user_upload_consent
+                                       ? android::crashreport::Consent::ALWAYS
+                                       : android::crashreport::Consent::NEVER;
     if (auto status = android::crashreport::CrashSystem::Get().Initialize({
             .handler_path = emulator_paths->crashpad_handler_binary,
+            .process_type = android::crashreport::ProcessType::kLauncher,
+            .session_id = reporter->session_id(),
+            .upload_consent = crash_consent,
         });
         !status.ok()) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
@@ -456,8 +464,6 @@ MainResult RunMain(int argc, char** argv) {
 
     auto event_loop = goldfish::async::LibuvEventLoop::Create("LauncherLoop");
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
-    auto metrics_writer_config = GetMetricsWriterConfig(opts, user_paths->user_directory);
     std::vector<std::string> crashed_metrics_sessions;
     if (metrics_writer_config.type == goldfish::metrics::MetricsWriterType::kStudio) {
         if (!::android::base::file::exists(metrics_writer_config.studio_spool_dir)) {
@@ -488,9 +494,6 @@ MainResult RunMain(int argc, char** argv) {
         });
     }
 
-    auto crash_consent = metrics_writer_config.user_upload_consent
-                                 ? android::crashreport::Consent::ALWAYS
-                                 : android::crashreport::Consent::NEVER;
     android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
 
     // This is needed for gfxstream to be able to load GL libs.

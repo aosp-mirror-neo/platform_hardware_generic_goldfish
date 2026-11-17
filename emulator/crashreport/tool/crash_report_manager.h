@@ -21,10 +21,16 @@
 namespace android {
 namespace crashreport {
 
+struct ListedCrashReport {
+    crashpad::CrashReportDatabase::Report report;
+    bool completed = false;
+};
+
 class CrashReportManager {
   public:
     bool Initialize();
     std::vector<crashpad::CrashReportDatabase::Report> GetAllReports();
+    std::vector<ListedCrashReport> GetListedReports();
     bool DeleteReport(const crashpad::UUID& uuid);
     bool RequestUpload(const crashpad::UUID& uuid);
     bool UploadCrashReports();

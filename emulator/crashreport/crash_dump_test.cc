@@ -68,6 +68,7 @@ class CrashTest : public ::testing::Test {
         mTempDir.reset();
         System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar), "");
         System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), "");
+        System::Get()->EnvSet(std::string(android::crashreport::kUploadConsentEnvVar), "");
     }
 
     std::vector<CrashReportDatabase::Report> getAllReports() {
@@ -212,4 +213,41 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_launcher_crashes_before_qemu_in_sam
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("session_phase"), "RUNNING_GENERAL");
     EXPECT_EQ(params->at("exit_started"), "true");
+}
+
+TEST_F(CrashTest, minidump_records_upload_consent_from_child_env) {
+    constexpr char kSessionId[] = "44444444-5555-6666-7777-888888888888";
+    System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), kSessionId);
+    System::Get()->EnvSet(std::string(android::crashreport::kUploadConsentEnvVar), "never");
+
+    const size_t before = getAllReports().size();
+    crash({"--process_type=qemu"});
+    ASSERT_TRUE(waitForNewReportCount(before));
+
+    const auto by_session = CrashSystem::Get().GetReportsBySession();
+    const auto session_it = by_session.find(kSessionId);
+    ASSERT_NE(session_it, by_session.end());
+
+    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    ASSERT_TRUE(params.ok()) << params.status();
+    EXPECT_EQ(params->at("upload_consent"), "never");
+}
+
+TEST_F(CrashTest, launcher_initialize_tags_minidump_from_config) {
+    constexpr char kSessionId[] = "55555555-6666-7777-8888-999999999999";
+
+    const size_t before = getAllReports().size();
+    crash({"--process_type=launcher", "--session_id", kSessionId, "--upload_consent=always"});
+    ASSERT_TRUE(waitForNewReportCount(before));
+
+    const auto by_session = CrashSystem::Get().GetReportsBySession();
+    const auto session_it = by_session.find(kSessionId);
+    ASSERT_NE(session_it, by_session.end());
+    EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kLauncher);
+
+    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    ASSERT_TRUE(params.ok()) << params.status();
+    EXPECT_EQ(params->at("process_type"), "launcher");
+    EXPECT_EQ(params->at("session_id"), kSessionId);
+    EXPECT_EQ(params->at("upload_consent"), "always");
 }

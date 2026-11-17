@@ -45,6 +45,28 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "crash_report_manager_test",
+    size = "small",
+    srcs = ["crash_report_manager_test.cc"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":tool_lib",
+        "//emulator/crashreport:crash_system",
+        "//emulator/crashreport:crash_uploader",
+        "//emulator/crashreport:minidump_test_helpers",
+        "//emulator/crashreport:undef_crashpad_logging_macros",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@crashpad//client",
+        "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
+    ],
+)
+
 cc_binary_with_manifest(
     name = "crashreport",
     srcs = ["crashreport.cc"],
