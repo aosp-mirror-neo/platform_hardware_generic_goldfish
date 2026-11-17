@@ -593,4 +593,44 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmOrdersSystemLastAndOmitsMissingNul
     ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
 }
 
+TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmApi28OrdersVendorBeforeEncryptAndKeepsNullCache) {
+    FakeEmulator emu;
+    // Use multi-byte UTF-8 directory names to verify non-ASCII path handling on Windows.
+    user_dir_ = launcher_path_ / "user_测试_🚀_é";
+    system_dir_ = launcher_path_ / "system_测试_🚀_é";
+    ASSERT_THAT(base::file::mkdir(user_dir_, 0755), IsOk());
+    ASSERT_THAT(base::file::mkdir(system_dir_, 0755), IsOk());
+    ASSERT_THAT(base::file::mkdir(system_dir_ / "data", 0755), IsOk());
+    ASSERT_THAT(base::file::touch(system_dir_ / "data" / "empty_data_disk"), IsOk());
+    system_image_paths_.system_image = system_dir_ / "system.img";
+    system_image_paths_.vendor_image = system_dir_ / "vendor.img";
+    system_image_paths_.encryption_key_image = system_dir_ / "encryption_key.img";
+    system_image_paths_.data_dir = system_dir_ / "data";
+
+    hw_.hw_sdCard = true;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(28));
+
+    MockDeviceContainer mock_container;
+    ::testing::InSequence seq;
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
+                                    user_dir_ / "sdcard.emu.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableDirectoryDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                          user_dir_ / "userdata.img.qcow2", _))
+            .Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
+
+    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+}
+
 }  // namespace android::goldfish

@@ -121,4 +121,59 @@ TEST(Machine, LegacyGoldfishEventsBelowApi29) {
                                      testing::Eq("goldfish,goldfish-pipe=on,goldfish-sync=on")));
 }
 
+TEST(Machine, LegacyArmFstabDevicesBelowApi29) {
+    base::TestSystem sys("");
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    // Use multi-byte UTF-8 paths to verify non-ASCII path handling on Windows.
+    // API 28 ARM with SystemAsRoot=on: only vendor= is passed (at slot 1 -> a003c00.virtio_mmio).
+    {
+        FakeEmulator emu;
+        HardwareConfig hw{};
+        hw.hw_sdCard = true;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({S::SYSTEM_AS_ROOT});
+        emu.system_image_paths().vendor_image = "测试_🚀_é/vendor.img";
+        emu.system_image_paths().encryption_key_image = "测试_🚀_é/encryptionkey.img";
+        EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(28));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+
+        Machine dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(
+                            testing::Eq("-machine"),
+                            testing::Eq("goldfish-arm,goldfish-pipe=on,goldfish-sync=on,"
+                                        "goldfish-events=on,"
+                                        "vendor=/dev/block/platform/a003c00.virtio_mmio/by-name/"
+                                        "vendor")));
+    }
+
+    // API 27 ARM without SystemAsRoot: both vendor= (slot 1 -> a003c00) and system= (slot 5 ->
+    // a003400) are passed.
+    {
+        FakeEmulator emu;
+        HardwareConfig hw{};
+        hw.hw_sdCard = true;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({});
+        emu.system_image_paths().vendor_image = "测试_🚀_é/vendor.img";
+        emu.system_image_paths().encryption_key_image = "测试_🚀_é/encryptionkey.img";
+        EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(27));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+
+        Machine dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(
+                            testing::Eq("-machine"),
+                            testing::Eq("goldfish-arm,goldfish-pipe=on,goldfish-sync=on,"
+                                        "goldfish-events=on,"
+                                        "vendor=/dev/block/platform/a003c00.virtio_mmio/by-name/"
+                                        "vendor,"
+                                        "system=/dev/block/platform/a003400.virtio_mmio/by-name/"
+                                        "system")));
+    }
+}
+
 }  // namespace android::goldfish::test

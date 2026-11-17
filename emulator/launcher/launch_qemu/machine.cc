@@ -17,6 +17,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
@@ -25,6 +26,69 @@
 namespace android::goldfish {
 
 namespace {
+
+constexpr int kFirstStageFstabSystemMinApiLevel = 26;
+constexpr int kDynamicPartitionMinApiLevel = 29;
+constexpr uint32_t kFirstVirtioMmioBase = 0x0a003e00U;
+constexpr uint32_t kVirtioMmioStride = 0x200U;
+constexpr uint32_t kUserdataAndCacheDriveCount = 2U;
+
+void AppendLegacyArmFstabProps(const Avd& avd, bool append_system, std::string& machine_arg) {
+    // QEMU virt-8.2 assigns virtio-mmio transports in decreasing MMIO base
+    // order starting at 0x0a003e00 (stride 0x200), matching the
+    // pre-dynamic-partition drive order in configure_drives.cc.
+    const auto& sys_img_paths = avd.GetSystemImagePaths();
+    uint32_t slot = avd.Hw().hw_sdCard ? 1U : 0U;
+    if (!sys_img_paths.vendor_image.empty()) {
+        const uint32_t vendor_base = kFirstVirtioMmioBase - slot * kVirtioMmioStride;
+        ++slot;
+        absl::StrAppendFormat(&machine_arg,
+                              ",vendor=/dev/block/platform/%x.virtio_mmio/by-name/vendor",
+                              vendor_base);
+    }
+    if (!sys_img_paths.encryption_key_image.empty()) {
+        ++slot;
+    }
+    // userdata + cache (real cache drive on API < 28, null placeholder on API 28).
+    slot += kUserdataAndCacheDriveCount;
+    if (append_system) {
+        const uint32_t system_base = kFirstVirtioMmioBase - slot * kVirtioMmioStride;
+        absl::StrAppendFormat(&machine_arg,
+                              ",system=/dev/block/platform/%x.virtio_mmio/by-name/system",
+                              system_base);
+    }
+}
+
+void AppendLegacyFstabProps(const EmulatorConfig& emulator, std::string& machine_arg) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const Avd& avd = emulator.avd();
+    const int api_level = avd.ApiLevel();
+    const auto& ff = emulator.feature_flags();
+    if (api_level <= 0 || api_level >= kDynamicPartitionMinApiLevel ||
+        ff.IsEnabled(S::DYNAMIC_PARTITION)) {
+        return;
+    }
+
+    const bool append_system =
+            !ff.IsEnabled(S::SYSTEM_AS_ROOT) && api_level >= kFirstStageFstabSystemMinApiLevel;
+    if (avd.Arch() == Avd::CpuArchitecture::kArm) {
+        AppendLegacyArmFstabProps(avd, append_system, machine_arg);
+        return;
+    }
+    if (avd.Arch() != Avd::CpuArchitecture::kX86) {
+        return;
+    }
+
+    if (!avd.GetSystemImagePaths().vendor_image.empty()) {
+        absl::StrAppend(&machine_arg,
+                        ",vendor=/dev/block/pci/pci0000:00/0000:00:07.0/by-name/vendor");
+    }
+    if (append_system) {
+        absl::StrAppend(&machine_arg,
+                        ",system=/dev/block/pci/pci0000:00/0000:00:03.0/by-name/system");
+    }
+}
+
 absl::StatusOr<std::string> machine(const EmulatorConfig& emulator) {
     const Avd& avd = emulator.avd();
     std::string machine_arg;
@@ -50,20 +114,7 @@ absl::StatusOr<std::string> machine(const EmulatorConfig& emulator) {
         absl::StrAppend(&machine_arg, ",goldfish-events=on");
     }
 
-    using S = android_studio::EmulatorFeatureFlagState;
-    const auto& ff = emulator.feature_flags();
-    if (arch == Avd::CpuArchitecture::kX86 && api_level > 0 && api_level < 29 &&
-        !ff.IsEnabled(S::DYNAMIC_PARTITION)) {
-        if (!avd.GetSystemImagePaths().vendor_image.empty()) {
-            absl::StrAppend(&machine_arg,
-                            ",vendor=/dev/block/pci/pci0000:00/0000:00:07.0/by-name/vendor");
-        }
-        if (!ff.IsEnabled(S::SYSTEM_AS_ROOT) && api_level >= 26) {
-            absl::StrAppend(&machine_arg,
-                            ",system=/dev/block/pci/pci0000:00/0000:00:03.0/by-name/system");
-        }
-    }
-
+    AppendLegacyFstabProps(emulator, machine_arg);
     return machine_arg;
 }
 }  // namespace
