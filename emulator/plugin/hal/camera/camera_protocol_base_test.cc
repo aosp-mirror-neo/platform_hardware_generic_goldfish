@@ -18,31 +18,14 @@
 #include <gmock/gmock.h>
 
 #include "goldfish/devices/cable/cable.h"
+#include "test_socket.h"
 
 using namespace std::literals;
 using namespace goldfish::devices::camera;
 
-using goldfish::devices::cable::IPlug;
-using goldfish::devices::cable::ISocket;
-using goldfish::devices::cable::PlugPtr;
 using goldfish::devices::cable::SocketPtr;
 
 namespace {
-struct TestSocket : public ISocket {
-    void SendAsync(const void* data, size_t size) override {}
-
-    PlugPtr SwitchPlug(PlugPtr newPlug) override {
-        plug.swap(newPlug);
-        return newPlug;
-    }
-
-    PlugPtr UnplugImpl() override { return std::move(plug); }
-
-    bool send(const std::string_view data) { return plug->OnReceive(data.data(), data.size()); }
-
-    PlugPtr plug;
-};
-
 struct CameraProtocolTest : public CameraProtocolBase {
     CameraProtocolTest(SocketPtr socket) : CameraProtocolBase(std::move(socket)) {}
 

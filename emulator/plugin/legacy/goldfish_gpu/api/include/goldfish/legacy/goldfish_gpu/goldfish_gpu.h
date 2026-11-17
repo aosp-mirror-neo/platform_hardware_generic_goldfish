@@ -47,6 +47,9 @@ using OpenglesWritableCallback = std::function<void()>;
 using MapUserMemoryCallback = std::function<bool(uint64_t gpa, void* hva, uint64_t size)>;
 using UnmapUserMemoryCallback = std::function<bool(uint64_t gpa, uint64_t size)>;
 using ResolveDmaHostAddrCallback = std::function<void*(uint64_t gpa)>;
+using IsBar1MappingValidCallback = std::function<bool(uint64_t bar_offset, uint64_t size)>;
+using WriteBar1MappingCallback =
+        std::function<bool(uint64_t bar_offset, const void* src, size_t size)>;
 using GoldfishPostCallback =
         std::function<void(uint32_t width, uint32_t height, const uint8_t* bgra_pixels)>;
 
@@ -142,6 +145,19 @@ class IGoldfishGpu {
     virtual void SetMemoryMappingCallbacks(MapUserMemoryCallback map_cb,
                                            UnmapUserMemoryCallback unmap_cb,
                                            ResolveDmaHostAddrCallback resolve_dma_cb) = 0;
+    // Registers thread-safe, bounds-checked BAR 1 accessors keyed by BAR 1-relative
+    // offset (not GPA), so host devices such as GasCameraClient can validate and write
+    // guest-shared BAR 1 memory without acquiring the QEMU BQL.
+    virtual void SetBar1AccessCallbacks(IsBar1MappingValidCallback is_valid_cb,
+                                        WriteBar1MappingCallback write_cb) = 0;
+    // True while a goldfish_address_space device has registered BAR 1 accessors.
+    virtual bool HasBar1Access() const = 0;
+    // Returns true iff [bar_offset, bar_offset + size) lies wholly within a single
+    // live BAR 1 mapping.
+    virtual bool IsBar1MappingValid(uint64_t bar_offset, uint64_t size) const = 0;
+    // Atomically validates [bar_offset, bar_offset + size) and copies `size` bytes
+    // from `src` into the mapped host buffer under the mapping-table lock.
+    virtual bool WriteBar1Mapping(uint64_t bar_offset, const void* src, size_t size) = 0;
     virtual absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t size) = 0;
     // Snapshot load: registers storage for a saved `context_handle` before
     // `Load()` recreates its gfxstream consumer.

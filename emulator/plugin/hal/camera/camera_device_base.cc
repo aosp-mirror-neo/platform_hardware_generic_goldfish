@@ -64,17 +64,26 @@ ImageFormat CameraDeviceBase::getImageFormatFromAndroid(AndroidPixelFormat fmt) 
     return mGrallocDetails->GetImageFormat(fmt);
 }
 
+bool CameraDeviceBase::isRangeValid(const std::string_view handleStr, const size_t size) const {
+    return mGrallocDetails->IsRangeValid(handleStr, size);
+}
+
+int CameraDeviceBase::transferImage(const std::string_view handleStr,
+                                    const imaging::ImageRef& img) const {
+    return mGrallocDetails->Transfer(handleStr, img);
+}
+
 int CameraDeviceBase::imageSink(const CameraImageProviderStreamCaptureInfo& sci,
-                                const void* framebufferPtr, const size_t framebufferSize) const {
+                                const void* framebufferPtr, const size_t framebufferSize) {
     using imaging::ImageRef;
     using imaging::Rect;
 
     const CameraImageProviderStreamConfig& cfg = *sci.cfg;
 
-    return mGrallocDetails->Transfer(*static_cast<const std::string_view*>(sci.bufOpaque),
-                                     ImageRef(static_cast<ImageFormat>(cfg.format),
-                                              Rect<uint32_t>(cfg.size.width, cfg.size.height),
-                                              framebufferPtr, framebufferSize));
+    return transferImage(*static_cast<const std::string_view*>(sci.bufOpaque),
+                         ImageRef(static_cast<ImageFormat>(cfg.format),
+                                  Rect<uint32_t>(cfg.size.width, cfg.size.height), framebufferPtr,
+                                  framebufferSize));
 }
 
 int CameraDeviceBase::imageSinkStatic(void* that, const CameraImageProviderStreamCaptureInfo* sci,

@@ -35,160 +35,28 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
-#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 
 #include "android/base/bazel_info.h"
 #include "android/status/status_matcher_macros.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
+#include "goldfish/legacy/common/fake_bar1_mapper.h"
 #include "goldfish/legacy/common/fake_guest_memory.h"
-#include "goldfish/legacy/common/i_bar1_mapper.h"
+#include "goldfish/legacy/common/fake_qemu_file.h"
 #include "goldfish/legacy/goldfish_gpu/fake_goldfish_gpu.h"
 #include "goldfish/media/GoldfishMediaDefs.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_test_helpers.h"
-
-struct QEMUFile {
-    goldfish::archive::DequeArchive archive;
-};
-
-extern "C" size_t qemu_get_buffer(  // NOLINT(readability-identifier-naming)
-        QEMUFile* f, uint8_t* buf, size_t size) {
-    if (f == nullptr || buf == nullptr || size == 0) {
-        return 0;
-    }
-    const size_t n = std::min(size, f->archive.storage.size());
-    if (n > 0) {
-        (void)f->archive.Read(buf, n);
-    }
-    return n;
-}
-
-extern "C" void qemu_put_buffer(  // NOLINT(readability-identifier-naming)
-        QEMUFile* f, const uint8_t* buf, size_t size) {
-    if (f != nullptr && buf != nullptr && size > 0) {
-        f->archive.Write(buf, size);
-    }
-}
 
 namespace goldfish::legacy {
 namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
-
-class FakeBar1State {
-  public:
-    struct Mapping {
-        void* hva = nullptr;
-        uint64_t size = 0;
-    };
-
-    absl::flat_hash_map<uint64_t, Mapping> mappings;
-    std::vector<IBar1Mapper::OnRetiredCallback> deferred_retire_cbs;
-    uint64_t bar1_size = 1ULL << 30;  // 1 GiB
-    uint64_t host_page_size = 4096ULL;
-    uint64_t guest_phys_base = 0x100000000ULL;
-    bool defer_rcu = false;
-    absl::Mutex bql_mu;
-    std::atomic<std::thread::id> bql_owner{std::thread::id{}};
-
-    bool IsBqlLockedByCurrentThread() const {
-        return bql_owner.load(std::memory_order_acquire) == std::this_thread::get_id();
-    }
-
-    void RunUnderBql(const std::function<void()>& fn) ABSL_NO_THREAD_SAFETY_ANALYSIS {
-        const std::thread::id self = std::this_thread::get_id();
-        const bool need_bql = (bql_owner.load(std::memory_order_acquire) != self);
-        if (need_bql) {
-            bql_mu.Lock();
-            bql_owner.store(self, std::memory_order_release);
-        }
-        fn();
-        if (need_bql) {
-            bql_owner.store(std::thread::id{}, std::memory_order_release);
-            bql_mu.Unlock();
-        }
-    }
-
-    void RunWithoutBql(const std::function<void()>& fn) ABSL_NO_THREAD_SAFETY_ANALYSIS {
-        const std::thread::id self = std::this_thread::get_id();
-        const bool unlock_bql = (bql_owner.load(std::memory_order_acquire) == self);
-        if (unlock_bql) {
-            bql_owner.store(std::thread::id{}, std::memory_order_release);
-            bql_mu.Unlock();
-        }
-        fn();
-        if (unlock_bql) {
-            bql_mu.Lock();
-            bql_owner.store(self, std::memory_order_release);
-        }
-    }
-
-    void FlushRcu() {
-        std::vector<IBar1Mapper::OnRetiredCallback> cbs;
-        cbs.swap(deferred_retire_cbs);
-        for (auto& cb : cbs) {
-            if (cb) {
-                cb();
-            }
-        }
-    }
-};
-
-class FakeBar1Mapper : public IBar1Mapper {
-  public:
-    using BqlCallback = std::function<void()>;
-
-    explicit FakeBar1Mapper(std::shared_ptr<FakeBar1State> state) : state_(std::move(state)) {}
-
-    uint64_t Size() const override { return state_->bar1_size; }
-    uint64_t HostPageSize() const override { return state_->host_page_size; }
-    uint64_t GuestPhysBase() const override { return state_->guest_phys_base; }
-
-    bool Map(uint64_t offset, void* host_ptr, uint64_t size) override {
-        const uint64_t host_page = state_->host_page_size;
-        if (host_ptr == nullptr || size == 0ULL || host_page == 0ULL ||
-            (offset % host_page) != 0ULL || (size % host_page) != 0ULL ||
-            (reinterpret_cast<uintptr_t>(host_ptr) % static_cast<uintptr_t>(host_page)) != 0U ||
-            offset > state_->bar1_size || size > state_->bar1_size - offset) {
-            return false;
-        }
-        // The real mapper refuses a sub-region that overlaps a live one.
-        for (const auto& [off, m] : state_->mappings) {
-            if (offset < off + m.size && off < offset + size) {
-                return false;
-            }
-        }
-        state_->mappings[offset] = FakeBar1State::Mapping{.hva = host_ptr, .size = size};
-        return true;
-    }
-
-    void Unmap(uint64_t offset) override { state_->mappings.erase(offset); }
-
-    void UnmapAndRetire(uint64_t offset, OnRetiredCallback on_retired) override {
-        state_->mappings.erase(offset);
-        if (on_retired) {
-            if (state_->defer_rcu) {
-                state_->deferred_retire_cbs.push_back(std::move(on_retired));
-            } else {
-                on_retired();
-            }
-        }
-    }
-
-    void RunUnderBql(const BqlCallback& fn) override { state_->RunUnderBql(fn); }
-
-    void RunWithoutBql(const BqlCallback& fn) override { state_->RunWithoutBql(fn); }
-
-  private:
-    const std::shared_ptr<FakeBar1State> state_;
-};
 
 class TestGoldfishGpu : public FakeGoldfishGpu {
   public:
@@ -205,6 +73,27 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
         map_user_memory_cb = std::move(map_cb);
         unmap_user_memory_cb = std::move(unmap_cb);
         resolve_dma_cb = std::move(resolve_cb);
+    }
+
+    void SetBar1AccessCallbacks(IsBar1MappingValidCallback is_valid_cb,
+                                WriteBar1MappingCallback write_cb) override {
+        if (is_valid_cb == nullptr && write_cb == nullptr && keep_stale_callbacks_) {
+            return;
+        }
+        is_bar1_valid_cb = std::move(is_valid_cb);
+        write_bar1_cb = std::move(write_cb);
+    }
+
+    bool HasBar1Access() const override {
+        return static_cast<bool>(is_bar1_valid_cb) && static_cast<bool>(write_bar1_cb);
+    }
+
+    bool IsBar1MappingValid(uint64_t bar_offset, uint64_t size) const override {
+        return is_bar1_valid_cb ? is_bar1_valid_cb(bar_offset, size) : false;
+    }
+
+    bool WriteBar1Mapping(uint64_t bar_offset, const void* src, size_t size) override {
+        return write_bar1_cb ? write_bar1_cb(bar_offset, src, size) : false;
     }
 
     absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t size) override {
@@ -274,6 +163,8 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
     MapUserMemoryCallback map_user_memory_cb;
     UnmapUserMemoryCallback unmap_user_memory_cb;
     ResolveDmaHostAddrCallback resolve_dma_cb;
+    IsBar1MappingValidCallback is_bar1_valid_cb;
+    WriteBar1MappingCallback write_bar1_cb;
     absl::Mutex gpu_mu;
     bool lock_gpu_on_upload = false;
     std::function<void()> on_before_yuv_upload;
@@ -399,6 +290,9 @@ TEST(GoldfishAddressSpaceTest, StaleGpuCallbacksAfterDeviceDestructionAreSafeNoO
     EXPECT_FALSE(gpu.map_user_memory_cb(gpa, host_buf, sizeof(host_buf)));
     EXPECT_FALSE(gpu.unmap_user_memory_cb(gpa, sizeof(host_buf)));
     EXPECT_EQ(gpu.resolve_dma_cb(gpa), nullptr);
+    EXPECT_FALSE(gpu.is_bar1_valid_cb(0, sizeof(host_buf)));
+    const uint8_t sample = 0xAB;
+    EXPECT_FALSE(gpu.write_bar1_cb(0, &sample, sizeof(sample)));
 }
 
 TEST(GoldfishAddressSpaceTest, ConcurrentResolveDmaHostAddrWhileMappingAndUnmapping) {
@@ -2346,6 +2240,182 @@ TEST(GoldfishAddressSpaceTest, MediaSubdeviceConcurrentMultiVcpuPingsAndRenderMa
     stop_render.store(true, std::memory_order_relaxed);
     render_thread.join();
     EXPECT_EQ(md.Gpu().yuv_uploads.size(), size_t{5} * static_cast<size_t>(kMediaFrames));
+}
+
+TEST(GoldfishAddressSpaceTest, Bar1OffsetValidationAndWriteBoundsOverflowAndContiguousRejection) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+    EXPECT_TRUE(gpu.HasBar1Access());
+
+    // Allocate a guest block covering two adjacent 4 KiB mappings plus a gap.
+    dev.Write(kAsRegBlockSizeLow, 0x10000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+
+    alignas(4096) uint8_t buf_a[4096]{};
+    alignas(4096) uint8_t buf_b[4096]{};
+    alignas(4096) uint8_t buf_c[4096]{};
+    const uint64_t base_gpa = bar1_state->guest_phys_base;
+    ASSERT_TRUE(gpu.map_user_memory_cb(base_gpa + 0x0000, buf_a, sizeof(buf_a)));
+    ASSERT_TRUE(gpu.map_user_memory_cb(base_gpa + 0x1000, buf_b, sizeof(buf_b)));
+    ASSERT_TRUE(gpu.map_user_memory_cb(base_gpa + 0x3000, buf_c, sizeof(buf_c)));
+
+    const std::vector<uint8_t> data(4096, 0x5A);
+
+    // Valid exact/interior writes inside mapping A.
+    EXPECT_TRUE(gpu.IsBar1MappingValid(0x0000, 4096));
+    EXPECT_TRUE(gpu.WriteBar1Mapping(0x0000, data.data(), 4096));
+    EXPECT_EQ(buf_a[0], 0x5A);
+    EXPECT_EQ(buf_a[4095], 0x5A);
+
+    // Zero-size inside mapping succeeds (even with null src), while unmapped end-of-mapping fails.
+    EXPECT_TRUE(gpu.IsBar1MappingValid(0x0000 + 4095, 0));
+    EXPECT_TRUE(gpu.WriteBar1Mapping(0x0000 + 4095, nullptr, 0));
+    EXPECT_TRUE(gpu.IsBar1MappingValid(0x1000, 0));   // start of contiguous mapping B
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x2000, 0));  // end of B / unmapped hole between B and C
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x4000, 0));  // end of C (unmapped)
+
+    // Null src with non-zero size fails without touching memory.
+    EXPECT_FALSE(gpu.WriteBar1Mapping(0x0000, nullptr, 16));
+
+    // Spanning two adjacent mappings [0x0000, 0x1000) and [0x1000, 0x2000) must fail.
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x0000, 4097));
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x0F00, 0x200));
+    EXPECT_FALSE(gpu.WriteBar1Mapping(0x0F00, data.data(), 0x200));
+    EXPECT_EQ(buf_b[0], 0U);
+
+    // Unmapped hole [0x2000, 0x3000) fails.
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x2000, 1));
+    EXPECT_FALSE(gpu.WriteBar1Mapping(0x2000, data.data(), 1));
+
+    // Integer overflow and out-of-window offsets fail cleanly.
+    EXPECT_FALSE(gpu.IsBar1MappingValid(std::numeric_limits<uint64_t>::max(), 1));
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0, std::numeric_limits<uint64_t>::max()));
+    EXPECT_FALSE(gpu.IsBar1MappingValid(bar1_state->bar1_size, 1));
+    EXPECT_FALSE(gpu.IsBar1MappingValid(bar1_state->bar1_size - 16, 32));
+    EXPECT_FALSE(gpu.WriteBar1Mapping(bar1_state->bar1_size - 16, data.data(), 32));
+
+    // Unmapping A invalidates offset 0 immediately.
+    ASSERT_TRUE(gpu.unmap_user_memory_cb(base_gpa + 0x0000, sizeof(buf_a)));
+    EXPECT_FALSE(gpu.IsBar1MappingValid(0x0000, 1));
+    EXPECT_FALSE(gpu.WriteBar1Mapping(0x0000, data.data(), 1));
+}
+
+TEST(GoldfishAddressSpaceTest, SharedSlotsTopDownOffsetAbovePhysBaseWritesCorrectly) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    // Configure guest_phys_base (256 MiB) < bar1_size (1 GiB) so top-down SharedSlots
+    // BAR-relative offsets (~1 GiB - 64 KiB) are numerically >= bar1_phys_base.
+    bar1_state->bar1_size = 1ULL << 30;
+    bar1_state->guest_phys_base = 256ULL << 20;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle = OpenSubdevice(
+            dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kSharedSlotsHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    AddressSpacePing ping{};
+    ping.metadata = kSharedSlotsCmdAllocate;
+    ping.size = 4096;
+    mem_ptr->Put(kPingGpa, ping);
+    dev.Write(kAsRegPing, handle);
+    ping = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    ASSERT_EQ(ping.metadata, 0ULL);
+    ASSERT_GE(ping.offset, bar1_state->guest_phys_base);
+
+    const std::vector<uint8_t> frame = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    ASSERT_TRUE(gpu.IsBar1MappingValid(ping.offset, frame.size()));
+    ASSERT_TRUE(gpu.WriteBar1Mapping(ping.offset, frame.data(), frame.size()));
+
+    // Verify bytes landed directly in the SharedSlots backing block mapped into BAR 1.
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+    const auto& [block_off, mapping] = *bar1_state->mappings.begin();
+    ASSERT_GE(ping.offset, block_off);
+    const uint64_t rel = ping.offset - block_off;
+    ASSERT_LE(rel + frame.size(), mapping.size);
+    const auto* written = static_cast<const uint8_t*>(mapping.hva) + rel;
+    EXPECT_EQ(std::memcmp(written, frame.data(), frame.size()), 0);
+}
+
+TEST(GoldfishAddressSpaceTest, ConcurrentWriteBar1OffsetWhileMappingAndUnmapping) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    // Free backing buffers immediately on UnmapAndRetire so any race or write outside
+    // Bar1MappingTable::mu_ triggers ASAN heap-use-after-free / TSAN data race.
+    bar1_state->defer_rcu = false;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    dev.Write(kAsRegBlockSizeLow, 0x10000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                                  dev.Read(kAsRegBlockOffsetLow);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle =
+            OpenSubdevice(dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    std::atomic<bool> start_barrier{false};
+    std::atomic<bool> done{false};
+    std::atomic<int> successful_writes{0};
+    constexpr size_t kWriteSize = 4096;
+    const std::vector<uint8_t> payload(kWriteSize, 0xCC);
+
+    auto writer_fn = [&]() {
+        while (!start_barrier.load(std::memory_order_acquire)) {
+        }
+        while (!done.load(std::memory_order_acquire)) {
+            (void)gpu.IsBar1MappingValid(block_offset, kWriteSize);
+            if (gpu.WriteBar1Mapping(block_offset, payload.data(), payload.size())) {
+                successful_writes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::thread writer1(writer_fn);
+    std::thread writer2(writer_fn);
+    start_barrier.store(true, std::memory_order_release);
+
+    for (int i = 0; i < 200; ++i) {
+        AddressSpacePing ping{};
+        ping.metadata = kHostMemCmdAllocate;
+        ping.offset = block_offset;
+        ping.size = kWriteSize;
+        mem_ptr->Put(kPingGpa, ping);
+        dev.Write(kAsRegPing, handle);
+        ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+
+        ping = AddressSpacePing{};
+        ping.metadata = kHostMemCmdUnallocate;
+        ping.offset = block_offset;
+        mem_ptr->Put(kPingGpa, ping);
+        dev.Write(kAsRegPing, handle);
+        ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    }
+
+    done.store(true, std::memory_order_release);
+    writer1.join();
+    writer2.join();
+    // Unmapped at the end.
+    EXPECT_FALSE(gpu.IsBar1MappingValid(block_offset, kWriteSize));
+    EXPECT_FALSE(gpu.WriteBar1Mapping(block_offset, payload.data(), payload.size()));
+    EXPECT_GE(successful_writes.load(std::memory_order_relaxed), 0);
 }
 
 }  // namespace

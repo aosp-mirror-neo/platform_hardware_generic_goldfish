@@ -53,6 +53,15 @@ class FakeGoldfishGpu : public IGoldfishGpu {
     void SetMemoryMappingCallbacks(MapUserMemoryCallback /*map_cb*/,
                                    UnmapUserMemoryCallback /*unmap_cb*/,
                                    ResolveDmaHostAddrCallback /*resolve_dma_cb*/) override {}
+    void SetBar1AccessCallbacks(IsBar1MappingValidCallback /*is_valid_cb*/,
+                                WriteBar1MappingCallback /*write_cb*/) override {}
+    bool HasBar1Access() const override { return false; }
+    bool IsBar1MappingValid(uint64_t /*bar_offset*/, uint64_t /*size*/) const override {
+        return false;
+    }
+    bool WriteBar1Mapping(uint64_t /*bar_offset*/, const void* /*src*/, size_t /*size*/) override {
+        return false;
+    }
     absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t /*size*/) override {
         return absl::UnimplementedError("unused");
     }

@@ -971,6 +971,40 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         resolve_dma_cb_ = std::move(resolve_dma_cb);
     }
 
+    void SetBar1AccessCallbacks(IsBar1MappingValidCallback is_valid_cb,
+                                WriteBar1MappingCallback write_cb)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        is_bar1_mapping_valid_cb_ = std::move(is_valid_cb);
+        write_bar1_mapping_cb_ = std::move(write_cb);
+    }
+
+    bool HasBar1Access() const ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        return static_cast<bool>(is_bar1_mapping_valid_cb_) &&
+               static_cast<bool>(write_bar1_mapping_cb_);
+    }
+
+    bool IsBar1MappingValid(uint64_t bar_offset, uint64_t size) const
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        IsBar1MappingValidCallback cb;
+        {
+            absl::MutexLock lock(&mu_);
+            cb = is_bar1_mapping_valid_cb_;
+        }
+        return cb ? cb(bar_offset, size) : false;
+    }
+
+    bool WriteBar1Mapping(uint64_t bar_offset, const void* src, size_t size)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        WriteBar1MappingCallback cb;
+        {
+            absl::MutexLock lock(&mu_);
+            cb = write_bar1_mapping_cb_;
+        }
+        return cb ? cb(bar_offset, src, size) : false;
+    }
+
     absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t size) override { return asgs_.Create(size); }
 
     absl::StatusOr<AsgBlob> RestoreAsgBlob(uint32_t context_handle, uint64_t size) override {
@@ -1570,6 +1604,8 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     MapUserMemoryCallback map_user_memory_cb_ ABSL_GUARDED_BY(mu_);
     UnmapUserMemoryCallback unmap_user_memory_cb_ ABSL_GUARDED_BY(mu_);
     ResolveDmaHostAddrCallback resolve_dma_cb_ ABSL_GUARDED_BY(mu_);
+    IsBar1MappingValidCallback is_bar1_mapping_valid_cb_ ABSL_GUARDED_BY(mu_);
+    WriteBar1MappingCallback write_bar1_mapping_cb_ ABSL_GUARDED_BY(mu_);
     TimelineIncCallback timeline_inc_cb_ ABSL_GUARDED_BY(mu_);
     gfxstream_sync_trigger_wait_t trigger_wait_fn_ ABSL_GUARDED_BY(mu_) = nullptr;
 

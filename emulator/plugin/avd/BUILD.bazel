@@ -230,9 +230,19 @@ cc_test(
 )
 
 cc_library(
+    name = "gralloc_impl_internal",
+    hdrs = ["gralloc_impl_internal.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//emulator/plugin/hal/camera:gralloc_details",
+    ],
+)
+
+cc_library(
     name = "gralloc_impl",
     srcs = ["gralloc_impl.cc"],
     hdrs = ["include/goldfish/avd/gralloc_impl.h"],
+    implementation_deps = [":gralloc_impl_internal"],
     includes = ["include"],
     visibility = [
         "//visibility:public",
@@ -241,6 +251,29 @@ cc_library(
         "//emulator/libs/parsing",
         "//emulator/plugin/hal/camera:gralloc_details",
         "//emulator/plugin/hal/virtio_gpu_gfxstream:virtio_gpu_glue",
+        "//emulator/plugin/legacy/goldfish_gpu",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+cc_test(
+    name = "gralloc_impl_test",
+    size = "small",
+    srcs = ["gralloc_impl_test.cc"],
+    deps = [
+        ":gralloc_impl",
+        ":gralloc_impl_internal",
+        "//emulator/libs/imaging",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/display:test-display",
+        "//emulator/plugin/hal/camera:gralloc_details",
+        "//emulator/plugin/legacy/common:fake_bar1_mapper",
+        "//emulator/plugin/legacy/common:fake_guest_memory",
+        "//emulator/plugin/legacy/common:fake_qemu_file",
+        "//emulator/plugin/legacy/goldfish_address_space",
+        "//emulator/plugin/legacy/goldfish_gpu",
+        "//emulator/plugin/legacy/goldfish_gpu:fake_goldfish_gpu",
+        "@googletest//:gtest",
     ],
 )
 

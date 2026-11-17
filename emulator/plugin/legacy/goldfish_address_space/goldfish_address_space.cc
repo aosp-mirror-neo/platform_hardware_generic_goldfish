@@ -1227,7 +1227,43 @@ class GoldfishAddressSpaceDevice::Bar1MappingTable {
                 bar_offset = candidate;
             }
         }
-        if (bar_offset >= bar1_size_ || mappings_.empty()) {
+        return FindMappingRangeLocked(bar_offset, /*size=*/0ULL);
+    }
+
+    bool IsOffsetRangeValid(uint64_t bar_offset, uint64_t size) const ABSL_LOCKS_EXCLUDED(mu_) {
+        absl::MutexLock lock(&mu_);
+        return FindMappingRangeLocked(bar_offset, size) != nullptr;
+    }
+
+    bool WriteAtOffset(uint64_t bar_offset, const void* src, size_t size) const
+            ABSL_LOCKS_EXCLUDED(mu_) {
+        if (src == nullptr && size > 0) {
+            return false;
+        }
+        absl::MutexLock lock(&mu_);
+        uint8_t* dst = FindMappingRangeLocked(bar_offset, static_cast<uint64_t>(size));
+        if (dst == nullptr) {
+            return false;
+        }
+        if (size > 0) {
+            std::memcpy(dst, src, size);
+        }
+        return true;
+    }
+
+  private:
+    struct Entry {
+        uint8_t* host_ptr = nullptr;
+        uint64_t size = 0;
+    };
+
+    // Resolves BAR 1-relative `bar_offset` directly (without any GPA subtraction
+    // heuristic, which would misinterpret top-down SharedSlots offsets that exceed
+    // `bar1_phys_base_`) and checks that `[bar_offset, bar_offset + size)` fits
+    // within a single live mapping without overflow.
+    uint8_t* FindMappingRangeLocked(uint64_t bar_offset, uint64_t size) const
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        if (bar_offset >= bar1_size_ || size > bar1_size_ - bar_offset || mappings_.empty()) {
             return nullptr;
         }
         auto it = mappings_.upper_bound(bar_offset);
@@ -1237,17 +1273,15 @@ class GoldfishAddressSpaceDevice::Bar1MappingTable {
         --it;
         const uint64_t start = it->first;
         const Entry& entry = it->second;
-        if (bar_offset - start >= entry.size) {
+        if (entry.host_ptr == nullptr || entry.size == 0ULL) {
             return nullptr;
         }
-        return entry.host_ptr + (bar_offset - start);
+        const uint64_t rel = bar_offset - start;
+        if (rel >= entry.size || size > entry.size - rel) {
+            return nullptr;
+        }
+        return entry.host_ptr + rel;
     }
-
-  private:
-    struct Entry {
-        uint8_t* host_ptr = nullptr;
-        uint64_t size = 0;
-    };
 
     const uint64_t bar1_size_;
     uint64_t bar1_phys_base_ ABSL_GUARDED_BY(mu_) = 0;
@@ -1351,11 +1385,19 @@ GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMem
                 return ok;
             },
             [table](uint64_t gpa) -> void* { return table->Resolve(gpa); });
+    gpu_.SetBar1AccessCallbacks(
+            [table](uint64_t bar_offset, uint64_t size) -> bool {
+                return table->IsOffsetRangeValid(bar_offset, size);
+            },
+            [table](uint64_t bar_offset, const void* src, size_t size) -> bool {
+                return table->WriteAtOffset(bar_offset, src, size);
+            });
 }
 
 GoldfishAddressSpaceDevice::~GoldfishAddressSpaceDevice() {
     user_memory_link_->device.store(nullptr, std::memory_order_release);
     gpu_.SetMemoryMappingCallbacks(nullptr, nullptr, nullptr);
+    gpu_.SetBar1AccessCallbacks(nullptr, nullptr);
     TeardownAllSubdevices();
 }
 

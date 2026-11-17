@@ -42,10 +42,13 @@ struct CameraDeviceBase : public CameraProtocolBase {
                      const CameraImageProviderStreamCaptureInfo* scis, const size_t scisSize);
     void stopCapturingImpl() const;
     ImageFormat getImageFormatFromAndroid(AndroidPixelFormat) const;
+    bool isRangeValid(std::string_view handleStr, size_t size) const;
+    int transferImage(std::string_view handleStr, const imaging::ImageRef& img) const;
+
+    virtual int imageSink(const CameraImageProviderStreamCaptureInfo& sci,
+                          const void* framebufferPtr, size_t framebufferSize);
 
   private:
-    int imageSink(const CameraImageProviderStreamCaptureInfo& sci, const void* framebufferPtr,
-                  const size_t framebuffer_size) const;
     static int imageSinkStatic(void* that, const CameraImageProviderStreamCaptureInfo* sci,
                                const void* framebufferPtr, const size_t framebuffer_size);
 

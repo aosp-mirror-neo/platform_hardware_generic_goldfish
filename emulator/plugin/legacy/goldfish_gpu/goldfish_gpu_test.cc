@@ -72,6 +72,7 @@ class GoldfishGpuTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        GetGoldfishGpu().SetBar1AccessCallbacks(nullptr, nullptr);
         GetGoldfishGpu().Stop();
         EXPECT_FALSE(renderer_->WasAnyAsgDestroyedAfterStop());
         EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
@@ -1828,6 +1829,49 @@ TEST_F(GoldfishGpuTest, UploadYuv420FrameConcurrentWithQuiesce) {
     EXPECT_EQ(ok_count.load() + refused.load(), kThreads * kPerThread);
     EXPECT_EQ(renderer_->YuvUpdates().size(), static_cast<size_t>(ok_count.load()));
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+TEST_F(GoldfishGpuTest, Bar1AccessCallbacksForwardAndResetCleanly) {
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(0, 4));
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    EXPECT_FALSE(GetGoldfishGpu().WriteBar1Mapping(0, payload, sizeof(payload)));
+
+    std::vector<uint8_t> backing(16, 0);
+    constexpr uint64_t kMappedOffset = 0x10000;
+    GetGoldfishGpu().SetBar1AccessCallbacks(
+            [&](uint64_t bar_offset, uint64_t size) {
+                return bar_offset >= kMappedOffset && size <= backing.size() &&
+                       (bar_offset - kMappedOffset) <= backing.size() - size;
+            },
+            [&](uint64_t bar_offset, const void* src, size_t size) {
+                if (bar_offset < kMappedOffset || size > backing.size() ||
+                    (bar_offset - kMappedOffset) > backing.size() - size) {
+                    return false;
+                }
+                if (size > 0) {
+                    std::memcpy(backing.data() + (bar_offset - kMappedOffset), src, size);
+                }
+                return true;
+            });
+
+    EXPECT_TRUE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_TRUE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset + 4, sizeof(payload)));
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset + 14, sizeof(payload)));
+    EXPECT_TRUE(GetGoldfishGpu().WriteBar1Mapping(kMappedOffset + 4, payload, sizeof(payload)));
+    EXPECT_EQ(backing[4], 1);
+    EXPECT_EQ(backing[5], 2);
+    EXPECT_EQ(backing[6], 3);
+    EXPECT_EQ(backing[7], 4);
+
+    // Partial callback registration must report HasBar1Access() == false.
+    GetGoldfishGpu().SetBar1AccessCallbacks([](uint64_t, uint64_t) { return true; }, nullptr);
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+
+    GetGoldfishGpu().SetBar1AccessCallbacks(nullptr, nullptr);
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset, 4));
+    EXPECT_FALSE(GetGoldfishGpu().WriteBar1Mapping(kMappedOffset, payload, sizeof(payload)));
 }
 
 }  // namespace
