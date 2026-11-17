@@ -14,7 +14,7 @@ streaming and user input data channel handling for Android instances.
 
 While the WebRTC engine previously operated as a standalone out-of-process proxy binary (`videobridge`), the Video Bridge has been integrated directly into QEMU / Android Emulator.
 
-1. **Streamlined Deployment:** Clients (WebRTC Java SDK, Python Gateway, etc.) connect directly to the emulator's native gRPC service (`RtcServiceV2` / `grpc.port`) without requiring a separate proxy process or secondary port management.
+1. **Streamlined Deployment:** Clients (Web SDK, Python Gateway, etc.) connect directly to the emulator's native gRPC service (`RtcServiceV2` / `grpc.port`) without requiring a separate proxy process or secondary port management.
 2. **Reduced Latency:** Frames and input events are routed directly within QEMU, avoiding inter-process IPC or gRPC proxy hops.
 3. **Flexible Architecture:** The core WebRTC C++ components (`Switchboard`, `Participant`, format pipelines, platform HW codecs) remain modular so they can be built into QEMU or used as standalone components where required.
 
