@@ -183,16 +183,6 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
                      CheckExists(paths.binary_directory / AddBinarySuffix("crashpad_handler"),
                                  "crashpad handler"));
     ASSIGN_OR_RETURN(paths.crashpad_handler_binary, MaybeCanonicalize(std::move(crashpad_handler)));
-    if (auto fishtank = CheckExists(
-                paths.launcher_directory / "fishtank" / AddBinarySuffix("fishtank"), "fishtank");
-        fishtank.ok()) {
-        if (auto sz = android::base::file::file_size(*fishtank); sz.ok() && sz->Bytes() > 0) {
-            paths.fishtank_binary = *fishtank;
-        } else {
-            VLOG(1) << "Ignoring empty or unreadable fishtank binary: " << *fishtank
-                    << "; the external fishtank UI will be unavailable.";
-        }
-    }
     if (auto device_hub = CheckExists(
                 paths.launcher_directory / kAndroidDeviceHubDirName / kAndroidDeviceHubBinaryName,
                 "android-device-hub");

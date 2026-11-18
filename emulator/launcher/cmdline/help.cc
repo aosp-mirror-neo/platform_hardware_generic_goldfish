@@ -1665,7 +1665,6 @@ static void help_vmodule(stralloc_t* out) {
 #define help_no_netsim_modem NULL         // NOLINT(readability-identifier-naming)
 #define help_netsim_stdout NULL           // NOLINT(readability-identifier-naming)
 #define help_netsim_startup_timeout NULL  // NOLINT(readability-identifier-naming)
-#define help_fishtank_stdout NULL         // NOLINT(readability-identifier-naming)
 #define help_verbose_grpc NULL            // NOLINT(readability-identifier-naming)
 #define help_strict_snapshot_load NULL    // NOLINT(readability-identifier-naming)
 #define help_V NULL                       // NOLINT(readability-identifier-naming)

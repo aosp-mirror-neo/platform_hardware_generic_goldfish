@@ -159,7 +159,6 @@ class LauncherTest : public testing::Test {
         emulator_paths.qemu_system_arm_binary = temp_dir / "bin" / "qemu-system-aarch64";
         emulator_paths.netsim_binary = temp_dir / "bin" / "netsimd";
         emulator_paths.crashpad_handler_binary = temp_dir / "bin" / "crashpad_handler";
-        emulator_paths.fishtank_binary = temp_dir / "fishtank" / "fishtank";
         emulator_paths.android_device_hub_binary =
                 temp_dir / "android-device-hub" / "android-device-hub";
         emulator_paths.advanced_features = temp_dir / "lib" / "advancedFeatures.ini";

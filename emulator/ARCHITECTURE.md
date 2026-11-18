@@ -28,7 +28,7 @@ The Goldfish emulator is a modular system built on top of QEMU. It extends QEMU 
 | **[Telnet](telnet/ARCHITECTURE.md)** | Legacy telnet console bridge implementation. | [Architecture](telnet/ARCHITECTURE.md) |
 | **[SDK](sdk/ARCHITECTURE.md)** | Local mock SDK environment for testing. | [Architecture](sdk/ARCHITECTURE.md) |
 | **[Tests](tests/ARCHITECTURE.md)** | Integration tests (Boot, CTS, dEQP). | [Architecture](tests/ARCHITECTURE.md) |
-| **[Tools](tools/ARCHITECTURE.md)** | Build-time utilities (Versioning, Packaging). | [Architecture](tools/ARCHITECTURE.md), [Fishtank Update Guide](tools/upload_fishtank/README.md) |
+| **[Tools](tools/ARCHITECTURE.md)** | Build-time utilities (Versioning, Packaging). | [Architecture](tools/ARCHITECTURE.md) |
 
 ## Build & Release
 

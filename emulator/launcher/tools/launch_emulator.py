@@ -99,7 +99,7 @@ if __name__ == "__main__":
         const="v1",
         default=None,
         choices=["v1", "v2"],
-        help="Use Android Device Hub as the UI instead of Fishtank. Optionally specify protocol ('v1' or 'v2', defaults to 'v1').",
+        help="Launch Android Device Hub from the Python harness. Optionally specify protocol ('v1' or 'v2', defaults to 'v1').",
     )
 
     args, extra_args = parser.parse_known_args()

@@ -15,16 +15,6 @@ filegroup(
     }),
 )
 
-filegroup(
-    name = "expected_contents_internal",
-    srcs = select({
-        "@platforms//os:linux": [
-            "testdata/release_zip_emulator_linux_internal_x64.txt",
-        ],
-        "//conditions:default": [],
-    }),
-)
-
 py_test(
     name = "release_zip_test",
     size = "medium",
@@ -51,10 +41,10 @@ py_test(
         "--release_zip_path",
         "$(rlocationpath //emulator:release_internal)",
         "--expected_path",
-        "$(rlocationpath :expected_contents_internal)",
+        "$(rlocationpath :expected_contents)",
     ],
     data = [
-        ":expected_contents_internal",
+        ":expected_contents",
         "//emulator:release_internal",
     ],
     main = "release_zip_test.py",

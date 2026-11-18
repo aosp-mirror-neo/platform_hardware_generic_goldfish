@@ -1,14 +1,12 @@
-load("@bazel_lib//lib:copy_file.bzl", "copy_file")
-load("@bazel_lib//lib:directory_path.bzl", "make_directory_path")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@bazel_skylib//rules:select_file.bzl", "select_file")
 load("@goldfish_build//rules:zip.bzl", "parallel_pkg_zip")
 load("@goldfish_build//rules/native:native_binaries.bzl", "stripped_binaries")
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:license_kind.bzl", "license_kind")
-load("@rules_pkg//pkg:mappings.bzl", "filter_directory", "pkg_attributes", "pkg_filegroup", "pkg_files")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_filegroup", "pkg_files")
 load(
     "//emulator/tools:notice.bzl",
     "generate_notice_file",
@@ -27,52 +25,12 @@ load(
 )
 load(
     "//emulator/tools:transitions.bzl",
-    "internal_release",
     "no_windows_export_all_symbols_binary",
 )
 
 package(
     default_applicable_licenses = [":license"],
     default_visibility = ["//visibility:public"],
-)
-
-bool_flag(
-    name = "internal_fishtank",
-    build_setting_default = False,
-)
-
-# Optional override path for the fishtank directory.
-# When specified, bypasses downloading and unzipping the prebuilt fishtank release.
-# Usage: --@goldfish//emulator:fishtank_path=/path/to/fishtank
-string_flag(
-    name = "fishtank_path",
-    build_setting_default = "",
-)
-
-config_setting(
-    name = "internal_fishtank_enabled",
-    flag_values = {":internal_fishtank": "True"},
-)
-
-config_setting(
-    name = "internal_fishtank_disabled",
-    flag_values = {":internal_fishtank": "False"},
-)
-
-selects.config_setting_group(
-    name = "use_linux_internal_fishtank",
-    match_all = [
-        ":internal_fishtank_enabled",
-        "@platforms//os:linux",
-    ],
-)
-
-selects.config_setting_group(
-    name = "use_linux_fishtank",
-    match_all = [
-        ":internal_fishtank_disabled",
-        "@platforms//os:linux",
-    ],
 )
 
 selects.config_setting_group(
@@ -552,108 +510,6 @@ pkg_files(
     prefix = "share/qemu",
 )
 
-# We have to exclude the fishtank and QtWebEngineProcess binaries as they have to be marked executable in a separate inclusion.
-filter_directory(
-    name = "fishtank_filtered_dir",
-    src = "//emulator/launcher:fishtank_unzip",
-    excludes = select({
-        "@platforms//os:windows": [
-            "fishtank/fishtank.exe",
-            "fishtank/lib64/qt/bin/QtWebEngineProcess.exe",
-        ],
-        ":use_linux_internal_fishtank": [
-            "fishtank/fishtank",
-        ],
-        "//conditions:default": [
-            "fishtank/fishtank",
-            "fishtank/lib64/qt/libexec/QtWebEngineProcess",
-        ],
-    }),
-    outdir_name = "fishtank",
-    strip_prefix = "fishtank",
-)
-
-pkg_files(
-    name = "fishtank_dir",
-    srcs = [":fishtank_filtered_dir"],
-)
-
-# We have to copy the fishtank binary first as the pkg_zip implementation doesn't like a symlink.
-make_directory_path(
-    name = "fishtank_binary_path",
-    directory = "//emulator/launcher:fishtank_unzip",
-    path = select({
-        "@platforms//os:windows": "fishtank/fishtank.exe",
-        "//conditions:default": "fishtank/fishtank",
-    }),
-)
-
-copy_file(
-    name = "fishtank_binary_copy",
-    src = ":fishtank_binary_path",
-    out = "fishtank_binary_copy_file",
-)
-
-pkg_files(
-    name = "fishtank_binary",
-    srcs = [":fishtank_binary_copy"],
-    attributes = pkg_attributes(mode = "0755"),
-    prefix = "fishtank",
-    renames = select({
-        "@platforms//os:windows": {
-            ":fishtank_binary_copy": "fishtank.exe",
-        },
-        "//conditions:default": {
-            ":fishtank_binary_copy": "fishtank",
-        },
-    }),
-)
-
-# We have to copy the QtWebEngineProcess binary first as the pkg_zip implementation doesn't like a symlink.
-make_directory_path(
-    name = "qtwebengine_binary_path",
-    directory = "//emulator/launcher:fishtank_unzip",
-    path = select({
-        "@platforms//os:windows": "fishtank/lib64/qt/bin/QtWebEngineProcess.exe",
-        "//conditions:default": "fishtank/lib64/qt/libexec/QtWebEngineProcess",
-    }),
-)
-
-copy_file(
-    name = "qtwebengine_binary_copy",
-    src = ":qtwebengine_binary_path",
-    out = "qtwebengine_binary_copy_file",
-)
-
-pkg_files(
-    name = "qtwebengine_binary",
-    srcs = [":qtwebengine_binary_copy"],
-    attributes = pkg_attributes(mode = "0755"),
-    prefix = select({
-        "@platforms//os:windows": "fishtank/lib64/qt/bin",
-        "//conditions:default": "fishtank/lib64/qt/libexec",
-    }),
-    renames = select({
-        "@platforms//os:windows": {
-            ":qtwebengine_binary_copy": "QtWebEngineProcess.exe",
-        },
-        "//conditions:default": {
-            ":qtwebengine_binary_copy": "QtWebEngineProcess",
-        },
-    }),
-)
-
-pkg_filegroup(
-    name = "fishtank",
-    srcs = [
-        ":fishtank_binary",
-        ":fishtank_dir",
-    ] + select({
-        ":use_linux_internal_fishtank": [],
-        "//conditions:default": [":qtwebengine_binary"],
-    }),
-)
-
 pkg_files(
     name = "android_device_hub_dir",
     srcs = ["//emulator/launcher:android-device-hub"],
@@ -736,17 +592,23 @@ parallel_pkg_zip(
         ":is_developer_build": 0,
         "//conditions:default": 6,
     }),
-    package_file_name = select({
-        ":internal_fishtank_enabled": "G3-sdk-repo-{platform}-{product_name}-{build_id}.zip",
-        "//conditions:default": "sdk-repo-{platform}-{product_name}-{build_id}.zip",
-    }),
+    package_file_name = "sdk-repo-{platform}-{product_name}-{build_id}.zip",
     package_variables = "//emulator/tools:aemu_version_info",
     tags = ["manual"],
 )
 
-internal_release(
+parallel_pkg_zip(
     name = "release_internal",
-    actual = ":release",
+    srcs = [
+        "emulator-dir",
+        ":security",
+    ],
+    compression_level = select({
+        ":is_developer_build": 0,
+        "//conditions:default": 6,
+    }),
+    package_file_name = "G3-sdk-repo-{platform}-{product_name}-{build_id}.zip",
+    package_variables = "//emulator/tools:aemu_version_info",
     tags = ["manual"],
 )
 
