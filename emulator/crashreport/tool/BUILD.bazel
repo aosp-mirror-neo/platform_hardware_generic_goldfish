@@ -79,7 +79,7 @@ py_binary(
         "ANDROID_EMU_CRASH_REPORTING_DATABASE": "/tmp/crash-report.db",
     },
     deps = [
-        "//emulator/tools:symbol_zipper",
         "@bazel_tools//tools/python/runfiles",
+        "@breakpad//symbol_tools:symbol_zipper",
     ],
 )

@@ -27,19 +27,9 @@ config_setting(
     values = {"features": "tsan"},
 )
 
-py_binary(
+alias(
     name = "symbol_zipper",
-    srcs = ["symbol_zipper.py"],
-)
-
-py_test(
-    name = "symbol_zipper_test",
-    size = "small",
-    srcs = ["symbol_zipper_test.py"],
-    data = ["symbol_zipper.py"],
-    deps = [
-        ":symbol_zipper",
-    ],
+    actual = "@breakpad//symbol_tools:symbol_zipper",
 )
 
 py_binary(
