@@ -474,6 +474,10 @@ static void goldfish_as_bar1_run_unlocked(void* opaque, void (*fn)(void*), void*
  * @param s Owning `GoldfishAddressSpacePciState` (caller must hold the BQL).
  */
 static void goldfish_as_unmap_all_subregions(GoldfishAddressSpacePciState* s) {
+    if (QTAILQ_EMPTY(&s->subregions)) {
+        return;
+    }
+    memory_region_transaction_begin();
     Bar1Subregion* node = NULL;
     Bar1Subregion* tmp = NULL;
     QTAILQ_FOREACH_SAFE(node, &s->subregions, next, tmp) {
@@ -481,6 +485,7 @@ static void goldfish_as_unmap_all_subregions(GoldfishAddressSpacePciState* s) {
         QTAILQ_REMOVE(&s->subregions, node, next);
         object_unref(OBJECT(node));
     }
+    memory_region_transaction_commit();
 }
 
 /**
@@ -589,9 +594,11 @@ static void goldfish_address_space_realize(PCIDevice* pci_dev, Error** errp) {
 static void goldfish_address_space_exit(PCIDevice* pci_dev) {
     GoldfishAddressSpacePciState* s = GOLDFISH_ADDRESS_SPACE_PCI(pci_dev);
     assert(s->core.destroy != NULL);
+    memory_region_transaction_begin();
     s->core.destroy(s->core.core);
     s->core.core = NULL;
     goldfish_as_unmap_all_subregions(s);
+    memory_region_transaction_commit();
 }
 
 /**
@@ -609,8 +616,10 @@ static void goldfish_address_space_reset_hold(Object* obj, ResetType type) {
     }
     GoldfishAddressSpacePciState* s = GOLDFISH_ADDRESS_SPACE_PCI(obj);
     assert(s->core.reset != NULL);
+    memory_region_transaction_begin();
     s->core.reset(s->core.core);
     goldfish_as_unmap_all_subregions(s);
+    memory_region_transaction_commit();
 }
 
 /**
@@ -637,7 +646,10 @@ static int goldfish_address_space_vmstate_get(QEMUFile* f, void* pv, size_t size
     (void)size;
     (void)field;
     GoldfishAddressSpacePciState* s = (GoldfishAddressSpacePciState*)pv;
-    return GoldfishAddressSpaceCoreLoad(s->core.core, f) ? 0 : -1;
+    memory_region_transaction_begin();
+    const bool ok = GoldfishAddressSpaceCoreLoad(s->core.core, f);
+    memory_region_transaction_commit();
+    return ok ? 0 : -1;
 }
 
 static const VMStateInfo goldfish_address_space_vmstate_info = {
