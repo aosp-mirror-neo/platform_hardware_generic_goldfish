@@ -1691,6 +1691,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("disk-iothread"))));
 
     EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
     EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("arm64-v8a"));
@@ -1714,6 +1716,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-mmio.ioeventfd=off"));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("disk-iothread"))));
 }
 
 TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
@@ -1753,6 +1757,13 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains("virtio-net-pci.ioeventfd=off")));
     EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+    EXPECT_THAT(launch_config->args, testing::Contains("iothread,id=disk-iothread"));
+    EXPECT_THAT(launch_config->args,
+                testing::Contains("virtio-blk-pci,addr=03.0,drive=system,iothread=disk-iothread"));
+    EXPECT_THAT(launch_config->args,
+                testing::Contains("virtio-blk-pci,addr=05.0,drive=userdata,write-cache=on,"
+                                  "iothread=disk-iothread"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci,addr=04.0,drive=cache"));
 
     EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
     EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("arm64-v8a"));
@@ -1777,6 +1788,13 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                 testing::Not(testing::Contains("virtio-net-pci.ioeventfd=off")));
     EXPECT_THAT(arm_launch_config->args,
                 testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("iothread,id=disk-iothread"));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Contains("virtio-blk-device,drive=system,iothread=disk-iothread"));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Contains("virtio-blk-device,drive=userdata,write-cache=on,"
+                                  "iothread=disk-iothread"));
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-device,drive=cache"));
 }
 
 TEST_F(LauncherTest, FiltersLegacyAndroidCpuModelsFromQemuPassthroughArgs) {

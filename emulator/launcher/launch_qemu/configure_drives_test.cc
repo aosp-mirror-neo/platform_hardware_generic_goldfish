@@ -15,13 +15,17 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
+#include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/hardware_config.h"
+#include "cpu_device.h"
+#include "device.h"
 #include "disk_drive.h"
 #include "fake_emulator.h"
 #include "goldfish/adb/adbkey.h"
@@ -53,6 +57,7 @@ class MockDeviceContainer {
     MOCK_METHOD(const Avd&, avd, (), (const));
     MOCK_METHOD(const AndroidOptions&, opts, (), (const));
 
+    MOCK_METHOD(void, addDiskIothread, ());
     MOCK_METHOD(void, addNullDrive, (std::string_view id, std::string_view pci_address));
     MOCK_METHOD(void, addRoDrive,
                 (std::string_view id, std::string_view pci_address, const fs::path& image_path));
@@ -65,6 +70,15 @@ class MockDeviceContainer {
     MOCK_METHOD(void, addWritableDirectoryDrive,
                 (std::string_view id, std::string_view pci_address, const fs::path& backing_image,
                  const fs::path& qcow2_image, const fs::path& src_directory));
+
+    void addDevice(std::unique_ptr<Device> device) {
+        const Device& d = *device;
+        if (typeid(d) == typeid(DiskIothreadDevice)) {
+            addDiskIothread();
+        } else {
+            ADD_FAILURE() << "Unknown device type for " << d.id();
+        }
+    }
 
     void addDevice(std::unique_ptr<PciDevice> disk) {
         const PciDevice& d = *disk;
@@ -108,6 +122,30 @@ class ConfigureDrivesTest : public ::testing::Test {
         system_image_paths_.vendor_image = system_dir_ / "vendor.img";
         system_image_paths_.encryption_key_image = system_dir_ / "encryption_key.img";
         system_image_paths_.data_dir = system_dir_ / "data";
+
+        InitTestCpuDevice();
+    }
+
+    void InitTestCpuDevice(CpuAccelerator accel = CpuAccelerator::CPU_ACCELERATOR_KVM,
+                           Avd::CpuArchitecture arch = Avd::CpuArchitecture::kX86) {
+        const auto initial_accel = GetCurrentCpuAccelerator();
+        absl::Cleanup cleanup = [initial_accel] {
+            CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kUnknown);
+            ResetCurrentCpuAccelerator(initial_accel);
+        };
+
+        HardwareConfig hw{};
+        hw.hw_cpu_ncore = 4;
+        FakeEmulator cpu_emu;
+        EXPECT_CALL(cpu_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(cpu_emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(36));
+        EXPECT_CALL(cpu_emu.mock_avd(), Arch()).WillRepeatedly(Return(arch));
+        CpuDevice::forceHostArch_TestOnly(arch);
+        SetCurrentCpuAcceleratorForTesting(
+                accel, AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY, "");
+
+        cpu_device_ = std::make_unique<CpuDevice>();
+        ASSERT_THAT(cpu_device_->initialize(cpu_emu.config()), IsOk());
     }
 
     void ConfigureMockAvd(MockAvd& mock_avd) {
@@ -147,6 +185,7 @@ class ConfigureDrivesTest : public ::testing::Test {
     fs::path system_dir_;
     HardwareConfig hw_;
     SystemImagePaths system_image_paths_;
+    std::unique_ptr<CpuDevice> cpu_device_;
 };
 
 }  // namespace
@@ -156,6 +195,7 @@ TEST_F(ConfigureDrivesTest, AddDrives) {
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -169,7 +209,7 @@ TEST_F(ConfigureDrivesTest, AddDrives) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesWritableSystem) {
@@ -178,6 +218,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesWritableSystem) {
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -195,7 +236,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesWritableSystem) {
             .Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesExistingUserdataWithMatchingSize) {
@@ -206,6 +247,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingUserdataWithMatchingSize) {
     CreateValidUserdataImg(userdata_path, 6_GiB);
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -218,7 +260,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingUserdataWithMatchingSize) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::exists(userdata_path));
 }
 
@@ -230,6 +272,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingOldUserdataWithMatchingSize) {
     CreateValidUserdataImg(userdata_path, 6_GiB);
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -242,7 +285,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingOldUserdataWithMatchingSize) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::exists(userdata_path));
 }
 
@@ -255,6 +298,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromDirectory) {
             .IgnoreError();
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -268,7 +312,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromDirectory) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
@@ -290,6 +334,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(30));
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -303,7 +348,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "app" / "preinstalled.apk"));
     EXPECT_THAT(base::file::read_whole_file(user_dir_ / "data" / "misc" / "adb" / "adb_keys",
                                             /*binary=*/false),
@@ -319,6 +364,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardCreatesEmuImageWhenMissing) {
     const fs::path sdcard_emu_path = user_dir_ / "sdcard.emu.img";
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", sdcard_emu_path,
                                                     user_dir_ / "sdcard.emu.img.qcow2"))
             .Times(1);
@@ -334,7 +380,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardCreatesEmuImageWhenMissing) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::is_file(sdcard_emu_path));
     EXPECT_EQ(std::filesystem::file_size(sdcard_emu_path), (64_MiB).Bytes());
     EXPECT_TRUE(::goldfish::fsimage::IsExFatFileImage(sdcard_emu_path));
@@ -350,6 +396,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardUsesExistingEmuImage) {
     std::filesystem::resize_file(sdcard_emu_path, 1024);
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", sdcard_emu_path,
                                                     user_dir_ / "sdcard.emu.img.qcow2"))
             .Times(1);
@@ -365,7 +412,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardUsesExistingEmuImage) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_EQ(std::filesystem::file_size(sdcard_emu_path), 1024U);
 }
 
@@ -378,6 +425,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardPrefersExistingSdcardImgOverEmuImage)
     base::file::touch(sdcard_path).IgnoreError();
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("sdcard", "08.0", sdcard_path, user_dir_ / "sdcard.img.qcow2"))
             .Times(1);
@@ -393,7 +441,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardPrefersExistingSdcardImgOverEmuImage)
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(user_dir_ / "sdcard.emu.img"));
 }
 
@@ -407,6 +455,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPath) {
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", external_sdcard_path,
                                                     user_dir_ / "sdcard.external.qcow2"))
             .Times(1);
@@ -422,7 +471,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPath) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesEmptySdCardOptionKeepsConfiguredPath) {
@@ -438,6 +487,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesEmptySdCardOptionKeepsConfiguredPath) {
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", external_sdcard_path,
                                                     user_dir_ / "sdcard.external.qcow2"))
             .Times(1);
@@ -453,7 +503,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesEmptySdCardOptionKeepsConfiguredPath) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPathMissingReturnsNotFound) {
@@ -463,7 +513,8 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPathMissingReturnsNotFound) {
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
-    EXPECT_THAT(addDrives(emu.config(), mock_container), StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(addDrives(emu.config(), *cpu_device_, mock_container),
+                StatusIs(absl::StatusCode::kNotFound));
 }
 
 TEST_F(ConfigureDrivesTest, UserdataIsNewOnFirstBoot) {
@@ -549,6 +600,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUsesQcow2OverlaysWithoutImgPlaceholders) {
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsFalse());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.img",
                                                     user_dir_ / "sdcard.img.qcow2"))
             .Times(1);
@@ -564,7 +616,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesUsesQcow2OverlaysWithoutImgPlaceholders) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(user_dir_ / "sdcard.emu.img"));
     EXPECT_FALSE(base::file::exists(user_dir_ / "data"));
 }
@@ -586,6 +638,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardAndCacheUseQcow2OverlaysWithoutImgPla
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(27));
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
                                                     user_dir_ / "sdcard.emu.img.qcow2"))
             .Times(1);
@@ -603,7 +656,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardAndCacheUseQcow2OverlaysWithoutImgPla
                                                     user_dir_ / "cache.img.qcow2"))
             .Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(user_dir_ / "sdcard.emu.img"));
     EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(user_dir_ / "sdcard.emu.img.qcow2"));
 }
@@ -618,6 +671,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmOrdersSystemLastAndOmitsMissingNul
 
     MockDeviceContainer mock_container;
     ::testing::InSequence seq;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableDirectoryDrive("userdata", "05.0", user_dir_ / "userdata.img",
                                           user_dir_ / "userdata.img.qcow2", user_dir_ / "data"))
@@ -627,7 +681,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmOrdersSystemLastAndOmitsMissingNul
             .Times(1);
     EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmApi28OrdersVendorBeforeEncryptAndKeepsNullCache) {
@@ -651,9 +705,9 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmApi28OrdersVendorBeforeEncryptAndK
 
     MockDeviceContainer mock_container;
     ::testing::InSequence seq;
-    EXPECT_CALL(mock_container,
-                addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
-                                    user_dir_ / "sdcard.emu.img.qcow2"))
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
+    EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
+                                                    user_dir_ / "sdcard.emu.img.qcow2"))
             .Times(1);
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container,
@@ -667,7 +721,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmApi28OrdersVendorBeforeEncryptAndK
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPathMissingIgnoresStaleExternalQcow2) {
@@ -683,7 +737,8 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardExternalPathMissingIgnoresStaleExtern
     ConfigureMockAvd(emu.mock_avd());
 
     MockDeviceContainer mock_container;
-    EXPECT_THAT(addDrives(emu.config(), mock_container), StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(addDrives(emu.config(), *cpu_device_, mock_container),
+                StatusIs(absl::StatusCode::kNotFound));
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmInitializesQcow2OnlyDrivesWithoutImgPlaceholders) {
@@ -713,7 +768,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmInitializesQcow2OnlyDrivesWithoutI
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(27));
 
     const auto disks = internal::getDiskConfigs(emu.config().avd(), emu.config().opts(),
-                                                emu.config().user_paths());
+                                                emu.config().user_paths(), *cpu_device_);
     ASSERT_THAT(disks, IsOk());
     ASSERT_EQ(disks->size(), 6U);
 
@@ -756,6 +811,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesReplacesInvalidQcow2OverlaysWhenImgMissing)
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsTrue());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
                                                     user_dir_ / "sdcard.emu.img.qcow2"))
             .Times(1);
@@ -771,7 +827,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesReplacesInvalidQcow2OverlaysWhenImgMissing)
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::is_file(user_dir_ / "sdcard.emu.img"));
 }
 
@@ -797,6 +853,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesZeroFilledUserdataPlaceholderAndPopu
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsTrue());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -810,7 +867,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesZeroFilledUserdataPlaceholderAndPopu
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(user_dir_ / "userdata.img"));
     EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "app" / "preinstalled.apk"));
     EXPECT_THAT(base::file::read_whole_file(user_dir_ / "data" / "misc" / "adb" / "adb_keys",
@@ -834,6 +891,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesSparseUserdataWithStaleQcow2InUnicod
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsTrue());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -846,7 +904,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesSparseUserdataWithStaleQcow2InUnicod
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(userdata_path));
     EXPECT_FALSE(base::file::exists(userdata_qcow2));
 }
@@ -861,6 +919,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesTruncatedUserdataImg) {
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsTrue());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -873,7 +932,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesTruncatedUserdataImg) {
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(userdata_path));
 }
 
@@ -891,6 +950,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesInvalidOldUserdataImgWithStaleQcow2)
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsTrue());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -904,7 +964,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesInvalidOldUserdataImgWithStaleQcow2)
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_FALSE(base::file::exists(old_userdata_path));
     EXPECT_FALSE(base::file::exists(old_userdata_qcow2));
 }
@@ -923,6 +983,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsValidOldUserdataAndDeletesInvalidUserd
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsFalse());
 
     MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
@@ -935,10 +996,27 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsValidOldUserdataAndDeletesInvalidUserd
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
 
-    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
     EXPECT_TRUE(base::file::exists(old_userdata_path));
     EXPECT_TRUE(base::file::exists(old_userdata_qcow2));
     EXPECT_FALSE(base::file::exists(user_dir_ / "userdata.img"));
+}
+
+TEST_F(ConfigureDrivesTest, DiskIothreadDeviceAddsObjectOnlyOnKvm) {
+    FakeEmulator emu;
+    ConfigureMockAvd(emu.mock_avd());
+
+    InitTestCpuDevice(CpuAccelerator::CPU_ACCELERATOR_KVM, Avd::CpuArchitecture::kX86);
+    EXPECT_THAT(DiskIothreadDevice(*cpu_device_).getQemuParameters(emu.config()),
+                ::testing::ElementsAre("-object", "iothread,id=disk-iothread"));
+
+    InitTestCpuDevice(CpuAccelerator::CPU_ACCELERATOR_WHPX, Avd::CpuArchitecture::kX86);
+    EXPECT_THAT(DiskIothreadDevice(*cpu_device_).getQemuParameters(emu.config()),
+                ::testing::IsEmpty());
+
+    InitTestCpuDevice(CpuAccelerator::CPU_ACCELERATOR_HVF, Avd::CpuArchitecture::kArm);
+    EXPECT_THAT(DiskIothreadDevice(*cpu_device_).getQemuParameters(emu.config()),
+                ::testing::IsEmpty());
 }
 
 }  // namespace android::goldfish

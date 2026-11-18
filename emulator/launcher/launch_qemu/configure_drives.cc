@@ -113,27 +113,28 @@ uint64_t getDataSize(const Avd& avd, const AndroidOptions& opts) {
 std::unique_ptr<PciDevice> MakeDrive(std::string id, std::string pci_address, const bool rw,
                                      fs::path backing_image, fs::path qcow_image,
                                      const uint64_t backing_image_create_size,
-                                     std::optional<fs::path> backing_image_create_src_dir) {
+                                     std::optional<fs::path> backing_image_create_src_dir,
+                                     const CpuDevice& cpu_device) {
     if (rw) {
         if (backing_image_create_size) {
             if (backing_image_create_src_dir) {
                 return std::make_unique<WritableDirectoryDrive>(
                         std::move(id), std::move(pci_address), std::move(backing_image),
                         std::move(qcow_image), *std::move(backing_image_create_src_dir),
-                        backing_image_create_size);
+                        backing_image_create_size, cpu_device);
             } else {
                 return std::make_unique<BlankWritableDrive>(
                         std::move(id), std::move(pci_address), std::move(backing_image),
-                        std::move(qcow_image), backing_image_create_size);
+                        std::move(qcow_image), backing_image_create_size, cpu_device);
             }
         } else {
             return std::make_unique<WritableImgDrive>(std::move(id), std::move(pci_address),
                                                       std::move(backing_image),
-                                                      std::move(qcow_image));
+                                                      std::move(qcow_image), cpu_device);
         }
     } else {
         return std::make_unique<RoDrive>(std::move(id), std::move(pci_address),
-                                         std::move(backing_image));
+                                         std::move(backing_image), cpu_device);
     }
 }
 
@@ -171,7 +172,8 @@ absl::StatusOr<SdCardConfig> GetSdCardConfig(const Avd& avd, const AndroidOption
 }  // namespace
 
 absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
-        const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths) {
+        const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths,
+        const CpuDevice& cpu_device) {
     const auto& sys_img_paths = avd.GetSystemImagePaths();
 
     RETURN_IF_ERROR(DeleteInvalidUserdataImgs(avd));
@@ -191,13 +193,14 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
     }
 
     std::vector<std::unique_ptr<PciDevice>> drives;
-    const auto add_drive = [&drives](std::string id, std::string pci_address, bool rw,
-                                     fs::path image_path, fs::path qcow_path,
-                                     uint64_t image_create_size = 0,
-                                     std::optional<fs::path> image_create_src_dir = std::nullopt) {
+    const auto add_drive = [&drives, &cpu_device](
+                                   std::string id, std::string pci_address, bool rw,
+                                   fs::path image_path, fs::path qcow_path,
+                                   uint64_t image_create_size = 0,
+                                   std::optional<fs::path> image_create_src_dir = std::nullopt) {
         drives.push_back(MakeDrive(std::move(id), std::move(pci_address), rw, std::move(image_path),
                                    std::move(qcow_path), image_create_size,
-                                   std::move(image_create_src_dir)));
+                                   std::move(image_create_src_dir), cpu_device));
     };
 
     const auto add_null_drive = [&drives](std::string id, std::string pci_address) {

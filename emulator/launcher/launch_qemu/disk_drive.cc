@@ -52,7 +52,22 @@ std::string getExt4MountPoint(std::string_view disk_id) {
     return disk_id == "userdata" ? "data" : std::string(disk_id);
 }
 
+// Offloads virtio-blk processing onto the dedicated `disk-iothread` AioContext
+// when kernel-level ioeventfd is active (KVM). Non-KVM accelerators disable
+// ioeventfd via `VirtioIoeventfdConfig`, and QEMU's `virtio-blk` requires
+// `ioeventfd=on` when `iothread` is set.
+std::string_view GetIothreadDeviceSuffix(const CpuDevice& cpu_device) {
+    if (ShouldUseDiskIothread(cpu_device)) {
+        return ",iothread=disk-iothread";
+    }
+    return {};
+}
+
 }  // namespace
+
+bool ShouldUseDiskIothread(const CpuDevice& cpu_device) {
+    return cpu_device.accelerator() == "kvm";
+}
 
 std::vector<std::string> NullDrive::getQemuParameters(const EmulatorConfig& emulator) const {
     const Avd& avd = emulator.avd();
@@ -75,19 +90,21 @@ absl::Status RoDrive::initialize(const EmulatorConfig& emulator) {
 std::vector<std::string> RoDrive::getQemuParameters(const EmulatorConfig& emulator) const {
     const Avd& avd = emulator.avd();
     return {
-        "-device", getDeviceParam(avd, id(), addr()), "-blockdev",
+        "-device",
+        absl::StrCat(getDeviceParam(avd, id(), addr()), GetIothreadDeviceSuffix(cpu_device_)),
+        "-blockdev",
         absl::StrCat("driver=raw,node-name=", id(), ",read-only=on,file.driver=file,file.filename=",
                      EscapeQemuOptionValue(mImagePath.string()), ",file.locking=off")};
 }
 
 std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emulator) const {
-    return {
-        "-device", absl::StrCat(getDeviceParam(emulator.avd(), id(), addr()), ",write-cache=on"),
-        "-blockdev",
-        absl::StrCat(
-                "driver=qcow2,node-name=", id(),
-                ",file.driver=file,file.filename=", EscapeQemuOptionValue(qcow2_image_.string()),
-                ",overlap-check=none,cache.direct=off,cache.no-flush=on")};
+    return {"-device",
+            absl::StrCat(getDeviceParam(emulator.avd(), id(), addr()), ",write-cache=on",
+                         GetIothreadDeviceSuffix(cpu_device_)),
+            "-blockdev",
+            absl::StrCat("driver=qcow2,node-name=", id(), ",file.driver=file,file.filename=",
+                         EscapeQemuOptionValue(qcow2_image_.string()),
+                         ",overlap-check=none,cache.direct=off,cache.no-flush=on")};
 }
 
 absl::Status Qcow2Drive::MakeQcow2(const bool wipe) const {

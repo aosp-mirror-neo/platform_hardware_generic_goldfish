@@ -123,9 +123,6 @@ absl::Status LaunchQemu::addDevices() {
 
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-nodefaults",
-        // our iothread
-        "-object",
-        "iothread,id=disk-iothread",
     });
     if (o.strict_snapshot_load) {
         // A bad snapshot load might trigger a guest shutdown that is hidden by auto-rebooting.
@@ -143,7 +140,7 @@ absl::Status LaunchQemu::addDevices() {
     addDevice<HugePageDevice>();
     addDevice<KernelDevice>(cpu_device);
 
-    RETURN_IF_ERROR(addDrives(config_, *this));
+    RETURN_IF_ERROR(addDrives(config_, cpu_device, *this));
 
     addDevice<AudioDevice>("09.0");
 
