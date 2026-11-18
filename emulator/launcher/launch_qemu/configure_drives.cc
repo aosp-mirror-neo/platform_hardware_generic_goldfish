@@ -15,6 +15,7 @@
 #include "configure_drives.h"
 
 #include <algorithm>
+#include <array>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -22,6 +23,7 @@
 
 #include "android/status/status_macros.h"
 #include "goldfish/fsimage/exfat.h"
+#include "goldfish/fsimage/ext4.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "user_data_drive.h"
 
@@ -41,9 +43,48 @@ bool hasImgOrValidQcow2(const fs::path& img_path) {
            ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
 }
 
+bool IsInvalidUserdataImg(const fs::path& userdata_img) {
+    return base::file::is_file(userdata_img) && !::goldfish::fsimage::IsExt4FileImage(userdata_img);
+}
+
+bool HasValidUserdataImgOrQcow2(const fs::path& userdata_img) {
+    if (base::file::is_file(userdata_img)) {
+        return ::goldfish::fsimage::IsExt4FileImage(userdata_img);
+    }
+    return ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(userdata_img));
+}
+
+absl::Status DeleteInvalidUserdataImg(const fs::path& userdata_path) {
+    if (!IsInvalidUserdataImg(userdata_path)) {
+        return absl::OkStatus();
+    }
+
+    LOG(WARNING) << "Deleting invalid userdata image '" << userdata_path.string()
+                 << "' (missing ext4 superblock magic 0xef53 at offset 0x438).";
+    if (const absl::Status status = base::file::rm(userdata_path); !status.ok()) {
+        return absl::InternalError(absl::StrCat(
+                "Failed to delete invalid userdata image '", userdata_path.string(),
+                "' (missing ext4 superblock magic 0xef53 at offset 0x438): ", status.message(),
+                ". Check file permissions or remove the file manually."));
+    }
+    base::file::rm(to_qcow2(userdata_path)).IgnoreError();
+    return absl::OkStatus();
+}
+
+absl::Status DeleteInvalidUserdataImgs(const Avd& avd) {
+    constexpr std::array<Avd::ImageType, 2> kUserdataImageTypes = {
+        Avd::ImageType::USERDATA_OLD,
+        Avd::ImageType::USERDATA,
+    };
+    for (const Avd::ImageType image_type : kUserdataImageTypes) {
+        RETURN_IF_ERROR(DeleteInvalidUserdataImg(getWritableImgPath(avd, image_type)));
+    }
+    return absl::OkStatus();
+}
+
 fs::path getUserdataImgPath(const Avd& avd) {
     fs::path path = getWritableImgPath(avd, Avd::ImageType::USERDATA_OLD);
-    if (!hasImgOrValidQcow2(path)) {
+    if (!HasValidUserdataImgOrQcow2(path)) {
         path = getWritableImgPath(avd, Avd::ImageType::USERDATA);
     }
     return path;
@@ -133,10 +174,12 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
         const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths) {
     const auto& sys_img_paths = avd.GetSystemImagePaths();
 
+    RETURN_IF_ERROR(DeleteInvalidUserdataImgs(avd));
+
     const auto userdata_path = getUserdataImgPath(avd);
     uint64_t userdata_create_size = 0;
     std::optional<fs::path> userdata_src_dir;
-    if (!hasImgOrValidQcow2(userdata_path)) {
+    if (!HasValidUserdataImgOrQcow2(userdata_path)) {
         ASSIGN_OR_RETURN(userdata_src_dir,
                          prepareUserdataSrcDir(avd, sys_img_paths.data_dir, user_paths));
         userdata_create_size = getDataSize(avd, opts);
@@ -265,8 +308,12 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
 namespace android::goldfish {
 
 bool IsUserdataNew(const Avd& avd) {
-    return !::goldfish::fsimage::IsValidQcow2Image(
-            internal::to_qcow2(internal::getUserdataImgPath(avd)));
+    const fs::path userdata_path = internal::getUserdataImgPath(avd);
+    if (internal::IsInvalidUserdataImg(userdata_path)) {
+        return true;
+    }
+
+    return !::goldfish::fsimage::IsValidQcow2Image(internal::to_qcow2(userdata_path));
 }
 
 }  // namespace android::goldfish
