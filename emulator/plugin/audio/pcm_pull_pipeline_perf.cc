@@ -153,6 +153,16 @@ void BmMixIntoMonoS16ToMono(benchmark::State& state) {
                                          .format = GuestPcmFormat::kS16});
 }
 
+void BmMixIntoStereoS16ToMono(benchmark::State& state) {
+    RunMixIntoBenchmark(state,
+                        AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
+                                          .channels = kStereoChannels,
+                                          .format = SampleFormat::kS16},
+                        GuestAudioConfig{.sample_rate_hz = kSampleRate48Khz,
+                                         .channels = kMonoChannels,
+                                         .format = GuestPcmFormat::kS16});
+}
+
 void BmMixIntoStereoS32ToStereo(benchmark::State& state) {
     RunMixIntoBenchmark(state,
                         AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
@@ -198,6 +208,7 @@ void BmPullMonoS16ToStereoS16(benchmark::State& state) {
 BENCHMARK(BmMixIntoMonoS16ToStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoStereoS16ToStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoMonoS16ToMono)->Arg(kTenMsFramesAt48Khz);
+BENCHMARK(BmMixIntoStereoS16ToMono)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoStereoS32ToStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoResample44k1To48kStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmPullMonoS16ToStereoS16)->Arg(kTenMsFramesAt48Khz);

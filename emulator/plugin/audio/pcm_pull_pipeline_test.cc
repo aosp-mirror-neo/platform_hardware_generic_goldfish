@@ -707,6 +707,133 @@ TEST(PcmPullPipelineTest, MixIntoStepsAcrossMultipleScratchChunks) {
     }
 }
 
+TEST(PcmPullPipelineTest, DeinterleavesStereoAndMultiChannelAcrossOddFramesAndUnderruns) {
+    // 1. Stereo S16 -> Stereo F32 across > 512 frames with odd tail and final-chunk underrun.
+    {
+        constexpr size_t kTotalFrames = 1043;
+        constexpr size_t kAvailableFrames = 1037;
+        PcmPullPipeline stereo_pipeline(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = SampleFormat::kS16},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = GuestPcmFormat::kF32});
+
+        std::vector<float> out(kTotalFrames * 2U, 99.0F);
+        size_t cursor = 0;
+        stereo_pipeline.Pull(kTotalFrames, out.data(),
+                             [&cursor](void* dst, size_t max_frames) -> size_t {
+                                 if (cursor >= kAvailableFrames) {
+                                     return 0;
+                                 }
+                                 const size_t got = std::min(max_frames, kAvailableFrames - cursor);
+                                 auto* samples = static_cast<int16_t*>(dst);
+                                 for (size_t i = 0; i < got; ++i) {
+                                     const auto base = static_cast<int16_t>((cursor + i) % 512U);
+                                     samples[2 * i] = base;
+                                     samples[2 * i + 1] = static_cast<int16_t>(-base);
+                                 }
+                                 cursor += got;
+                                 return got;
+                             });
+
+        for (size_t frame = 0; frame < kTotalFrames; ++frame) {
+            const float expected =
+                    frame < kAvailableFrames ? static_cast<float>(frame % 512U) / 32768.0F : 0.0F;
+            EXPECT_FLOAT_EQ(out[2 * frame], expected) << "at frame " << frame;
+            EXPECT_FLOAT_EQ(out[2 * frame + 1], -expected) << "at frame " << frame;
+        }
+    }
+
+    // 2. 3-channel F32 -> 3-channel F32 with odd frame count (multi-channel deinterleave).
+    {
+        constexpr size_t kFrames = 19;
+        PcmPullPipeline tri_pipeline(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 3, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 3, .format = GuestPcmFormat::kF32});
+
+        std::vector<float> out(kFrames * 3U, 0.0F);
+        tri_pipeline.Pull(kFrames, out.data(), [](void* dst, size_t max_frames) -> size_t {
+            auto* samples = static_cast<float*>(dst);
+            for (size_t frame = 0; frame < max_frames; ++frame) {
+                const float base = static_cast<float>(frame + 1U) * 0.01F;
+                samples[3 * frame] = base;
+                samples[3 * frame + 1] = -base;
+                samples[3 * frame + 2] = base * 2.0F;
+            }
+            return max_frames;
+        });
+
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            const float base = static_cast<float>(frame + 1U) * 0.01F;
+            EXPECT_FLOAT_EQ(out[3 * frame], base) << "at frame " << frame;
+            EXPECT_FLOAT_EQ(out[3 * frame + 1], -base) << "at frame " << frame;
+            EXPECT_FLOAT_EQ(out[3 * frame + 2], base * 2.0F) << "at frame " << frame;
+        }
+    }
+}
+
+TEST(PcmPullPipelineTest, DownmixesStereoAndAsymmetricMultiChannelAcrossOddFrames) {
+    // 1. Stereo S16 -> Mono F32 across odd frame count (SIMD vector + scalar tail).
+    {
+        constexpr size_t kFrames = 23;
+        PcmPullPipeline stereo_to_mono(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 2, .format = SampleFormat::kS16},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 1, .format = GuestPcmFormat::kF32});
+
+        std::vector<float> out(kFrames, 99.0F);
+        stereo_to_mono.Pull(kFrames, out.data(), [](void* dst, size_t max_frames) -> size_t {
+            auto* samples = static_cast<int16_t*>(dst);
+            for (size_t frame = 0; frame < max_frames; ++frame) {
+                samples[2 * frame] = static_cast<int16_t>(frame * 256U);
+                samples[2 * frame + 1] = static_cast<int16_t>(frame * 512U);
+            }
+            return max_frames;
+        });
+
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            const float left = static_cast<float>(frame * 256U) / 32768.0F;
+            const float right = static_cast<float>(frame * 512U) / 32768.0F;
+            EXPECT_FLOAT_EQ(out[frame], (left + right) * 0.5F) << "at frame " << frame;
+        }
+    }
+
+    // 2. 5-channel F32 -> 3-channel F32 modular downmix with asymmetric contributor counts:
+    //    dst_ch0 = (src_ch0 + src_ch3) / 2, dst_ch1 = (src_ch1 + src_ch4) / 2, dst_ch2 = src_ch2.
+    {
+        constexpr size_t kFrames = 17;
+        PcmPullPipeline five_to_three(
+                AudioStreamConfig{
+                    .sample_rate_hz = 48000, .channels = 5, .format = SampleFormat::kF32},
+                GuestAudioConfig{
+                    .sample_rate_hz = 48000, .channels = 3, .format = GuestPcmFormat::kF32});
+
+        std::vector<float> out(kFrames * 3U, 0.0F);
+        five_to_three.Pull(kFrames, out.data(), [](void* dst, size_t max_frames) -> size_t {
+            auto* samples = static_cast<float*>(dst);
+            for (size_t frame = 0; frame < max_frames; ++frame) {
+                const float scale = (frame % 2U == 0U) ? 1.0F : -1.0F;
+                samples[5 * frame] = 0.1F * scale;
+                samples[5 * frame + 1] = 0.2F * scale;
+                samples[5 * frame + 2] = 0.3F * scale;
+                samples[5 * frame + 3] = 0.5F * scale;
+                samples[5 * frame + 4] = 0.6F * scale;
+            }
+            return max_frames;
+        });
+
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+            const float scale = (frame % 2U == 0U) ? 1.0F : -1.0F;
+            EXPECT_NEAR(out[3 * frame], 0.3F * scale, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(out[3 * frame + 1], 0.4F * scale, 1e-6F) << "at frame " << frame;
+            EXPECT_NEAR(out[3 * frame + 2], 0.3F * scale, 1e-6F) << "at frame " << frame;
+        }
+    }
+}
+
 TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAllFormatsAndEndians) {
     const std::vector<float> samples = {
         -2.5F,

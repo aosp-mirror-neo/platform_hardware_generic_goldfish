@@ -65,6 +65,93 @@ void DecodeInterleavedToFloat(SampleFormat format, const uint8_t* src, size_t sa
     }
 }
 
+void DeinterleaveStereo(size_t frames, const float* __restrict src, float* __restrict left,
+                        float* __restrict right) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+        left[frame] = src[2 * frame];
+        right[frame] = src[2 * frame + 1];
+    }
+}
+
+void DeinterleaveMultiChannel(size_t frames, uint32_t channels, const float* __restrict src,
+                              const std::array<float*, kMaxAudioChannels>& dst_planes) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            dst_planes[ch][frame] = *src++;
+        }
+    }
+}
+
+void DeinterleaveToPlanes(size_t frames, uint32_t channels, const float* __restrict src,
+                          const std::array<float*, kMaxAudioChannels>& dst_planes) {
+    switch (channels) {
+    case 2U:
+        DeinterleaveStereo(frames, src, dst_planes[0], dst_planes[1]);
+        return;
+    default:
+        DeinterleaveMultiChannel(frames, channels, src, dst_planes);
+        return;
+    }
+}
+
+void DownmixStereoToMono(size_t frames, const float* __restrict src, float* __restrict mono_dst) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+        mono_dst[frame] = (src[2 * frame] + src[2 * frame + 1]) * 0.5F;
+    }
+}
+
+void DownmixMultiChannelToMono(size_t frames, uint32_t src_channels, const float* __restrict src,
+                               float* __restrict mono_dst) {
+    const float inv_channels = 1.0F / static_cast<float>(src_channels);
+    for (size_t frame = 0; frame < frames; ++frame) {
+        float sum = 0.0F;
+        for (uint32_t ch = 0; ch < src_channels; ++ch) {
+            sum += *src++;
+        }
+        mono_dst[frame] = sum * inv_channels;
+    }
+}
+
+void DownmixToMonoPlane(size_t frames, uint32_t src_channels, const float* __restrict src,
+                        float* __restrict mono_dst) {
+    switch (src_channels) {
+    case 2U:
+        DownmixStereoToMono(frames, src, mono_dst);
+        return;
+    default:
+        DownmixMultiChannelToMono(frames, src_channels, src, mono_dst);
+        return;
+    }
+}
+
+float SumStridedChannels(const float* frame_src, uint32_t start_ch, uint32_t src_channels,
+                         uint32_t stride) {
+    float sum = 0.0F;
+    for (uint32_t src_ch = start_ch; src_ch < src_channels; src_ch += stride) {
+        sum += frame_src[src_ch];
+    }
+    return sum;
+}
+
+void DownmixModularToPlanes(size_t frames, uint32_t src_channels, uint32_t mid_channels,
+                            const float* __restrict src,
+                            const std::array<float*, kMaxAudioChannels>& dst_planes) {
+    DCHECK_LT(mid_channels, src_channels);
+    std::array<float, kMaxAudioChannels> inv_contributors{};
+    for (uint32_t ch = 0; ch < mid_channels; ++ch) {
+        const uint32_t count = ((src_channels - 1U - ch) / mid_channels) + 1U;
+        inv_contributors[ch] = 1.0F / static_cast<float>(count);
+    }
+
+    for (size_t frame = 0; frame < frames; ++frame) {
+        const float* frame_src = src + frame * src_channels;
+        for (uint32_t ch = 0; ch < mid_channels; ++ch) {
+            const float sum = SumStridedChannels(frame_src, ch, src_channels, mid_channels);
+            dst_planes[ch][frame] = sum * inv_contributors[ch];
+        }
+    }
+}
+
 void MixMonoStep(size_t step_frames, const float* __restrict mono_src, float gain,
                  float* __restrict out) {
     for (size_t frame = 0; frame < step_frames; ++frame) {
@@ -307,49 +394,33 @@ void PcmPullPipeline::PullSourceDecodedPlanar(size_t frames, const PullSourceFn&
                           (frames - got) * src_bpf);
     }
 
+    if (src_channels == 1U) {
+        DCHECK_EQ(mid_channels_, 1U);
+        DecodeInterleavedToFloat(source_config_.format, source_scratch_.data(), frames,
+                                 planar_mid[0].data());
+        return;
+    }
+
     const size_t total_samples = frames * static_cast<size_t>(src_channels);
     DecodeInterleavedToFloat(source_config_.format, source_scratch_.data(), total_samples,
                              source_float_interleaved_.data());
 
-    if (mid_channels_ == src_channels) {
-        for (size_t i = 0; i < frames; ++i) {
-            for (uint32_t ch = 0; ch < mid_channels_; ++ch) {
-                planar_mid[ch][i] = source_float_interleaved_[i * src_channels + ch];
-            }
-        }
+    if (mid_channels_ == 1U) {
+        DownmixToMonoPlane(frames, src_channels, source_float_interleaved_.data(),
+                           planar_mid[0].data());
         return;
     }
 
-    if (mid_channels_ == 1) {
-        const float inv_channels = 1.0F / static_cast<float>(src_channels);
-        for (size_t i = 0; i < frames; ++i) {
-            float sum = 0.0F;
-            for (uint32_t ch = 0; ch < src_channels; ++ch) {
-                sum += source_float_interleaved_[i * src_channels + ch];
-            }
-            planar_mid[0][i] = sum * inv_channels;
-        }
-        return;
-    }
-
-    std::array<float, kMaxAudioChannels> inv_contributors{};
+    std::array<float*, kMaxAudioChannels> dst_planes{};
     for (uint32_t ch = 0; ch < mid_channels_; ++ch) {
-        uint32_t count = 0;
-        for (uint32_t src_ch = ch; src_ch < src_channels; src_ch += mid_channels_) {
-            ++count;
-        }
-        inv_contributors[ch] = count > 0 ? (1.0F / static_cast<float>(count)) : 0.0F;
+        dst_planes[ch] = planar_mid[ch].data();
     }
-
-    for (size_t i = 0; i < frames; ++i) {
-        for (uint32_t ch = 0; ch < mid_channels_; ++ch) {
-            float sum = 0.0F;
-            for (uint32_t src_ch = ch; src_ch < src_channels; src_ch += mid_channels_) {
-                sum += source_float_interleaved_[i * src_channels + src_ch];
-            }
-            planar_mid[ch][i] = sum * inv_contributors[ch];
-        }
+    if (mid_channels_ == src_channels) {
+        DeinterleaveToPlanes(frames, src_channels, source_float_interleaved_.data(), dst_planes);
+        return;
     }
+    DownmixModularToPlanes(frames, src_channels, mid_channels_, source_float_interleaved_.data(),
+                           dst_planes);
 }
 
 }  // namespace goldfish::audio
