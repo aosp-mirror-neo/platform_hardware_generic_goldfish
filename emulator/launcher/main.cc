@@ -444,10 +444,20 @@ MainResult RunMain(int argc, char** argv) {
                   << "launched_by_android_cli=" << android::goldfish::IsAndroidCliDefined();
     }
 
-    if (android::goldfish::ShouldLaunchFishtank(opts) && !emulator_paths->HasFishtank()) {
-        LOG(ERROR) << "Fishtank (UI) is not available in the AOSP build. "
-                      "Please use the '-no-window' flag to run in headless mode.";
-        return {.exit_code = 1};
+    if (android::goldfish::ShouldLaunchDeviceHub(opts)) {
+        if (opts.no_grpc) {
+            LOG(ERROR) << "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
+                          "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
+                          "'-no-window' to run in headless mode.";
+            return {.exit_code = 1};
+        }
+        if (!emulator_paths->HasAndroidDeviceHub()) {
+            LOG(ERROR) << "Android Device Hub UI binary is missing under '"
+                       << (emulator_paths->launcher_directory / "android-device-hub").string()
+                       << "'. Reinstall the Android Emulator package, or pass '-no-window' to run "
+                          "in headless mode.";
+            return {.exit_code = 1};
+        }
     }
 
     const auto session_id = ::goldfish::metrics::Uuid::Generate();

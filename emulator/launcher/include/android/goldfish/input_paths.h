@@ -43,9 +43,11 @@ struct EmulatorPaths {
     fs::path netsim_binary;
     fs::path crashpad_handler_binary;
     fs::path fishtank_binary;
+    fs::path android_device_hub_binary;
 
     bool HasNetsim() const { return !netsim_binary.empty(); }
     bool HasFishtank() const { return !fishtank_binary.empty(); }
+    bool HasAndroidDeviceHub() const { return !android_device_hub_binary.empty(); }
 };
 
 struct UserPaths {

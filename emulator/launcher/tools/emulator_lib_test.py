@@ -144,6 +144,25 @@ class EmulatorLocatorTest(unittest.TestCase):
         )
 
     @patch("platform.system", return_value="Linux")
+    @patch("os.access", return_value=True)
+    @patch.object(Path, "is_file", return_value=True)
+    @patch.object(Path, "is_dir", return_value=False)
+    @patch.object(Path, "exists", return_value=True)
+    def test_locate_device_hub_use_zip_uses_extracted_launcher_dir(
+        self, mock_exists, mock_is_dir, mock_is_file, mock_access, mock_system
+    ):
+        zip_locator = EmulatorLocator(
+            "x86_64", True, "/tmp", None, android_device_hub=True
+        )
+        zip_locator.goldfish_exec = Path("/tmp/goldfish/emulator/emulator")
+        zip_locator._locate_device_hub()
+        self.mock_runfiles.Rlocation.assert_not_called()
+        self.assertEqual(
+            zip_locator.device_hub_exec,
+            Path("/tmp/goldfish/emulator/android-device-hub/android-device-hub"),
+        )
+
+    @patch("platform.system", return_value="Linux")
     def test_locate_device_hub_not_in_runfiles(self, mock_system):
         self.mock_runfiles.Rlocation.return_value = None
         with self.assertRaises(FileNotFoundError) as ctx:
@@ -385,9 +404,13 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
                 "--emulator",
                 "--protocol",
                 "v1",
-                "-s",
-                "emulator-12344",
+                "--emulator-serial-port",
+                "12344",
             ],
+        )
+        self.assertEqual(
+            mock_subprocess.call_args.kwargs["env"]["AEMU_EXTENDED_CONTROLS"],
+            "1",
         )
         self.assertIsNotNone(runner.device_hub)
 
@@ -421,8 +444,8 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
                 "--emulator",
                 "--protocol",
                 "v2",
-                "-s",
-                "emulator-12344",
+                "--emulator-serial-port",
+                "12344",
             ],
         )
         self.assertIsNotNone(runner.device_hub)

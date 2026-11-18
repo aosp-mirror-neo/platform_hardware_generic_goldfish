@@ -54,6 +54,7 @@
 #include "goldfish/async/signal_handlers.h"
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/file_atomic.h"
 #include "goldfish/file/file_lock.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -159,12 +160,15 @@ class LauncherTest : public testing::Test {
         emulator_paths.netsim_binary = temp_dir / "bin" / "netsimd";
         emulator_paths.crashpad_handler_binary = temp_dir / "bin" / "crashpad_handler";
         emulator_paths.fishtank_binary = temp_dir / "fishtank" / "fishtank";
+        emulator_paths.android_device_hub_binary =
+                temp_dir / "android-device-hub" / "android-device-hub";
         emulator_paths.advanced_features = temp_dir / "lib" / "advancedFeatures.ini";
 
         user_paths.user_directory = temp_dir / "user";
         user_paths.avd_directory = temp_dir / "avd";
         user_paths.sdk_directory = temp_dir / "sdk";
         user_paths.discovery_directory = temp_dir / "discovery";
+        fs::create_directories(user_paths.discovery_directory);
 
         std::memset(&opts, 0, sizeof(opts));
         opts.no_window = true;
@@ -251,6 +255,7 @@ class LauncherTest : public testing::Test {
             .gpu_selection = std::move(gpu_selection),
             .metrics_writer_config = metrics_writer_config,
             .qemu_shutdown_timeout = qemu_shutdown_timeout,
+            .device_hub_discovery_timeout = device_hub_discovery_timeout,
         });
     }
 
@@ -349,6 +354,15 @@ class LauncherTest : public testing::Test {
 #endif
     }
 
+    void WriteDiscoveryFile(int pid) {
+        const fs::path discovery_dir = temp_dir / "discovery";
+        fs::create_directories(discovery_dir);
+        const fs::path discovery_path = discovery_dir / absl::StrCat("pid_", pid, ".ini");
+        android::base::file::rm(discovery_path).IgnoreError();
+        EXPECT_OK(android::base::file::CreatePrivateFileExclusive(discovery_path,
+                                                                  absl::StrCat("pid=", pid, "\n")));
+    }
+
     void ExpectEmulatorLaunch(
             absl::Notification& launched,
             ::goldfish::async::ProcessLauncher::ExitCallback& exit_cb_out,
@@ -368,6 +382,9 @@ class LauncherTest : public testing::Test {
                     EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(1234));
                     if (process_out) {
                         *process_out = process.get();
+                    }
+                    if (create_discovery_on_launch) {
+                        WriteDiscoveryFile(1234);
                     }
                     launched.Notify();
                     return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
@@ -414,6 +431,8 @@ class LauncherTest : public testing::Test {
     HardwareConfig hw;
     ::goldfish::metrics::MetricsWriterConfig metrics_writer_config;
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
+    absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
+    bool create_discovery_on_launch = true;
     std::unique_ptr<::goldfish::async::LibuvEventLoop> event_loop;
     std::unique_ptr<MockProcessLauncher> owned_launcher;
     MockProcessLauncher* mock_launcher;
@@ -519,56 +538,123 @@ TEST_F(LauncherTest, ForwardsSignalToEmulator) {
     trigger.join();
 }
 
-TEST_F(LauncherTest, LaunchesFishtankWhenWindowIsEnabled) {
+TEST_F(LauncherTest, LaunchesDeviceHubWhenWindowIsEnabledAndStopsEmulatorOnWindowClose) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
 
-    absl::Notification fishtank_launched;
-    ::goldfish::async::ProcessLauncher::ExitCallback fishtank_exit_cb;
+    absl::Notification device_hub_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    EXPECT_CALL(
+            *mock_launcher,
+            Launch(testing::AllOf(
+                           testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                          emulator_paths.android_device_hub_binary),
+                           testing::Field(&::goldfish::async::LaunchConfig::args,
+                                          testing::ElementsAre("--emulator", "--protocol", "v1",
+                                                               "--emulator-serial-port", "5554")),
+                           testing::Field(&::goldfish::async::LaunchConfig::environment,
+                                          testing::Contains(
+                                                  testing::Pair("AEMU_EXTENDED_CONTROLS", "1")))),
+                   _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                device_hub_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                MockManagedProcess* process_ptr = process.get();
+                EXPECT_CALL(*process_ptr, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process_ptr, Kill(_)).Times(0);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    std::thread trigger = TriggerEmulatorScript(
+            emulator_launched,
+            [&]() {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(SIGTERM)).WillOnce([&](int) {
+                    event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
+                });
+                event_loop
+                        ->Post([&]() {
+                            if (device_hub_exit_cb) device_hub_exit_cb(0, 0);
+                        })
+                        .IgnoreError();
+            },
+            &device_hub_launched);
+
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+
+    trigger.join();
+}
+
+TEST_F(LauncherTest, WaitsForDiscoveryFileBeforeLaunchingDeviceHub) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    create_discovery_on_launch = false;
+
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
-                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
-                fishtank_exit_cb = std::move(exit_cb);
+                          ::goldfish::async::ProcessLauncher::ExitCallback) {
                 auto process = std::make_unique<MockManagedProcess>();
                 MockManagedProcess* process_ptr = process.get();
                 EXPECT_CALL(*process_ptr, GetPid()).WillRepeatedly(Return(5678));
-                EXPECT_CALL(*process_ptr, Kill(SIGTERM)).Times(testing::AtMost(1));
-                fishtank_launched.Notify();
+                EXPECT_CALL(*process_ptr, Kill(SIGTERM)).Times(1);
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
 
     ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb);
 
-    std::thread trigger = TriggerEmulatorScript(
-            emulator_launched,
-            [&]() {
-                event_loop
-                        ->Post([&]() {
-                            if (fishtank_exit_cb) fishtank_exit_cb(0, 0);
-                            emulator_exit_cb(0, 0);
-                        })
-                        .IgnoreError();
-            },
-            &fishtank_launched);
+    std::thread trigger = TriggerEmulatorScript(emulator_launched, [&]() {
+        EXPECT_FALSE(device_hub_launched.HasBeenNotified());
+        WriteDiscoveryFile(1234);
+        ASSERT_TRUE(device_hub_launched.WaitForNotificationWithTimeout(absl::Seconds(5)));
+        event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
+    });
 
-    RunLauncher(std::move(avd));
-
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
     trigger.join();
 }
 
-TEST_F(LauncherTest, DoesNotLaunchFishtankWhenWindowIsDisabled) {
+TEST_F(LauncherTest, DoesNotLaunchDeviceHubWhenWindowIsDisabled) {
     auto avd = CreateMockAvd();
     opts.no_window = true;
 
-    // Verify fishtank is NOT launched.
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
+                                       _))
+            .Times(0);
+
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    absl::Notification launched;
+    ExpectEmulatorLaunch(launched, emulator_exit_cb);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    RunLauncher(std::move(avd));
+    trigger.join();
+}
+
+TEST_F(LauncherTest, DoesNotLaunchWindowedDeviceHubWhenQtHideWindowIsSet) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    opts.qt_hide_window = true;
+
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .Times(0);
 
@@ -952,11 +1038,11 @@ TEST_F(LauncherTest, ShutsDownDirectlyWhenNoEmulatorProcess) {
     EXPECT_EQ(status, 0);
 }
 
-TEST_F(LauncherTest, NonSignalledEmulatorExitKillsFishtankAndIgnoresSubsequentSignals) {
+TEST_F(LauncherTest, NonSignalledEmulatorExitKillsDeviceHubAndIgnoresSubsequentSignals) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
 
-    absl::Notification fishtank_launched;
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
     absl::Notification callback_set;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
@@ -971,7 +1057,7 @@ TEST_F(LauncherTest, NonSignalledEmulatorExitKillsFishtankAndIgnoresSubsequentSi
     EXPECT_CALL(*mock_signal_handlers, close()).Times(1);
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback) {
@@ -979,7 +1065,7 @@ TEST_F(LauncherTest, NonSignalledEmulatorExitKillsFishtankAndIgnoresSubsequentSi
                 MockManagedProcess* process_ptr = process.get();
                 EXPECT_CALL(*process_ptr, GetPid()).WillRepeatedly(Return(5678));
                 EXPECT_CALL(*process_ptr, Kill(SIGTERM)).Times(1);
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -1002,7 +1088,7 @@ TEST_F(LauncherTest, NonSignalledEmulatorExitKillsFishtankAndIgnoresSubsequentSi
                         })
                         .IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     int status = RunLauncher(std::move(avd));
     trigger.join();
@@ -1414,10 +1500,10 @@ TEST_F(LauncherTest, ShutsDownMetricsAndFinalizesFilesBeforeClosingSignalHandler
                 return server;
             });
 
-    absl::Notification fishtank_launched;
-    bool fishtank_killed_before_metrics_shutdown = false;
+    absl::Notification device_hub_launched;
+    bool device_hub_killed_before_metrics_shutdown = false;
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback) {
@@ -1425,10 +1511,10 @@ TEST_F(LauncherTest, ShutsDownMetricsAndFinalizesFilesBeforeClosingSignalHandler
                 MockManagedProcess* process_ptr = process.get();
                 EXPECT_CALL(*process_ptr, GetPid()).WillRepeatedly(Return(5678));
                 EXPECT_CALL(*process_ptr, Kill(SIGTERM)).WillOnce([&](int) {
-                    fishtank_killed_before_metrics_shutdown =
+                    device_hub_killed_before_metrics_shutdown =
                             !writer_destroyed.load(std::memory_order_acquire);
                 });
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -1476,13 +1562,13 @@ TEST_F(LauncherTest, ShutsDownMetricsAndFinalizesFilesBeforeClosingSignalHandler
                 help_handled.WaitForNotification();
                 event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     int status = RunLauncher(std::move(avd), std::move(reporter));
     trigger.join();
 
     EXPECT_EQ(status, 0);
-    EXPECT_TRUE(fishtank_killed_before_metrics_shutdown);
+    EXPECT_TRUE(device_hub_killed_before_metrics_shutdown);
     EXPECT_TRUE(writer_destroyed_before_signal_close);
     EXPECT_TRUE(qemu_open_finalized_before_signal_close);
 
@@ -1848,42 +1934,78 @@ TEST_F(LauncherTest, KeepsOtherQemuPassthroughArgsAroundLegacyAndroidCpuModel) {
     EXPECT_NE(args.end(), std::search(args.begin(), args.end(), kept.begin(), kept.end()));
 }
 
-TEST_F(LauncherTest, FishtankAbnormalExitBeforeEmulatorSpawnsAbortsLaunch) {
+TEST_F(LauncherTest, DeviceHubDiscoveryTimeoutTerminatesEmulatorAndReturnsDeadlineExceeded) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
+    create_discovery_on_launch = false;
+    device_hub_discovery_timeout = absl::Milliseconds(60);
+
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      ExpectedQemuBinary()),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .Times(0);
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      ExpectedQemuBinary()),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                emulator_exit_cb = std::move(exit_cb);
                 auto process = std::make_unique<MockManagedProcess>();
-                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
-                EXPECT_CALL(*process, Kill(_)).Times(0);
-                event_loop->Post([cb = std::move(exit_cb)]() mutable { cb(1, 0); }).IgnoreError();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(1234));
+                EXPECT_CALL(*process, Kill(SIGTERM)).WillOnce([&](int) {
+                    event_loop->Post([&]() { emulator_exit_cb(0, SIGTERM); }).IgnoreError();
+                });
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
 
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kDeadlineExceeded,
+                                               testing::HasSubstr("pid_1234.ini")));
+}
+
+TEST_F(LauncherTest, DeviceHubLaunchFailureTerminatesEmulatorAndReturnsError) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+
+    absl::Notification emulator_launched;
+    absl::Notification device_hub_failed;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      emulator_paths.android_device_hub_binary),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback) {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(SIGTERM)).WillOnce([&](int) {
+                    event_loop->Post([&]() { emulator_exit_cb(0, SIGTERM); }).IgnoreError();
+                });
+                device_hub_failed.Notify();
+                return absl::PermissionDeniedError("permission denied");
+            });
+
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         testing::HasSubstr("Fishtank (UI) exited unexpectedly with status 1")))
+                         testing::HasSubstr("Failed to launch Android Device Hub")))
             .Times(1);
     log.StartCapturingLogs();
 
     absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
-
+    device_hub_failed.WaitForNotification();
     log.StopCapturingLogs();
-    EXPECT_FALSE(status.ok());
-    EXPECT_TRUE(absl::IsInternal(status.status())) << status.status();
+
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kPermissionDenied,
+                                               testing::HasSubstr("-no-window")));
 }
 
-TEST_F(LauncherTest, FishtankAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAndReturnsError) {
+TEST_F(LauncherTest, DeviceHubAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAndReturnsError) {
     auto avd = CreateMockAvd();
     const fs::path avd_dir = avd->GetContentPath();
     const fs::path snapshot_lock_dir =
@@ -1892,23 +2014,22 @@ TEST_F(LauncherTest, FishtankAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAn
                                      true);
     opts.no_window = false;
 
-    absl::Notification fishtank_launched;
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
-    ::goldfish::async::ProcessLauncher::ExitCallback fishtank_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
     MockManagedProcess* mock_emulator_ptr = nullptr;
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
-                fishtank_exit_cb = std::move(exit_cb);
+                device_hub_exit_cb = std::move(exit_cb);
                 auto process = std::make_unique<MockManagedProcess>();
                 EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
-                // Fishtank already exited, so shutdown() should not kill it again.
                 EXPECT_CALL(*process, Kill(_)).Times(0);
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -1918,7 +2039,8 @@ TEST_F(LauncherTest, FishtankAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAn
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         testing::HasSubstr("Fishtank (UI) terminated unexpectedly with signal")))
+                         testing::HasSubstr(
+                                 "Android Device Hub UI process terminated unexpectedly with signal")))
             .Times(1);
     log.StartCapturingLogs();
 
@@ -1930,9 +2052,9 @@ TEST_F(LauncherTest, FishtankAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAn
                     EXPECT_TRUE(android::base::file::exists(snapshot_lock_dir));
                     event_loop->Post([&]() { emulator_exit_cb(0, SIGTERM); }).IgnoreError();
                 });
-                event_loop->Post([&]() { fishtank_exit_cb(0, SIGABRT); }).IgnoreError();
+                event_loop->Post([&]() { device_hub_exit_cb(0, SIGABRT); }).IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     absl::StatusOr<int> status =
             RunLauncherStatus(std::move(avd), /*reporter=*/nullptr, std::move(session_lock));
@@ -1944,27 +2066,27 @@ TEST_F(LauncherTest, FishtankAbnormalExitAfterEmulatorSpawnsTerminatesEmulatorAn
     EXPECT_FALSE(android::base::file::exists(snapshot_lock_dir));
 }
 
-TEST_F(LauncherTest, FishtankAbnormalExitEscalatesToSigkillWhenEmulatorHangsOnShutdown) {
+TEST_F(LauncherTest, DeviceHubAbnormalExitEscalatesToSigkillWhenEmulatorHangsOnShutdown) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
     qemu_shutdown_timeout = absl::Milliseconds(50);
 
-    absl::Notification fishtank_launched;
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
-    ::goldfish::async::ProcessLauncher::ExitCallback fishtank_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
     MockManagedProcess* mock_emulator_ptr = nullptr;
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
-                fishtank_exit_cb = std::move(exit_cb);
+                device_hub_exit_cb = std::move(exit_cb);
                 auto process = std::make_unique<MockManagedProcess>();
                 EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
                 EXPECT_CALL(*process, Kill(_)).Times(0);
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -1979,23 +2101,23 @@ TEST_F(LauncherTest, FishtankAbnormalExitEscalatesToSigkillWhenEmulatorHangsOnSh
                 EXPECT_CALL(*mock_emulator_ptr, Kill(SIGKILL)).WillOnce([&](int) {
                     event_loop->Post([&]() { emulator_exit_cb(0, SIGKILL); }).IgnoreError();
                 });
-                event_loop->Post([&]() { fishtank_exit_cb(1, 0); }).IgnoreError();
+                event_loop->Post([&]() { device_hub_exit_cb(1, 0); }).IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
     trigger.join();
     EXPECT_FALSE(status.ok());
 }
 
-TEST_F(LauncherTest, FishtankNonZeroExitDuringSignalShutdownIsIgnored) {
+TEST_F(LauncherTest, DeviceHubNonZeroExitDuringSignalShutdownIsIgnored) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
 
-    absl::Notification fishtank_launched;
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
     absl::Notification callback_set;
-    ::goldfish::async::ProcessLauncher::ExitCallback fishtank_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
     ::goldfish::async::SignalHandlers::Callback launcher_signal_cb;
     MockManagedProcess* mock_emulator_ptr = nullptr;
@@ -2007,15 +2129,15 @@ TEST_F(LauncherTest, FishtankNonZeroExitDuringSignalShutdownIsIgnored) {
             });
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
-                fishtank_exit_cb = std::move(exit_cb);
+                device_hub_exit_cb = std::move(exit_cb);
                 auto process = std::make_unique<MockManagedProcess>();
                 EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
                 EXPECT_CALL(*process, Kill(_)).Times(0);
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -2024,7 +2146,7 @@ TEST_F(LauncherTest, FishtankNonZeroExitDuringSignalShutdownIsIgnored) {
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         testing::HasSubstr("Fishtank (UI) exited unexpectedly")))
+                         testing::HasSubstr("Android Device Hub UI process exited unexpectedly")))
             .Times(0);
     log.StartCapturingLogs();
 
@@ -2036,27 +2158,27 @@ TEST_F(LauncherTest, FishtankNonZeroExitDuringSignalShutdownIsIgnored) {
                 event_loop
                         ->Post([&]() {
                             launcher_signal_cb(SIGINT);
-                            fishtank_exit_cb(1, 0);
+                            device_hub_exit_cb(1, 0);
                             emulator_exit_cb(0, 0);
                         })
                         .IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     EXPECT_EQ(RunLauncher(std::move(avd)), 0);
     trigger.join();
     log.StopCapturingLogs();
 }
 
-TEST_F(LauncherTest, SignalDuringFishtankFailureShutdownEscalatesToSigkillImmediately) {
+TEST_F(LauncherTest, SignalDuringDeviceHubFailureShutdownEscalatesToSigkillImmediately) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
     qemu_shutdown_timeout = absl::Seconds(60);
 
-    absl::Notification fishtank_launched;
+    absl::Notification device_hub_launched;
     absl::Notification emulator_launched;
     absl::Notification callback_set;
-    ::goldfish::async::ProcessLauncher::ExitCallback fishtank_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
     ::goldfish::async::SignalHandlers::Callback launcher_signal_cb;
     MockManagedProcess* mock_emulator_ptr = nullptr;
@@ -2068,15 +2190,15 @@ TEST_F(LauncherTest, SignalDuringFishtankFailureShutdownEscalatesToSigkillImmedi
             });
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
-                                                      emulator_paths.fishtank_binary),
+                                                      emulator_paths.android_device_hub_binary),
                                        _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
-                fishtank_exit_cb = std::move(exit_cb);
+                device_hub_exit_cb = std::move(exit_cb);
                 auto process = std::make_unique<MockManagedProcess>();
                 EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
                 EXPECT_CALL(*process, Kill(_)).Times(0);
-                fishtank_launched.Notify();
+                device_hub_launched.Notify();
                 return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                         std::move(process));
             });
@@ -2094,12 +2216,12 @@ TEST_F(LauncherTest, SignalDuringFishtankFailureShutdownEscalatesToSigkillImmedi
                 });
                 event_loop
                         ->Post([&]() {
-                            fishtank_exit_cb(1, 0);
+                            device_hub_exit_cb(1, 0);
                             launcher_signal_cb(SIGINT);
                         })
                         .IgnoreError();
             },
-            &fishtank_launched);
+            &device_hub_launched);
 
     absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
     trigger.join();

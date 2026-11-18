@@ -654,6 +654,18 @@ pkg_filegroup(
     }),
 )
 
+pkg_files(
+    name = "android_device_hub_dir",
+    srcs = ["//emulator/launcher:android-device-hub"],
+    attributes = pkg_attributes(mode = "0755"),
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "@platforms//os:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 pkg_filegroup(
     name = "emulator-dir",
     srcs = [
@@ -671,8 +683,8 @@ pkg_filegroup(
     ] + select({
         "@goldfish_build//platforms:is_linux_aarch64": [],
         "//conditions:default": [
+            ":android_device_hub_dir",
             ":egl_stripped",
-            ":fishtank",
             ":vulkan_stripped",
         ],
     }) + select({
@@ -701,6 +713,7 @@ pkg_filegroup(
     ] + select({
         "@goldfish_build//platforms:is_linux_aarch64": [],
         "//conditions:default": [
+            ":android_device_hub_dir",
             ":egl",
             ":vulkan",
         ],

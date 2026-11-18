@@ -87,6 +87,12 @@ std::string AddBinarySuffix(std::string binary) {
 }
 
 constexpr std::string_view kEmulatorBinaryName = "emulator";
+constexpr std::string_view kAndroidDeviceHubDirName = "android-device-hub";
+#ifdef _WIN32
+constexpr std::string_view kAndroidDeviceHubBinaryName = "android_device_hub.exe";
+#else
+constexpr std::string_view kAndroidDeviceHubBinaryName = "android-device-hub";
+#endif
 
 }  // namespace
 
@@ -185,6 +191,19 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
         } else {
             VLOG(1) << "Ignoring empty or unreadable fishtank binary: " << *fishtank
                     << "; the external fishtank UI will be unavailable.";
+        }
+    }
+    if (auto device_hub = CheckExists(
+                paths.launcher_directory / kAndroidDeviceHubDirName / kAndroidDeviceHubBinaryName,
+                "android-device-hub");
+        device_hub.ok()) {
+        if (auto size = android::base::file::file_size(*device_hub);
+            size.ok() && size->Bytes() > 0) {
+            ASSIGN_OR_RETURN(paths.android_device_hub_binary,
+                             MaybeCanonicalize(*std::move(device_hub)));
+        } else {
+            VLOG(1) << "Ignoring empty or unreadable Android Device Hub binary at '"
+                    << device_hub->string() << "'; GUI mode will be unavailable.";
         }
     }
 
