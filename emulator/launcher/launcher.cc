@@ -161,15 +161,17 @@ class Launcher {
 
                             if (auto connection = connector.Run(); connection.ok()) {
                                 config_.event_loop
-                                        .Post([this, conn = *std::move(connection),
+                                        .Post([this, res = *std::move(connection),
                                                chardevs = std::move(chardevs)]() mutable {
                                             VLOG(1) << "Launcher connection to netsim established";
                                             if (netsimd_connector_thread_.joinable()) {
                                                 netsimd_connector_thread_.join();
                                             }
-                                            netsimd_connection_ = std::move(conn);
-                                            chardevs->MutableResults().netsim =
+                                            netsimd_connection_ = std::move(res.grpc_client);
+                                            chardevs->MutableResults().netsim_grpc =
                                                     netsimd_connection_->GetEndpoint().target();
+                                            chardevs->MutableResults().netsim_websocket =
+                                                    std::move(res.ws_endpoint);
                                         })
                                         .IgnoreError();
                             } else if (!shutting_down_) {

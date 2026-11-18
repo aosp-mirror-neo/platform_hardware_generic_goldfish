@@ -16,8 +16,31 @@ cc_library(
         "//emulator/telnet:netsim_connection_provider",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
+        "@qemu//:qemu-headers-exported",
+    ],
+)
+
+cc_test(
+    name = "netsim_connection_test",
+    size = "small",
+    srcs = ["netsim_connection_test.cc"],
+    linkstatic = True,
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":netsim_connection",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/avd:fake_avd_universe",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@glib//glib",
+        "@glib//gmodule",
+        "@grpc//:grpc++",
         "@qemu//:qemu-headers-exported",
     ],
 )
@@ -58,6 +81,8 @@ cc_test(
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
+        "@glib//glib",
+        "@glib//gmodule",
         "@qemu//:qemu-headers-exported",
     ],
 )
@@ -210,6 +235,8 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":netsim_connection",
+        ":netsim_connection_test",
         ":netsim_modem_client",
         ":netsim_modem_client_test",
     ],

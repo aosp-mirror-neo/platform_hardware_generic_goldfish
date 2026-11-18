@@ -401,7 +401,7 @@ class LauncherTest : public testing::Test {
         EXPECT_CALL(*avd, BuildId()).WillRepeatedly(Return(std::string(build_id)));
         opts.no_netsim = false;
         EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
-        ChardevEndpoints chardev_endpoints{.netsim = "localhost:1234"};
+        ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234"};
         LaunchQemu emulator{EmulatorConfig{ports,
                                            chardev_endpoints,
                                            {},
@@ -1384,7 +1384,7 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
     opts.no_netsim = false;
     opts.no_netsim_modem = false;
     EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
-    ChardevEndpoints chardev_endpoints{.netsim = "localhost:1234"};
+    ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234"};
     LaunchQemu emulator{EmulatorConfig{ports,
                                        chardev_endpoints,
                                        {},
@@ -1476,7 +1476,7 @@ TEST_F(LauncherTest, Api36UsesModemSimulatorEvenWithNetsim) {
     opts.no_netsim = false;
     opts.no_netsim_modem = false;
     EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
-    ChardevEndpoints chardev_endpoints{.netsim = "localhost:1234",
+    ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234",
                                        .modem_simulator = "localhost:5678"};
     LaunchQemu emulator{EmulatorConfig{ports,
                                        chardev_endpoints,
@@ -1534,7 +1534,7 @@ TEST_F(LauncherTest, FallbackConfigUsesModemSimulatorWhenNoNetsimModem) {
     opts.no_netsim = false;
     opts.no_netsim_modem = true;
     EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
-    ChardevEndpoints chardev_endpoints{.netsim = "localhost:1234",
+    ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234",
                                        .modem_simulator = "localhost:5678"};
     LaunchQemu emulator{EmulatorConfig{ports,
                                        chardev_endpoints,
@@ -1554,6 +1554,57 @@ TEST_F(LauncherTest, FallbackConfigUsesModemSimulatorWhenNoNetsimModem) {
             testing::Contains(testing::HasSubstr("socket,id=modem,nodelay=on,reconnect-ms=100,")));
     EXPECT_THAT(launch_config->args, testing::Contains(testing::HasSubstr("user,id=eth0")));
     EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("netsim-cellular,id=modem")));
+    EXPECT_THAT(launch_config->args,
+                testing::Contains("netsim-connection,id=netsim,grpc_endpoint=localhost:1234"));
+}
+
+TEST_F(LauncherTest, NetsimConnectionPassesExplicitGrpcAndWebSocketEndpoints) {
+    auto avd = CreateMockAvd();
+    opts.no_netsim = false;
+    opts.no_netsim_modem = true;
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{
+        .netsim_grpc = "localhost:1234",
+        .netsim_websocket = "localhost:5678",
+        .modem_simulator = "localhost:9012",
+    };
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection,
+                                       std::nullopt}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args,
+                testing::Contains("netsim-connection,id=netsim,grpc_endpoint=localhost:1234,"
+                                  "ws_endpoint=localhost:5678"));
+
+    ChardevEndpoints comma_endpoints{
+        .netsim_grpc = "unix:/tmp/net,sim.sock",
+        .netsim_websocket = "unix:/tmp/ws,sim.sock",
+        .modem_simulator = "localhost:9012",
+    };
+    LaunchQemu comma_emulator{EmulatorConfig{ports,
+                                             comma_endpoints,
+                                             {},
+                                             user_paths,
+                                             emulator_paths,
+                                             *avd,
+                                             opts,
+                                             feature_flags,
+                                             gpu_selection,
+                                             std::nullopt}};
+    auto comma_config = comma_emulator.launch_config();
+    ASSERT_TRUE(comma_config.ok()) << comma_config.status();
+    EXPECT_THAT(comma_config->args,
+                testing::Contains("netsim-connection,id=netsim,grpc_endpoint=unix:/tmp/net,,sim."
+                                  "sock,ws_endpoint=unix:/tmp/ws,,sim.sock"));
 }
 
 TEST_F(LauncherTest, EmptyNetsimEndpointLogsWarningAndSkipsNetsimDevices) {

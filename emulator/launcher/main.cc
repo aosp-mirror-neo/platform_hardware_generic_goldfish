@@ -382,31 +382,6 @@ MainResult RunMain(int argc, char** argv) {
                       "file paths and environment variables may not work correctly.";
     }
 
-#if defined(__linux__) || defined(__APPLE__)
-    constexpr std::string_view kXDG_RUNTIME_DIR_NAME = "XDG_RUNTIME_DIR";
-    auto* sys = android::base::System::Get();
-    std::string xdg_runtime_dir_val = sys->EnvGet(kXDG_RUNTIME_DIR_NAME);
-    if (xdg_runtime_dir_val.empty()) {
-        std::string default_runtime_dir = "/tmp";
-#if defined(__APPLE__)
-        if (std::string darwin_runtime_dir = sys->EnvGet("DARWIN_USER_TEMP_DIR");
-            !darwin_runtime_dir.empty()) {
-            default_runtime_dir = std::move(darwin_runtime_dir);
-        } else if (std::string darwin_temp_dir = sys->EnvGet("TMPDIR"); !darwin_temp_dir.empty()) {
-            default_runtime_dir = std::move(darwin_temp_dir);
-        }
-#endif
-        sys->SetEnvironmentVariable(std::string(kXDG_RUNTIME_DIR_NAME), default_runtime_dir);
-    } else {
-#if defined(__linux__)
-        // Bug: 454403989
-        // when systme has XDG_RUNTIME_DIR set, we need to pass it
-        // to ANDROID_EMULATOR_DISCOVERY_DIR; do nothing otherwise
-        sys->EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", xdg_runtime_dir_val);
-#endif
-    }
-#endif
-
     // Check that things exist so that we can error out early if necessary.
     auto emulator_paths = android::goldfish::ResolveEmulatorPaths(opts.verbose);
     if (!emulator_paths.ok()) {

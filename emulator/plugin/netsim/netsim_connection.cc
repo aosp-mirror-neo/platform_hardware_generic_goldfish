@@ -34,6 +34,7 @@ extern "C" {
 // clang-format off
 // IWYU pragma: begin_keep
 #include "qemu/osdep.h"
+#include <glib.h>
 #include "hw/core/qdev.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -52,6 +53,7 @@ constexpr absl::Duration kDefaultRetryInterval = absl::Seconds(1);
 
 struct NetsimConnectionData {
     std::string endpoint;
+    std::string ws_endpoint;
     absl::Duration deadline = kDefaultConnectionDeadline;
     uint32_t max_retries = kDefaultMaxRetries;
     absl::Duration retry_interval = kDefaultRetryInterval;
@@ -63,7 +65,7 @@ struct NetsimConnectionDev {
     NetsimConnectionData* data;
 };
 
-absl::StatusOr<std::unique_ptr<android::emulation::control::BlockingEmulatorGrpcClient>> connect(
+absl::StatusOr<std::unique_ptr<android::emulation::control::BlockingEmulatorGrpcClient>> Connect(
         const std::string& endpoint, absl::Duration deadline, uint32_t max_retries,
         absl::Duration retry_interval) {
     VLOG(1) << "netsim-connection: creating channel to netsimd endpoint - " << endpoint;
@@ -129,15 +131,15 @@ absl::StatusOr<std::unique_ptr<android::emulation::control::BlockingEmulatorGrpc
 #define NETSIM_CONNECTION_DEVICE_GET_CLASS(obj) \
     OBJECT_GET_CLASS(NetsimConnectionDev, obj, TYPE_NETSIM_CONNECTION)
 
-void netsim_connection_realize(DeviceState* dev, Error** errp) {
-    VLOG(1) << "netsim_connection_realize: " << object_get_canonical_path(OBJECT(dev));
+void NetsimConnectionRealize(DeviceState* dev, Error** errp) {
+    VLOG(1) << "NetsimConnectionRealize: " << object_get_canonical_path(OBJECT(dev));
 
     NetsimConnectionDev* nc = NETSIM_CONNECTION_DEV(dev);
     if (nc->data->endpoint.empty()) {
         error_setg(errp, "grpc_endpoint not set");
         return;
     }
-    if (auto client = connect(nc->data->endpoint, nc->data->deadline, nc->data->max_retries,
+    if (auto client = Connect(nc->data->endpoint, nc->data->deadline, nc->data->max_retries,
                               nc->data->retry_interval);
         !client.ok()) {
         error_setg(errp, "failed to establish netsim connection: %s - %s", dev->id,
@@ -160,7 +162,7 @@ void netsim_connection_realize(DeviceState* dev, Error** errp) {
                        "will not auto-discover this netsimd instance. Ensure the avdstart "
                        "device is instantiated before netsim-connection.";
         }
-        VLOG(1) << "netsim_connection_realize: connected to netsim successfully";
+        VLOG(1) << "NetsimConnectionRealize: connected to netsim successfully";
         ::goldfish::telnet::NetsimConnectionProvider::Register(
                 MakeNetsimClientFactory(nc->data->grpc_client, nc->data->endpoint),
                 [avd_display_name = std::move(avd_display_name)]() -> std::string {
@@ -169,8 +171,8 @@ void netsim_connection_realize(DeviceState* dev, Error** errp) {
     }
 }
 
-void netsim_connection_unrealize(DeviceState* dev) {
-    VLOG(1) << "netsim_connection_unrealize";
+void NetsimConnectionUnrealize(DeviceState* dev) {
+    VLOG(1) << "NetsimConnectionUnrealize";
     auto* nc = NETSIM_CONNECTION_DEV(dev);
     if (nc->data->grpc_client) {
         nc->data->grpc_client->Disconnect();
@@ -182,8 +184,8 @@ void netsim_connection_unrealize(DeviceState* dev) {
     }
 }
 
-void netsim_connection_set_grpc_endpoint(Object* obj, Visitor* v, const char* name, void* opaque,
-                                         Error** errp) {
+void NetsimConnectionSetGrpcEndpoint(Object* obj, Visitor* v, const char* name, void* opaque,
+                                     Error** errp) {
     auto* nc = NETSIM_CONNECTION_DEV(obj);
     char* endpoint;
     if (!visit_type_str(v, name, &endpoint, errp)) {
@@ -191,10 +193,23 @@ void netsim_connection_set_grpc_endpoint(Object* obj, Visitor* v, const char* na
     }
     VLOG(1) << "netsim-connection: grpc_endpoint = " << endpoint;
     nc->data->endpoint = endpoint;
+    g_free(endpoint);
 }
 
-void netsim_connection_set_deadline(Object* obj, Visitor* v, const char* name, void* opaque,
-                                    Error** errp) {
+void NetsimConnectionSetWsEndpoint(Object* obj, Visitor* v, const char* name, void* opaque,
+                                   Error** errp) {
+    auto* nc = NETSIM_CONNECTION_DEV(obj);
+    char* endpoint;
+    if (!visit_type_str(v, name, &endpoint, errp)) {
+        return;
+    }
+    VLOG(1) << "netsim-connection: ws_endpoint = " << endpoint;
+    nc->data->ws_endpoint = endpoint;
+    g_free(endpoint);
+}
+
+void NetsimConnectionSetDeadline(Object* obj, Visitor* v, const char* name, void* opaque,
+                                 Error** errp) {
     auto* nc = NETSIM_CONNECTION_DEV(obj);
     uint32_t value;
     if (!visit_type_uint32(v, name, &value, errp)) {
@@ -204,8 +219,8 @@ void netsim_connection_set_deadline(Object* obj, Visitor* v, const char* name, v
     nc->data->deadline = absl::Seconds(value);
 }
 
-void netsim_connection_set_max_retries(Object* obj, Visitor* v, const char* name, void* opaque,
-                                       Error** errp) {
+void NetsimConnectionSetMaxRetries(Object* obj, Visitor* v, const char* name, void* opaque,
+                                   Error** errp) {
     auto* nc = NETSIM_CONNECTION_DEV(obj);
     uint32_t value;
     if (!visit_type_uint32(v, name, &value, errp)) {
@@ -215,8 +230,8 @@ void netsim_connection_set_max_retries(Object* obj, Visitor* v, const char* name
     nc->data->max_retries = value;
 }
 
-void netsim_connection_set_retry_interval(Object* obj, Visitor* v, const char* name, void* opaque,
-                                          Error** errp) {
+void NetsimConnectionSetRetryInterval(Object* obj, Visitor* v, const char* name, void* opaque,
+                                      Error** errp) {
     auto* nc = NETSIM_CONNECTION_DEV(obj);
     uint32_t value;
     if (!visit_type_uint32(v, name, &value, errp)) {
@@ -226,44 +241,46 @@ void netsim_connection_set_retry_interval(Object* obj, Visitor* v, const char* n
     nc->data->retry_interval = absl::Seconds(value);
 }
 
-void netsim_connection_class_init(ObjectClass* oc, const void* data) {
-    object_class_property_add(oc, "grpc_endpoint", "str", nullptr,
-                              netsim_connection_set_grpc_endpoint, nullptr, nullptr);
-    object_class_property_add(oc, "deadline", "int", nullptr, netsim_connection_set_deadline,
+void NetsimConnectionClassInit(ObjectClass* oc, const void* data) {
+    object_class_property_add(oc, "grpc_endpoint", "str", nullptr, NetsimConnectionSetGrpcEndpoint,
                               nullptr, nullptr);
-    object_class_property_add(oc, "max_retries", "int", nullptr, netsim_connection_set_max_retries,
+    object_class_property_add(oc, "ws_endpoint", "str", nullptr, NetsimConnectionSetWsEndpoint,
+                              nullptr, nullptr);
+    object_class_property_add(oc, "deadline", "int", nullptr, NetsimConnectionSetDeadline, nullptr,
+                              nullptr);
+    object_class_property_add(oc, "max_retries", "int", nullptr, NetsimConnectionSetMaxRetries,
                               nullptr, nullptr);
     object_class_property_add(oc, "retry_interval", "int", nullptr,
-                              netsim_connection_set_retry_interval, nullptr, nullptr);
+                              NetsimConnectionSetRetryInterval, nullptr, nullptr);
 
     DeviceClass* dc = DEVICE_CLASS(oc);
-    dc->realize = netsim_connection_realize;
-    dc->unrealize = netsim_connection_unrealize;
+    dc->realize = NetsimConnectionRealize;
+    dc->unrealize = NetsimConnectionUnrealize;
 }
 
-void netsim_connection_instance_init(Object* obj) {
+void NetsimConnectionInstanceInit(Object* obj) {
     NETSIM_CONNECTION_DEV(obj)->data = new NetsimConnectionData;
     add_deletable_object(obj);
 }
 
-void netsim_connection_instance_finalize(Object* obj) {
+void NetsimConnectionInstanceFinalize(Object* obj) {
     auto* nc = NETSIM_CONNECTION_DEV(obj);
     delete nc->data;
 }
 
-const TypeInfo netsim_connection_type_info = {
+const TypeInfo kNetsimConnectionTypeInfo = {
     .name = TYPE_NETSIM_CONNECTION,
     .parent = TYPE_DEVICE,
     .instance_size = sizeof(NetsimConnectionDev),
-    .instance_init = netsim_connection_instance_init,
-    .instance_finalize = netsim_connection_instance_finalize,
-    .class_init = netsim_connection_class_init,
+    .instance_init = NetsimConnectionInstanceInit,
+    .instance_finalize = NetsimConnectionInstanceFinalize,
+    .class_init = NetsimConnectionClassInit,
 };
 
 }  // namespace
 
 void netsim_connection_register_types(void) {
-    type_register_static(&goldfish::netsim::netsim_connection_type_info);
+    type_register_static(&goldfish::netsim::kNetsimConnectionTypeInfo);
 }
 
 absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
@@ -281,6 +298,21 @@ get_connected_netsim_grpc_client() {
         return absl::NotFoundError("netsim-connection grpc client is not connected");
     }
     return nc->data->grpc_client;
+}
+
+absl::StatusOr<std::string> get_netsim_websocket_endpoint() {
+    Object* obj = object_resolve_type_unambiguous(TYPE_NETSIM_CONNECTION, nullptr);
+    if (obj == nullptr) {
+        return absl::NotFoundError("no netsim-connection found");
+    }
+    auto* nc = NETSIM_CONNECTION_DEV(obj);
+    if (!nc->data->grpc_client) {
+        return absl::NotFoundError("netsim-connection is not realized");
+    }
+    if (nc->data->ws_endpoint.empty()) {
+        return absl::NotFoundError("netsim-connection does not have a ws_endpoint configured");
+    }
+    return nc->data->ws_endpoint;
 }
 
 }  // namespace goldfish::netsim

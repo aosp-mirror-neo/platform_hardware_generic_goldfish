@@ -52,7 +52,6 @@ struct ChipConfig {
 struct TransportOptions {
     DeviceInfo device;
     std::string server_address;
-    uint16_t instance = 1;
 };
 
 // One packet. BLUETOOTH: H4 (packet type byte followed by the HCI packet).

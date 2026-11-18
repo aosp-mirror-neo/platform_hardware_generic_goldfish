@@ -9,9 +9,9 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
-#include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -25,15 +25,11 @@
 #include "absl/time/time.h"
 
 #include "android/base/testing/needs_winsock.h"
-#include "android/base/testing/test_system.h"
-#include "android/goldfish/ini_file.h"
-#include "emulator/plugin/netsim/websocket_transport/netsim_discovery.h"
 #include "emulator/plugin/netsim/websocket_transport/websocket.h"
 #include "goldfish/async/async_socket.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/async/threaded_event_loop.h"
-#include "goldfish/file/file.h"
 #include "goldfish/network/endpoint.h"
 
 namespace goldfish::netsim {
@@ -82,37 +78,7 @@ std::vector<uint8_t> Bytes(size_t len, uint8_t seed = 0x42) {
     return out;
 }
 
-TEST(IniDiscoveryTest, ParsesKeyValueLinesAndDiscoveryFile) {
-    android::base::TestSystem test_system("/progdir");
-    std::filesystem::path dir = test_system.GetTempRoot()->Path() / "ws_endpoint_test";
-    ASSERT_TRUE(android::base::file::mkdir_recursive(dir, 0755).ok());
-    test_system.EnvSet("TMPDIR", dir.string());
-
-    android::goldfish::IniFile ini(dir / "netsim_3.ini");
-    ini.SetString("grpc.port", "1234");
-    ini.SetString("http.port", "[::1]:5678");
-    ASSERT_TRUE(ini.Write());
-
-    EXPECT_EQ(*ServerAddressFromIni(3, "grpc.port"), "localhost:1234");
-    EXPECT_EQ(*ServerAddressFromIni(3, "http.port"), "[::1]:5678");
-    EXPECT_EQ(ServerAddressFromIni(3, "missing.port").status().code(), absl::StatusCode::kNotFound);
-
-    auto endpoints = ServerEndpointsFromIni(3, "http.port");
-    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
-    ASSERT_FALSE(endpoints->empty());
-    EXPECT_EQ(goldfish::network::GetPortFromEndpoint(endpoints->front()), 5678);
-
-    test_system.EnvSet("TMPDIR", "");
-#if !defined(_WIN32) && !defined(__APPLE__)
-    test_system.EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", "/custom/discovery");
-    EXPECT_EQ(IniFilePath(1), std::filesystem::path("/custom/discovery/netsim.ini"));
-    test_system.EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", "");
-#endif
-    EXPECT_EQ(IniFilePath(1).filename(), "netsim.ini");
-    EXPECT_EQ(IniFilePath(3).filename(), "netsim_3.ini");
-}
-
-TEST(IniDiscoveryTest, ParsesServerAddressHostAndPort) {
+TEST(EndpointParsingTest, ParsesAndResolvesServerAddressHostAndPort) {
     EXPECT_EQ(*ParseAddress("localhost:8554"),
               std::make_pair(std::string("localhost"), std::string("8554")));
     EXPECT_EQ(*ParseAddress("127.0.0.1"),
@@ -127,6 +93,11 @@ TEST(IniDiscoveryTest, ParsesServerAddressHostAndPort) {
     EXPECT_EQ(ParseAddress("[::1]abc").status().code(), absl::StatusCode::kInvalidArgument);
     EXPECT_EQ(ParseAddress("localhost:").status().code(), absl::StatusCode::kInvalidArgument);
     EXPECT_EQ(ParseAddress(":8554").status().code(), absl::StatusCode::kInvalidArgument);
+
+    auto endpoints = ResolveServerEndpoints("[::1]:5678");
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_FALSE(endpoints->empty());
+    EXPECT_EQ(goldfish::network::GetPortFromEndpoint(endpoints->front()), 5678);
 }
 
 class RoundTrip : public testing::TestWithParam<size_t> {};
@@ -408,6 +379,11 @@ TEST(WebSocketTransportTest, SimProfileAndNullLoopValidation) {
     EXPECT_EQ(null_loop_transport->initialize({.kind = ChipKind::kBluetooth}).code(),
               absl::StatusCode::kInvalidArgument);
 
+    auto empty_addr_transport = CreateWebSocketTransport(
+            peer.loop(), TransportOptions{}, received.Callback(), peer.socket_factory());
+    EXPECT_EQ(empty_addr_transport->initialize({.kind = ChipKind::kBluetooth}).code(),
+              absl::StatusCode::kInvalidArgument);
+
     auto transport = CreateWebSocketTransport(peer.loop(), peer.Options(), received.Callback(),
                                               peer.socket_factory());
     EXPECT_EQ(transport->initialize({.kind = ChipKind::kCellular, .sim_profile = "<xml/>"}).code(),
@@ -502,7 +478,7 @@ TEST(WebSocketTransportTest, EchoesServerCloseAndSendsClientCloseOnDestruct) {
 TEST(WebSocketTransportTest, AppendsTimezoneQueryParamWhenPresent) {
     ChipConfig chip{.kind = ChipKind::kCellular};
     TransportOptions with_tz{
-            .device = {.name = "Pixel_9", .kind = "EMULATOR", .timezone = "America/Los_Angeles"}};
+        .device = {.name = "Pixel_9", .kind = "EMULATOR", .timezone = "America/Los_Angeles"}};
     EXPECT_NE(WebSocketPath(chip, with_tz).find("timezone=America%2FLos_Angeles"),
               std::string::npos);
 

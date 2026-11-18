@@ -14,6 +14,10 @@
 
 #include "launch_netsimd.h"
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include <grpcpp/grpcpp.h>
 
 #include <atomic>
@@ -83,13 +87,15 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointSuccess) {
                 connected_deadline = deadline;
                 return CreateDummyConnection(endpoint);
             },
-            /*port_reader_fn=*/[]() { return 0; });
+            /*ini_reader_fn=*/
+            []() { return NetsimIniEndpoints{.ws_endpoint = "localhost:9999"}; });
 
     auto result = connector.Run();
     ASSERT_TRUE(result.ok());
     EXPECT_FALSE(launch_called);
     EXPECT_EQ(connected_endpoint, "localhost:1234");
     EXPECT_EQ(connected_deadline, absl::Seconds(5));
+    EXPECT_TRUE(result->ws_endpoint.empty());
 }
 
 TEST_F(NetsimConnectorTest, ExplicitEndpointFailure) {
@@ -107,7 +113,7 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointFailure) {
             [](const std::string&, absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::UnavailableError("connection failed");
             },
-            /*port_reader_fn=*/[]() { return 0; });
+            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -135,23 +141,30 @@ TEST_F(NetsimConnectorTest, ExistingPortConnectSuccess) {
                 connected_deadline = deadline;
                 return CreateDummyConnection(endpoint);
             },
-            /*port_reader_fn=*/[]() { return 8554; });
+            /*ini_reader_fn=*/
+            []() {
+                return NetsimIniEndpoints{
+                    .grpc_endpoint = "localhost:8554",
+                    .ws_endpoint = "localhost:8888",
+                };
+            });
 
     auto result = connector.Run();
     ASSERT_TRUE(result.ok());
     EXPECT_FALSE(launch_called);
     EXPECT_EQ(connected_endpoint, "localhost:8554");
     EXPECT_EQ(connected_deadline, absl::Seconds(5));
+    EXPECT_EQ(result->ws_endpoint, "localhost:8888");
 }
 
 TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
     int read_count = 0;
-    auto port_reader = [&]() {
+    auto ini_reader = [&]() -> NetsimIniEndpoints {
         ++read_count;
         if (read_count == 1) {
-            return 8554;  // Initial existing port (which will fail to connect)
+            return {.grpc_endpoint = "localhost:8554", .ws_endpoint = "localhost:8881"};
         }
-        return 8556;  // New port after launching fresh instance
+        return {.grpc_endpoint = "localhost:8556", .ws_endpoint = "localhost:8882"};
     };
 
     int launch_count = 0;
@@ -174,7 +187,7 @@ TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
                 }
                 return CreateDummyConnection(endpoint);
             },
-            port_reader);
+            ini_reader);
 
     auto result = connector.Run();
     ASSERT_TRUE(result.ok());
@@ -182,16 +195,17 @@ TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
     ASSERT_EQ(connection_attempts.size(), 2);
     EXPECT_EQ(connection_attempts[0], "localhost:8554");
     EXPECT_EQ(connection_attempts[1], "localhost:8556");
+    EXPECT_EQ(result->ws_endpoint, "localhost:8882");
 }
 
 TEST_F(NetsimConnectorTest, FreshLaunchSuccessWhenNoExistingPort) {
     int read_count = 0;
-    auto port_reader = [&]() {
+    auto ini_reader = [&]() -> NetsimIniEndpoints {
         ++read_count;
         if (read_count <= 2) {
-            return 0;  // Port not yet written
+            return {};  // Port not yet written
         }
-        return 8554;  // Port written by new instance
+        return {.grpc_endpoint = "localhost:8554", .ws_endpoint = "localhost:8888"};
     };
 
     int launch_count = 0;
@@ -211,12 +225,13 @@ TEST_F(NetsimConnectorTest, FreshLaunchSuccessWhenNoExistingPort) {
                 EXPECT_EQ(deadline, absl::Seconds(5));
                 return CreateDummyConnection(endpoint);
             },
-            port_reader);
+            ini_reader);
 
     auto result = connector.Run();
     ASSERT_TRUE(result.ok());
     EXPECT_EQ(launch_count, 1);
     EXPECT_EQ(connected_endpoint, "localhost:8554");
+    EXPECT_EQ(result->ws_endpoint, "localhost:8888");
 }
 
 TEST_F(NetsimConnectorTest, ProcessLaunchFailureReturnsError) {
@@ -233,7 +248,7 @@ TEST_F(NetsimConnectorTest, ProcessLaunchFailureReturnsError) {
             [](const std::string&, absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::InternalError("Should not be called");
             },
-            /*port_reader_fn=*/[]() { return 0; });
+            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -244,12 +259,12 @@ TEST_F(NetsimConnectorTest, ProcessLaunchFailureReturnsError) {
 TEST_F(NetsimConnectorTest, NewlyLaunchedConnectionFailureReturnsError) {
     int launch_count = 0;
     int read_count = 0;
-    auto port_reader = [&]() {
+    auto ini_reader = [&]() -> NetsimIniEndpoints {
         ++read_count;
         if (read_count == 1) {
-            return 8554;  // Existing port
+            return {.grpc_endpoint = "localhost:8554"};
         }
-        return 8556;  // New port after launch
+        return {.grpc_endpoint = "localhost:8556"};
     };
 
     NetsimConnector connector(
@@ -265,7 +280,7 @@ TEST_F(NetsimConnectorTest, NewlyLaunchedConnectionFailureReturnsError) {
                absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::UnavailableError("Failed to connect to instance");
             },
-            port_reader);
+            ini_reader);
 
     // When existing port connection fails, it launches a new instance, but new connection fails too
     auto result = connector.Run();
@@ -278,7 +293,9 @@ TEST_F(NetsimConnectorTest, WaitForNewPortSkipsStalePortStillInIniAfterRelaunch)
     int read_count = 0;
     // Read 1 is the existing port. Reads 2 and 3 come after the launch, before
     // the new netsimd has rewritten netsim.ini.
-    auto port_reader = [&]() { return ++read_count <= 3 ? 8554 : 8556; };
+    auto ini_reader = [&]() -> NetsimIniEndpoints {
+        return {.grpc_endpoint = (++read_count <= 3 ? "localhost:8554" : "localhost:8556")};
+    };
 
     int launch_count = 0;
     std::vector<std::string> connection_attempts;
@@ -299,7 +316,7 @@ TEST_F(NetsimConnectorTest, WaitForNewPortSkipsStalePortStillInIniAfterRelaunch)
                 }
                 return CreateDummyConnection(endpoint);
             },
-            port_reader);
+            ini_reader);
 
     auto result = connector.Run();
     ASSERT_OK(result);
@@ -319,7 +336,7 @@ TEST_F(NetsimConnectorTest, ShuttingDownAbortsCleanly) {
             [](const std::string&, absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::InternalError("Should not be called");
             },
-            /*port_reader_fn=*/[]() { return 0; });
+            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -728,7 +745,7 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointVerifiesResponsiveNetsimdWithoutLaun
             /*force_existing_netsimd_endpoint=*/netsim_server.Endpoint());
     auto conn = connector.Run();
     ASSERT_OK(conn);
-    EXPECT_NE(*conn, nullptr);
+    EXPECT_NE(conn->grpc_client, nullptr);
     EXPECT_FALSE(launch_called);
     EXPECT_EQ(cell_service.ListCalls(), 1);
     EXPECT_EQ(frontend_service.GetVersionCalls(), 0);
@@ -913,50 +930,33 @@ TEST_F(NetsimIniDiscoveryTest, IgnoresMalformedAndZeroGrpcPorts) {
     }
 }
 
-TEST_F(NetsimIniDiscoveryTest, PassesOutOfRangeGrpcPortsToConnectAndRelaunchesOnFailure) {
-    // grpc.port is not range-checked: any non-zero value is handed to connect,
-    // and a failed connect falls back to launching netsimd.
-    for (std::string_view out_of_range_port : {"-1", "65536", "70000"}) {
-        SCOPED_TRACE(absl::StrCat("port=", out_of_range_port));
-        ASSERT_TRUE(WriteNetsimIni(ini_path_, out_of_range_port));
+TEST_F(NetsimIniDiscoveryTest,
+       IgnoresOutOfRangeAndNonLoopbackIniEndpointsAndLaunchesFreshInstance) {
+    for (std::string_view invalid_endpoint : {
+             "-1",
+             "65536",
+             "70000",
+             "localhost.attacker.example:8554",
+             "192.168.1.1:8554",
+             "[::2]:8554",
+             "[::1]:0",
+             "localhost:65536",
+         }) {
+        SCOPED_TRACE(absl::StrCat("endpoint=", invalid_endpoint));
+        ASSERT_TRUE(WriteNetsimIni(ini_path_, invalid_endpoint));
 
-        std::atomic<bool> shutting_down{false};
-        int launch_count = 0;
-        std::vector<std::string> connection_attempts;
-        NetsimConnector connector(
-                /*launch_netsimd_on_loop=*/
-                [&]() -> absl::Status {
-                    ++launch_count;
-                    if (!WriteNetsimIni(ini_path_, "8556")) {
-                        return absl::InternalError("Failed to write replacement netsim.ini");
-                    }
-                    return absl::OkStatus();
-                },
-                shutting_down,
-                /*force_existing_netsimd_endpoint=*/std::nullopt,
-                /*connect_fn=*/
-                [&](const std::string& endpoint,
-                    absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
-                    connection_attempts.push_back(endpoint);
-                    if (endpoint != "localhost:8556") {
-                        return absl::UnavailableError("Connection refused");
-                    }
-                    return CreateDummyConnection(endpoint);
-                });
-
-        auto conn = connector.Run();
-        ASSERT_OK(conn);
-        EXPECT_EQ(launch_count, 1);
-        EXPECT_THAT(connection_attempts,
-                    testing::ElementsAre(absl::StrCat("localhost:", out_of_range_port),
-                                         "localhost:8556"));
+        const ConnectorRunResult result = RunReplacingLaunch("8556");
+        ASSERT_OK(result.status);
+        EXPECT_EQ(result.connect_calls_before_launch, 0);
+        EXPECT_EQ(result.launch_count, 1);
+        EXPECT_THAT(result.connected_endpoints, testing::ElementsAre("localhost:8556"));
     }
 }
 
 TEST_F(NetsimIniDiscoveryTest,
        UnrelatedGrpcServerOnStaleIniPortTriggersRelaunchWithoutUnlinkingIni) {
     // End-to-end verification with production ConnectToNetsim and
-    // ReadNetsimPort: when a dead netsimd's port in netsim.ini has been
+    // ReadNetsimIni: when a dead netsimd's port in netsim.ini has been
     // recycled to an unrelated gRPC server (e.g. Android Studio),
     // NetsimConnector::Run() rejects the existing port via gRPC service
     // probing, leaves netsim.ini intact on disk for netsimd's lock protocol to
@@ -992,7 +992,7 @@ TEST_F(NetsimIniDiscoveryTest,
 
     auto conn = connector.Run();
     ASSERT_OK(conn);
-    EXPECT_NE(*conn, nullptr);
+    EXPECT_NE(conn->grpc_client, nullptr);
     EXPECT_EQ(launch_count, 1);
     EXPECT_EQ(unrelated_service.Calls(), 2);
     EXPECT_EQ(replacement_cell_service.ListCalls(), 1);
@@ -1043,7 +1043,7 @@ TEST_F(NetsimIniDiscoveryTest, ReusesResponsiveNetsimdOnIniPortWithoutRelaunchin
 
     auto conn = connector.Run();
     ASSERT_OK(conn);
-    EXPECT_NE(*conn, nullptr);
+    EXPECT_NE(conn->grpc_client, nullptr);
     EXPECT_EQ(launch_count, 0);
     EXPECT_EQ(cell_service.ListCalls(), 1);
     EXPECT_EQ(frontend_service.GetVersionCalls(), 0);
@@ -1066,6 +1066,79 @@ TEST_F(NetsimIniDiscoveryTest, HandlesNonAsciiDiscoveryPath) {
     EXPECT_EQ(result.launch_count, 0);
     EXPECT_THAT(result.connected_endpoints, testing::ElementsAre("localhost:8554"));
 }
+
+TEST_F(NetsimIniDiscoveryTest,
+       ResolvesDiscoveryDirMatchingNetsimdWithoutAndroidEmulatorDiscoveryDir) {
+    // 1. TMPDIR overrides OS discovery root without appending an OS subdir.
+    test_system_.EnvSet("TMPDIR", "/custom/tmpdir");
+    test_system_.EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", "/ignored/discovery_dir");
+    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/custom/tmpdir"));
+
+    // 2. When TMPDIR is unset, matches netsimd (src/common/src/util/os_utils.rs)
+    // and ignores ANDROID_EMULATOR_DISCOVERY_DIR.
+    test_system_.EnvSet("TMPDIR", "");
+#if defined(_WIN32)
+    test_system_.EnvSet("LOCALAPPDATA", "C:/Users/Test/AppData/Local");
+    EXPECT_EQ(GetNetsimDiscoveryDir(),
+              std::filesystem::path("C:/Users/Test/AppData/Local") / "Temp");
+    test_system_.EnvSet("LOCALAPPDATA", "");
+    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp") / "Temp");
+#elif defined(__APPLE__)
+    test_system_.EnvSet("HOME", "/Users/tester");
+    EXPECT_EQ(GetNetsimDiscoveryDir(),
+              std::filesystem::path("/Users/tester/Library/Caches/TemporaryItems"));
+    test_system_.EnvSet("HOME", "");
+    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp/Library/Caches/TemporaryItems"));
+#elif defined(__linux__)
+    test_system_.EnvSet("XDG_RUNTIME_DIR", "/run/user/1000");
+    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/run/user/1000"));
+    test_system_.EnvSet("XDG_RUNTIME_DIR", "");
+    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp"));
+#endif
+}
+
+TEST_F(NetsimIniDiscoveryTest, ReadsGrpcAndWebSocketEndpointsFromIni) {
+    {
+        // http.port serves only REST routes and must not populate ws_endpoint.
+        IniFile ini(ini_path_);
+        ini.SetString("grpc.port", "8554");
+        ini.SetString("http.port", "5678");
+        ASSERT_TRUE(ini.Write());
+        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        EXPECT_EQ(endpoints.grpc_endpoint, "localhost:8554");
+        EXPECT_TRUE(endpoints.ws_endpoint.empty());
+    }
+    {
+        IniFile ini(ini_path_);
+        ini.SetString("grpc.port", "127.0.0.1:8554");
+        ini.SetString("ws.port", "[::1]:9012");
+        ASSERT_TRUE(ini.Write());
+        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        EXPECT_EQ(endpoints.grpc_endpoint, "127.0.0.1:8554");
+        EXPECT_EQ(endpoints.ws_endpoint, "[::1]:9012");
+    }
+    {
+        IniFile ini(ini_path_);
+        ini.SetString("grpc.port", "8554");
+        ini.SetString("ws.port", "localhost.attacker.example:9012");
+        ASSERT_TRUE(ini.Write());
+        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        EXPECT_EQ(endpoints.grpc_endpoint, "localhost:8554");
+        EXPECT_TRUE(endpoints.ws_endpoint.empty());
+    }
+}
+
+#if !defined(_WIN32)
+TEST_F(NetsimIniDiscoveryTest, RejectsSymlinkNetsimIni) {
+    const std::filesystem::path target_ini = discovery_dir_ / "target.ini";
+    ASSERT_TRUE(WriteNetsimIni(target_ini, "8554"));
+    ASSERT_EQ(::symlink(target_ini.c_str(), ini_path_.c_str()), 0);
+
+    const NetsimIniEndpoints endpoints = ReadNetsimIni();
+    EXPECT_TRUE(endpoints.grpc_endpoint.empty());
+    EXPECT_TRUE(endpoints.ws_endpoint.empty());
+}
+#endif
 
 }  // namespace
 }  // namespace android::goldfish::netsim
