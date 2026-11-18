@@ -38,6 +38,7 @@ cc_library(
         "//emulator/libs/async:async_api",
         "//emulator/libs/sensors:physical_model",
         "//emulator/libs/snapshottable",
+        "//emulator/libs/storage",
         "//emulator/libs/system",
         "//emulator/libs/system:virtual_clock",
         "//emulator/plugin/avd_universe",
@@ -210,6 +211,7 @@ cc_test(
         ":fake_avd_universe",
         ":multidisplay_config",
         "//emulator/libs/async:async_testing",
+        "//emulator/libs/storage",
         "//emulator/libs/test:googletest_main",
         # QOM stubs (qemu_stubs.c) for the gralloc_impl.so that :avd_universe
         # pulls in through //emulator/plugin/hal/multidisplay.

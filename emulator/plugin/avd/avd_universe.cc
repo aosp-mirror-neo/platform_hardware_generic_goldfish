@@ -26,6 +26,7 @@
 
 #include "android/base/system.h"
 #include "android/goldfish/constants.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace goldfish::avd {
 
@@ -48,11 +49,11 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
         // boot-properties rather than kernel cmdline; modern qemu-props ignores it.
         {"ro.opengles.version"s, absl::StrCat(opengles_version)},
     };
-    if (avd_props.hw_config.vm_heapSize > 0) {
+    if (avd_props.hw_config.vm_heapSize.MiB() > 0) {
         // Legacy guests (API <= 27) read dalvik.vm.heapsize from qemud
         // boot-properties; modern qemu-props ignores it in favor of bootconfig.
         boot_properties.emplace("dalvik.vm.heapsize"s,
-                                absl::StrCat(avd_props.hw_config.vm_heapSize, "m"));
+                                absl::StrCat(avd_props.hw_config.vm_heapSize.MiB(), "m"));
     }
     if (!avd_props.timezone.empty()) {
         // The guest copies it into persist.sys.timezone.
@@ -63,8 +64,7 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
 
 AvdUniverse::AvdUniverse(std::unique_ptr<AvdProperties> props,
                          const ::goldfish::system::VirtualClock& virtual_clock)
-        : props_(std::move(props))
-        , sensors_physical_model_(props_->hw_config, virtual_clock) {
+        : props_(std::move(props)), sensors_physical_model_(props_->hw_config, virtual_clock) {
     guest_status_.Reset(
             absl::UnixEpoch() +
             absl::Milliseconds(android::base::System::Get()->GetProcessTimes().wall_clock_ms));

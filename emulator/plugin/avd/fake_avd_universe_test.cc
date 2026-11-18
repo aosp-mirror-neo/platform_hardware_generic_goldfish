@@ -28,6 +28,7 @@
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/avd/multidisplay_config.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "input_service.pb.h"
 
 namespace goldfish::avd {
@@ -35,6 +36,8 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::android::base::operator""_B;
+using ::android::base::operator""_MiB;
 using ::android::emulation::v2::PointerAction;
 using ::android::emulation::v2::PointerEvent;
 using ::goldfish::grpc::v2::IInputDispatcher;
@@ -203,7 +206,7 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
     props.avd_api = 26;
     props.timezone = "America/Los_Angeles";
     props.hw_config.hw_lcd_density = 420;
-    props.hw_config.vm_heapSize = 256;
+    props.hw_config.vm_heapSize = 256_MiB;
 
     const auto map = BuildBootPropertiesMap(props, "back");
     EXPECT_THAT(map, testing::UnorderedElementsAre(
@@ -220,7 +223,7 @@ TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
     props.serial_number = 5556;
     props.avd_api = 37;
     props.hw_config.hw_lcd_density = 320;
-    props.hw_config.vm_heapSize = 0;
+    props.hw_config.vm_heapSize = 0_B;
 
     const auto map = BuildBootPropertiesMap(props, "none");
     EXPECT_THAT(map, testing::UnorderedElementsAre(testing::Pair("qemu.sf.fake_camera", "none"),

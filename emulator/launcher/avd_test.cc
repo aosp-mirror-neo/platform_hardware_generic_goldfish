@@ -27,11 +27,14 @@
 #include "avd_session_lock.h"
 #include "goldfish/file/file_lock.h"
 #include "goldfish/fsimage/qcow2.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "host-common/constants.h"
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::android::base::operator""_GiB;
+using ::android::base::operator""_MiB;
 using android::base::TestSystem;
 using android::base::TestTempDir;
 
@@ -668,7 +671,7 @@ TEST_F(AvdTest, ContentOverride) {
     EXPECT_FALSE(base::file::exists(original_avd_dir / "hardware-qemu.ini"));
 
     // Hardware config should still be loaded from the original config.ini and finalized.
-    EXPECT_EQ(avd->Hw().hw_ramSize, 2048);
+    EXPECT_EQ(avd->Hw().hw_ramSize, 2048_MiB);
 }
 
 TEST_F(AvdTest, FromAndroidBuild) {
@@ -1258,7 +1261,7 @@ TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
 
     ASSERT_OK_AND_ASSIGN(auto wear_avd, LoadAvd("wear_api37_avd"));
     EXPECT_EQ(wear_avd->GetDeviceType(), DeviceType::kWear);
-    EXPECT_EQ(wear_avd->Hw().hw_ramSize, 2048);
+    EXPECT_EQ(wear_avd->Hw().hw_ramSize, 2048_MiB);
 
     fs::path phone_dir = CreateTestAvd("phone_api37_avd", "android-37", 37);
     WriteToFile(phone_dir / "config.ini",
@@ -1268,7 +1271,57 @@ TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
 
     ASSERT_OK_AND_ASSIGN(auto phone_avd, LoadAvd("phone_api37_avd"));
     EXPECT_EQ(phone_avd->GetDeviceType(), DeviceType::kPhone);
-    EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096);
+    EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096_MiB);
+}
+
+TEST_F(AvdTest, RamAndHeapSizeUnitSuffixes) {
+    // Use API 26 (min RAM 1536 MiB) with 1792 MiB RAM so vm.heapSize=512M sits strictly
+    // between the 448 MiB floor (RAM/4) and the 576 MiB FinalizeRamAndHeapSize cap.
+    fs::path m_dir = CreateTestAvd("unit_suffix_m_avd", "android-26", 26);
+    WriteToFile(m_dir / "config.ini",
+                "target=android-26\nimage.sysdir.1=sysimg\n"
+                "hw.ramSize=1792M\nvm.heapSize=512M\n"
+                "hw.lcd.width=1080\nhw.lcd.height=1920\nhw.lcd.density=420\n");
+
+    ASSERT_OK_AND_ASSIGN(auto m_avd, LoadAvd("unit_suffix_m_avd"));
+    EXPECT_EQ(m_avd->Hw().hw_ramSize, 1792_MiB);
+    EXPECT_EQ(m_avd->Hw().vm_heapSize, 512_MiB);
+
+    ASSERT_OK(m_avd->PrepareWritableState());
+    IniFile m_hw_qemu(m_dir / "hardware-qemu.ini");
+    ASSERT_TRUE(m_hw_qemu.Read());
+    EXPECT_EQ(m_hw_qemu.GetString("hw.ramSize"), "1792");
+    EXPECT_EQ(m_hw_qemu.GetInt("hw.ramSize", 0), 1792);
+    EXPECT_EQ(m_hw_qemu.GetString("vm.heapSize"), "512");
+    EXPECT_EQ(m_hw_qemu.GetInt("vm.heapSize", 0), 512);
+
+    fs::path g_dir = CreateTestAvd("unit_suffix_g_avd", "android-30", 30);
+    WriteToFile(g_dir / "config.ini",
+                "target=android-30\nimage.sysdir.1=sysimg\n"
+                "hw.ramSize=4G\nvm.heapSize=576M\n"
+                "hw.lcd.width=1080\nhw.lcd.height=1920\nhw.lcd.density=420\n");
+
+    ASSERT_OK_AND_ASSIGN(auto g_avd, LoadAvd("unit_suffix_g_avd"));
+    EXPECT_EQ(g_avd->Hw().hw_ramSize, 4_GiB);
+    EXPECT_EQ(g_avd->Hw().vm_heapSize, 576_MiB);
+
+    ASSERT_OK(g_avd->PrepareWritableState());
+    IniFile g_hw_qemu(g_dir / "hardware-qemu.ini");
+    ASSERT_TRUE(g_hw_qemu.Read());
+    EXPECT_EQ(g_hw_qemu.GetString("hw.ramSize"), "4096");
+    EXPECT_EQ(g_hw_qemu.GetInt("hw.ramSize", 0), 4096);
+    EXPECT_EQ(g_hw_qemu.GetString("vm.heapSize"), "576");
+    EXPECT_EQ(g_hw_qemu.GetInt("vm.heapSize", 0), 576);
+
+    fs::path k_dir = CreateTestAvd("unit_suffix_k_avd", "android-26", 26);
+    WriteToFile(k_dir / "config.ini",
+                "target=android-26\nimage.sysdir.1=sysimg\n"
+                "hw.ramSize=1835008K\nvm.heapSize=524288K\n"
+                "hw.lcd.width=1080\nhw.lcd.height=1920\nhw.lcd.density=420\n");
+
+    ASSERT_OK_AND_ASSIGN(auto k_avd, LoadAvd("unit_suffix_k_avd"));
+    EXPECT_EQ(k_avd->Hw().hw_ramSize, 1792_MiB);
+    EXPECT_EQ(k_avd->Hw().vm_heapSize, 512_MiB);
 }
 
 TEST_F(AvdTest, MultiDisplayCliOptionPopulatesAndOverridesSecondaryDisplays) {

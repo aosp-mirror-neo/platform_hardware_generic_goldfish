@@ -37,9 +37,33 @@ def formatBoolForCpp(val, propName):
     sys.stderr.write("Property '%s': Invalid boolean default '%s'\n" % (propName, val))
     sys.exit(1)
 
-def formatDiskSizeForCpp(val, propName):
+def formatDiskUnitForCpp(unit, propName):
+    """convert an ini diskSize default unit into a StorageCapacity::Unit enum"""
+    unitMap = {
+        '': '::android::base::StorageCapacity::Unit::kB',
+        'B': '::android::base::StorageCapacity::Unit::kB',
+        'K': '::android::base::StorageCapacity::Unit::kKiB',
+        'KB': '::android::base::StorageCapacity::Unit::kKiB',
+        'KIB': '::android::base::StorageCapacity::Unit::kKiB',
+        'M': '::android::base::StorageCapacity::Unit::kMiB',
+        'MB': '::android::base::StorageCapacity::Unit::kMiB',
+        'MIB': '::android::base::StorageCapacity::Unit::kMiB',
+        'G': '::android::base::StorageCapacity::Unit::kGiB',
+        'GB': '::android::base::StorageCapacity::Unit::kGiB',
+        'GIB': '::android::base::StorageCapacity::Unit::kGiB',
+        'T': '::android::base::StorageCapacity::Unit::kTiB',
+        'TB': '::android::base::StorageCapacity::Unit::kTiB',
+        'TIB': '::android::base::StorageCapacity::Unit::kTiB',
+    }
+    key = unit.strip().upper()
+    if key not in unitMap:
+        sys.stderr.write("Property '%s': Invalid diskSize unit '%s'\n" % (propName, unit))
+        sys.exit(1)
+    return unitMap[key]
+
+def formatDiskSizeForCpp(val, propName, defaultUnit):
     """convert an ini diskSize value into a StorageCapacity literal"""
-    m = re.match(r'^(\d+)\s*([bBkKmMgGtT]?)$', val.strip())
+    m = re.match(r'^(\d+)\s*([a-zA-Z]*)$', val.strip())
     if not m:
         sys.stderr.write("Property '%s': Invalid diskSize default '%s'\n" % (propName, val))
         sys.exit(1)
@@ -47,11 +71,25 @@ def formatDiskSizeForCpp(val, propName):
         '': '_B',
         'B': '_B',
         'K': '_KiB',
+        'KB': '_KiB',
+        'KIB': '_KiB',
         'M': '_MiB',
+        'MB': '_MiB',
+        'MIB': '_MiB',
         'G': '_GiB',
+        'GB': '_GiB',
+        'GIB': '_GiB',
         'T': '_TiB',
+        'TB': '_TiB',
+        'TIB': '_TiB',
     }
-    return m.group(1) + unitMap[m.group(2).upper()]
+    suffix = m.group(2).upper()
+    if not suffix:
+        suffix = defaultUnit.strip().upper()
+    if suffix not in unitMap:
+        sys.stderr.write("Property '%s': Invalid diskSize default '%s'\n" % (propName, val))
+        sys.exit(1)
+    return m.group(1) + unitMap[suffix]
 
 # a dictionary that maps item types as they appear in the .ini
 # file into macro names in the generated C header
@@ -97,6 +135,7 @@ class Item:
     def __init__(self,name):
         self.name     = name
         self.type     = type
+        self.unit     = ""
         self.default  = None
         self.abstract = ""
         self.description = ""
@@ -105,6 +144,8 @@ class Item:
     def add(self,key,val):
         if key == 'type':
             self.type = val
+        elif key == 'unit':
+            self.unit = val
         elif key == 'enum':
             # Build list of enumerated values
             self.enum_values = [ s.strip() for s in val.split(',') ]
@@ -186,13 +227,22 @@ for item in items:
     varAbstract = quoteStringForC(item.abstract)
     varDesc     = quoteStringForC(item.description)
 
+    if item.unit and item.type != 'diskSize':
+        sys.stderr.write("Property '%s': 'unit' is only valid for diskSize properties\n" % \
+                item.name)
+        sys.exit(1)
+
     if item.type == 'string':
         # quote default value for strings
         varDefault = quoteStringForC(varDefault)
     elif item.type == 'boolean':
         varDefault = formatBoolForCpp(varDefault, item.name)
     elif item.type == 'diskSize':
-        varDefault = formatDiskSizeForCpp(varDefault, item.name)
+        varDefault = formatDiskSizeForCpp(varDefault, item.name, item.unit)
+        varUnit = formatDiskUnitForCpp(item.unit, item.name)
+        out.write("%s(\n  %s,\n  %s,\n  %s,\n  %s,\n  %s,\n  %s)\n\n" % \
+                (varMacro,varName,varNameStr,varDefault,varAbstract,varDesc,varUnit))
+        continue
 
     out.write("%s(\n  %s,\n  %s,\n  %s,\n  %s,\n  %s)\n\n" % \
             (varMacro,varName,varNameStr,varDefault,varAbstract,varDesc))

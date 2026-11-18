@@ -179,6 +179,7 @@ cc_test(
     deps = [
         ":capabilities_service",
         "//emulator/libs/hardware_config:fake_hardware_config",
+        "//emulator/libs/storage",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "//emulator/plugin/avd:avd_properties",

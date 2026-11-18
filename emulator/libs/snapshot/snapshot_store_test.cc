@@ -64,8 +64,9 @@ TEST(MakeSnapshotVersionTest, LayoutAndHistory) {
     // History: 2 -> 3 for the snapshots/<name>/renderer layout (b/574891578),
     // 3 -> 4 for the VM state moving to snapshots.qcow2 (b/576262656),
     // 4 -> 5 for Location::accuracy in avd_info VMState,
-    // 5 -> 6 for virtio-serial-pci max_ports capped from 31 to 8.
-    EXPECT_EQ(kSnapshotVersionBase, 6);
+    // 5 -> 6 for virtio-serial-pci max_ports capped from 31 to 8,
+    // 6 -> 7 for hw.ramSize and vm.heapSize changing from int32 to StorageCapacity (b/586653613).
+    EXPECT_EQ(kSnapshotVersionBase, 7);
 }
 
 TEST(MakeSnapshotVersionTest, GpuDeviceField) {

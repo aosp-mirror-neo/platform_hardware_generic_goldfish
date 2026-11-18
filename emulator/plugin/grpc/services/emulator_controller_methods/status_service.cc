@@ -42,7 +42,8 @@ std::unordered_map<std::string, std::string> getQemuConfig(
 #define HWCFG_INT(n, s, d, a, t) cfg[s] = std::to_string(hw.n);
 #define HWCFG_STRING(n, s, d, a, t) cfg[s] = hw.n;
 #define HWCFG_DOUBLE(n, s, d, a, t) cfg[s] std::to_string(hw.n);
-#define HWCFG_DISKSIZE(n, s, d, a, t) cfg[s] = hw.n.String();
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) \
+    cfg[s] = android::goldfish::HardwareConfig::FormatDiskSize(hw.n, u);
 
 #include "avd/hw-config-defs.h"
 

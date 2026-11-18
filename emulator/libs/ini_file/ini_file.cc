@@ -395,25 +395,6 @@ bool IsBoolFalse(std::string_view value) {
     return value == "no" || value == "false" || value == "0";
 }
 
-// If not nullptr, |*out_malformed| is set to true if |value_str| is malformed.
-StorageCapacity ParseDiskSize(std::string_view value_str, StorageCapacity default_value,
-                              bool* out_malformed) {
-    const auto parsed = StorageCapacity::Parse(value_str);
-    if (parsed.ok()) {
-        if (out_malformed) {
-            *out_malformed = false;
-        }
-
-        return *parsed;
-    } else {
-        if (out_malformed) {
-            *out_malformed = true;
-        }
-
-        return default_value;
-    }
-}
-
 template <typename T, typename Parser>
 T ParseNumericValue(std::string_view value, std::string_view key, T default_value,
                     std::string_view type_name, Parser parser) {
@@ -476,20 +457,18 @@ bool IniFile::GetBool(std::string_view key, bool default_value) const {
 bool IniFile::GetBool(std::string_view key, std::string_view default_value) const {
     return GetBool(key, IsBoolTrue(default_value));
 }
-StorageCapacity IniFile::GetDiskSize(std::string_view key, StorageCapacity default_value) const {
-    auto value = GetString(key);
+
+StorageCapacity IniFile::GetDiskSize(std::string_view key, StorageCapacity default_value,
+                                     StorageCapacity::Unit default_unit) const {
+    const std::string value = GetString(key);
     if (value.empty()) {
         return default_value;
     }
-    bool malformed = false;
-    StorageCapacity result = ParseDiskSize(value, default_value, &malformed);
-
-    LOG_IF(INFO, malformed) << "Malformed DiskSize value " << value << " for key " << key;
-    return result;
-}
-
-StorageCapacity IniFile::GetDiskSize(std::string_view key, std::string_view default_value) const {
-    return GetDiskSize(key, ParseDiskSize(default_value, 0, nullptr));
+    if (auto parsed = StorageCapacity::Parse(value, default_unit); parsed.ok()) {
+        return *parsed;
+    }
+    LOG(INFO) << "Malformed DiskSize value " << value << " for key " << key;
+    return default_value;
 }
 
 void IniFile::UpdateData(std::string key, std::string value) {

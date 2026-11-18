@@ -31,9 +31,30 @@ namespace android::base {
 
 namespace {
 
+absl::StatusOr<unsigned> UnitShift(const StorageCapacity::Unit unit) {
+    switch (unit) {
+    case StorageCapacity::Unit::kB:
+        return 0U;
+    case StorageCapacity::Unit::kKiB:
+        return 10U;
+    case StorageCapacity::Unit::kMiB:
+        return 20U;
+    case StorageCapacity::Unit::kGiB:
+        return 30U;
+    case StorageCapacity::Unit::kTiB:
+        return 40U;
+    }
+    return absl::InvalidArgumentError(absl::StrCat("Unsupported storage capacity default unit: ",
+                                                   static_cast<unsigned>(unit)));
+}
+
 absl::StatusOr<unsigned> ParseUnitShift(const std::string_view suffix,
-                                        const std::string_view full_str) {
-    if (suffix.empty() || absl::EqualsIgnoreCase(suffix, "b")) {
+                                        const std::string_view full_str,
+                                        const StorageCapacity::Unit default_unit) {
+    if (suffix.empty()) {
+        return UnitShift(default_unit);
+    }
+    if (absl::EqualsIgnoreCase(suffix, "b")) {
         return 0U;
     }
 
@@ -64,7 +85,8 @@ absl::StatusOr<unsigned> ParseUnitShift(const std::string_view suffix,
     return shift;
 }
 
-absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
+absl::StatusOr<uint64_t> ParseFromString(const std::string_view str,
+                                         const StorageCapacity::Unit default_unit) {
     uint64_t result = 0U;
     const char* const begin = str.data();
     const char* const end = begin + str.size();
@@ -81,7 +103,7 @@ absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
     }
 
     const std::string_view suffix(ptr, static_cast<size_t>(end - ptr));
-    absl::StatusOr<unsigned> shift = ParseUnitShift(suffix, str);
+    absl::StatusOr<unsigned> shift = ParseUnitShift(suffix, str, default_unit);
     if (!shift.ok()) {
         return shift.status();
     }
@@ -130,7 +152,12 @@ std::string StorageCapacity::String() const {
 }
 
 absl::StatusOr<StorageCapacity> StorageCapacity::Parse(const std::string_view str) {
-    absl::StatusOr<uint64_t> parsed_bytes = ParseFromString(str);
+    return Parse(str, Unit::kB);
+}
+
+absl::StatusOr<StorageCapacity> StorageCapacity::Parse(const std::string_view str,
+                                                       const Unit default_unit) {
+    absl::StatusOr<uint64_t> parsed_bytes = ParseFromString(str, default_unit);
     if (!parsed_bytes.ok()) {
         return parsed_bytes.status();
     }

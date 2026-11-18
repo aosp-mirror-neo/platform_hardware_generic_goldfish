@@ -14,7 +14,9 @@
 
 #include "android/goldfish/hardware_config.h"
 
+#include <cstdint>
 #include <filesystem>
+#include <string>
 
 #include "android/goldfish/ini_file.h"
 #include "goldfish/storage/storage_capacity.h"
@@ -32,7 +34,7 @@ HardwareConfig::HardwareConfig() {
 #define HWCFG_INT(n, s, d, a, t) n = d;
 #define HWCFG_STRING(n, s, d, a, t) n = d;
 #define HWCFG_DOUBLE(n, s, d, a, t) n = d;
-#define HWCFG_DISKSIZE(n, s, d, a, t) n = d;
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) n = d;
 
 #include "avd/hw-config-defs.h"
 }
@@ -43,7 +45,7 @@ void HardwareConfig::Load(const IniFile& ini) {
 #define HWCFG_INT(n, s, d, a, t) (n) = ini.GetInt(s, d);
 #define HWCFG_STRING(n, s, d, a, t) (n) = ini.GetString(s, d);
 #define HWCFG_DOUBLE(n, s, d, a, t) (n) = ini.GetDouble(s, d);
-#define HWCFG_DISKSIZE(n, s, d, a, t) (n) = ini.GetDiskSize(s, d);
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) (n) = ini.GetDiskSize(s, d, u);
 
 #include "avd/hw-config-defs.h"
 }
@@ -72,12 +74,21 @@ void HardwareConfig::ApplyDefaults(const fs::path& sdk_root_path, const fs::path
     hw_gltransport = "virtio-gpu-pipe";
 }
 
+std::string HardwareConfig::FormatDiskSize(StorageCapacity value,
+                                           StorageCapacity::Unit default_unit) {
+    constexpr uint64_t kMiBMask = (1ULL << 20U) - 1ULL;
+    if (default_unit == StorageCapacity::Unit::kMiB && (value.Bytes() & kMiBMask) == 0U) {
+        return std::to_string(value.MiB());
+    }
+    return value.String();
+}
+
 void HardwareConfig::Write(IniFile* ini) const {
 #define HWCFG_BOOL(n, s, d, a, t) ini->SetBool(s, n);
 #define HWCFG_INT(n, s, d, a, t) ini->SetInt(s, n);
 #define HWCFG_STRING(n, s, d, a, t) ini->SetString(s, n);
 #define HWCFG_DOUBLE(n, s, d, a, t) ini->SetDouble(s, n);
-#define HWCFG_DISKSIZE(n, s, d, a, t) ini->SetDiskSize(s, n);
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) ini->SetString(s, FormatDiskSize(n, u));
 
 #include "avd/hw-config-defs.h"
 }

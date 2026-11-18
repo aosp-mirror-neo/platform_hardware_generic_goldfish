@@ -349,8 +349,8 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({"androidboot.selinux", "permissive"});
     }
 
-    if (hw.vm_heapSize > 0) {
-        params.push_back({dalvikVmHeapsizeProp, absl::StrFormat("%dm", hw.vm_heapSize)});
+    if (hw.vm_heapSize.MiB() > 0) {
+        params.push_back({dalvikVmHeapsizeProp, absl::StrCat(hw.vm_heapSize.MiB(), "m")});
     }
 
     // Camera config.

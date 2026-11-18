@@ -70,7 +70,10 @@ namespace goldfish::snapshot {
 //   5 -> 6: virtio-serial-pci max_ports capped from 31 to 8; QEMU's
 //           virtio_serial_load_device rejects snapshots saved with a larger
 //           max_nr_ports.
-inline constexpr int kSnapshotVersionBase = 6;
+//   6 -> 7: hardware-properties.ini changed hw.ramSize and vm.heapSize from
+//           int32 (4 bytes) to StorageCapacity (8 bytes) in avd_info VMState
+//           (b/586653613).
+inline constexpr int kSnapshotVersionBase = 7;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 

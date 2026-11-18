@@ -195,6 +195,7 @@ cc_test(
         ":perf_stat_reporter",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/hardware_config:fake_hardware_config",
+        "//emulator/libs/storage",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
     ],
@@ -204,9 +205,6 @@ cc_library(
     name = "studio_config",
     srcs = ["studio_config.cc"],
     hdrs = ["include/goldfish/metrics/studio_config.h"],
-    implementation_deps = [
-        "@tinyxml2",
-    ],
     includes = ["include"],
     tags = ["no-tidy"],
     visibility = ["//visibility:public"],
@@ -219,6 +217,9 @@ cc_library(
         "@abseil-cpp//absl/time",
         "@protobuf",
         "@studio_stats//:analytics_settings_cc_proto",
+    ],
+    implementation_deps = [
+        "@tinyxml2",
     ],
 )
 

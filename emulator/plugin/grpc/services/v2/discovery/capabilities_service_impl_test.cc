@@ -23,6 +23,7 @@
 #include "capabilities_service.grpc.pb.h"
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/avd_universe.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "goldfish/system/testing/fake_clocks.h"
 
 #ifdef DeviceCapabilities
@@ -32,6 +33,7 @@
 namespace goldfish::grpc::v2 {
 namespace {
 
+using ::android::base::operator""_MiB;
 using ::android::emulation::v2::AccessMode;
 using ::android::emulation::v2::CapabilitiesService;
 using ::android::emulation::v2::ChargerSource;
@@ -96,7 +98,7 @@ class CapabilitiesServiceTest : public ::testing::Test {
         props->build_id = "AP2A.240805.005";
         props->hw_config = FakeHardwareConfig::GetHwConfig();
         props->hw_config.hw_cpu_ncore = 4;
-        props->hw_config.hw_ramSize = 4096;
+        props->hw_config.hw_ramSize = 4096_MiB;
         props->hw_config.hw_lcd_width = 1080;
         props->hw_config.hw_lcd_height = 2424;
         props->hw_config.hw_lcd_density = 428;

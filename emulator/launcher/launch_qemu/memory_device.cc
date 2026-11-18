@@ -19,7 +19,7 @@
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "absl/strings/numbers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/base/system.h"
@@ -33,39 +33,50 @@
 namespace android::goldfish {
 
 absl::Status MemoryDevice::initialize(const EmulatorConfig& emulator) {
+    using base::operator""_B;
+    using base::operator""_GiB;
+
     const Avd& avd = emulator.avd();
     auto hw = avd.Hw();
-    mMemorySizeMiB = hw.hw_ramSize;
-    if (mMemorySizeMiB <= 0) {
+    StorageCapacity memory_size = hw.hw_ramSize;
+    if (memory_size == 0_B) {
         LOG(WARNING) << "RAM size not specified in AVD, defaulting to 2GiB";
-        mMemorySizeMiB = 2048;
+        memory_size = 2_GiB;
     }
     if (emulator.opts().memory != nullptr) {
-        if (!absl::SimpleAtoi(emulator.opts().memory, &mMemorySizeMiB)) {
-            return absl::InvalidArgumentError(
-                    absl::StrCat("Failed to parse -memory flag: ", emulator.opts().memory));
+        absl::StatusOr<StorageCapacity> parsed_memory =
+                StorageCapacity::Parse(emulator.opts().memory, StorageCapacity::Unit::kMiB);
+        if (!parsed_memory.ok()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid -memory flag value '", emulator.opts().memory,
+                    "': ", parsed_memory.status().message(),
+                    ". Specify a non-negative integer in MiB (e.g. 2048) or with a unit suffix "
+                    "(e.g. 4G, 512M, 1048576K)."));
         }
+        memory_size = *parsed_memory;
     }
 
-    ASSIGN_OR_RETURN(int minRam,
+    ASSIGN_OR_RETURN(StorageCapacity min_ram,
                      MemoryConfig::CalculateMinimumRam(hw, avd.ApiLevel(), avd.GetDeviceType()));
 
     if (emulator.opts().lowram) {
         LOG(INFO) << "Resetting min RAM to 0; [reason='lowram_flag_active', api_level="
                   << avd.ApiLevel() << ", device_type=" << static_cast<int>(avd.GetDeviceType())
                   << "]";
-        minRam = 0;
+        min_ram = 0_B;
     }
 
-    if (mMemorySizeMiB < minRam) {
+    if (memory_size < min_ram) {
         LOG(INFO) << "Enforcing minimum RAM requirement; "
                   << "[reason='api_or_device_constraint', "
-                  << "original_mib=" << mMemorySizeMiB << ", "
-                  << "target_mib=" << minRam << ", "
+                  << "original_mib=" << memory_size.MiB() << ", "
+                  << "target_mib=" << min_ram.MiB() << ", "
                   << "api_level=" << avd.ApiLevel() << ", "
                   << "device_type=" << static_cast<int>(avd.GetDeviceType()) << "]";
-        mMemorySizeMiB = minRam;
+        memory_size = min_ram;
     }
+
+    mMemorySizeMiB = memory_size.MiB();
 
     // TODO re-enable space checking when snapshots are supported.
     /*auto ram = StorageCapacity(mMemorySizeMiB, StorageCapacity::Unit::MiB);
