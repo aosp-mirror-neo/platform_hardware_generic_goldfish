@@ -268,6 +268,33 @@ TEST(AvdInfoDeviceTest, OmitsUnknownHostTimezone) {
                 Not(HasSubstr(",timezone=")));
 }
 
+TEST(AvdInfoDeviceTest, PassesHostTimezonePropertyOnEveryBoot) {
+    EXPECT_THAT(GetAvdStartProperties(AndroidOptions{}, "Europe/Paris", /*factory_boot=*/false),
+                ::testing::AllOf(Not(HasSubstr(",timezone=")),
+                                 HasSubstr(",host_timezone=Europe/Paris,")));
+    EXPECT_THAT(GetAvdStartProperties(AndroidOptions{}, "Europe/Paris", /*factory_boot=*/true),
+                ::testing::AllOf(HasSubstr(",timezone=Europe/Paris,"),
+                                 HasSubstr(",host_timezone=Europe/Paris,")));
+}
+
+TEST(AvdInfoDeviceTest, PassesHostTimezonePropertyAlongsideRequestedTimezone) {
+    std::string timezone = "America/New_York";
+    const AndroidOptions opts{.timezone = timezone.data()};
+    EXPECT_THAT(GetAvdStartProperties(opts, "Europe/Paris", /*factory_boot=*/false),
+                ::testing::AllOf(HasSubstr(",timezone=America/New_York,"),
+                                 HasSubstr(",host_timezone=Europe/Paris,")));
+    EXPECT_THAT(GetAvdStartProperties(opts, "Europe/Paris", /*factory_boot=*/true),
+                ::testing::AllOf(HasSubstr(",timezone=America/New_York,"),
+                                 HasSubstr(",host_timezone=Europe/Paris,")));
+}
+
+TEST(AvdInfoDeviceTest, OmitsEmptyOrUnknownHostTimezoneProperty) {
+    EXPECT_THAT(GetAvdStartProperties(AndroidOptions{}, std::nullopt, /*factory_boot=*/false),
+                Not(HasSubstr(",host_timezone=")));
+    EXPECT_THAT(GetAvdStartProperties(AndroidOptions{}, "", /*factory_boot=*/false),
+                Not(HasSubstr(",host_timezone=")));
+}
+
 TEST(AvdInfoDeviceTest, PassesMonitorAdbWhenEnabled) {
     std::string monitor_adb = "1";
     const AndroidOptions opts{.monitor_adb = monitor_adb.data()};

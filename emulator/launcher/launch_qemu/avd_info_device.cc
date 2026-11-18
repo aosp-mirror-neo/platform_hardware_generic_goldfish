@@ -115,6 +115,11 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
         params.emplace_back("timezone", *timezone);
     }
 
+    if (const std::optional<std::string>& host_timezone = emulator.host_timezone();
+        host_timezone.has_value() && !host_timezone->empty()) {
+        params.emplace_back("host_timezone", *host_timezone);
+    }
+
     std::string_view snapshot_name = SnapshotDevice::get_snapshot_name(emulator);
     params.emplace_back("snapshot_name", snapshot_name);
     params.emplace_back("snapshot_update_time",

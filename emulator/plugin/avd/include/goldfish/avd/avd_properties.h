@@ -53,6 +53,7 @@ struct AvdProperties {
     // The zoneinfo name of the timezone that the guest switches to when it boots (e.g.
     // "Europe/Paris"), or empty to keep the timezone of the guest.
     std::string timezone;
+    std::string host_timezone;
 
     android::goldfish::HardwareConfig hw_config;
 };

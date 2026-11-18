@@ -113,6 +113,8 @@ absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
     device_info->set_arch(avdprops.avd_abi);
     if (!avdprops.timezone.empty()) {
         device_info->set_timezone(avdprops.timezone);
+    } else if (!avdprops.host_timezone.empty()) {
+        device_info->set_timezone(avdprops.host_timezone);
     }
 
     // Hold the ptr until we're done initializing, after that the stub has access to the channel.

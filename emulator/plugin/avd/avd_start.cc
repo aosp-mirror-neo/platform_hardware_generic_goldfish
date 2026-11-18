@@ -341,6 +341,10 @@ void avd_info_set_timezone(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).timezone = value;
 }
 
+void avd_info_set_host_timezone(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).host_timezone = value ? value : "";
+}
+
 void avd_info_unrealize(DeviceState* dev) {
     VLOG(1) << "avd_info_unrealize";
     SetGlobalAvdUniverse(nullptr);
@@ -464,6 +468,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
                                   avd_info_set_dump_perf_stat_path);
     object_class_property_add_str(oc, "icc_profile", nullptr, avd_info_set_icc_profile);
     object_class_property_add_str(oc, "timezone", nullptr, avd_info_set_timezone);
+    object_class_property_add_str(oc, "host_timezone", nullptr, avd_info_set_host_timezone);
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = avd_info_realize;
