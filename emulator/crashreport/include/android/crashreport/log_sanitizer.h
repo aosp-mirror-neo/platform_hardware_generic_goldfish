@@ -30,9 +30,10 @@ inline constexpr std::string_view kRedactedPlaceholder = "<redacted>";
  * Replaces host filesystem paths (including unquoted paths containing spaces or
  * non-ASCII characters), custom AVD and snapshot names (preserving
  * `default_boot`), sensitive CLI flag arguments, sensitive `key=value` device
- * properties (including QEMU `,,`-escaped commas), and credential-bearing URLs
- * with `kRedactedPlaceholder`, while preserving relative source `file:line`
- * locations and technical diagnostic text.
+ * properties (including QEMU `,,`-escaped commas and values containing plain
+ * spaces), and credential-bearing URLs with `kRedactedPlaceholder`, while
+ * preserving relative source `file:line` locations and technical diagnostic
+ * text.
  *
  * @param message Raw diagnostic log text or multi-line breadcrumb buffer.
  * @return A copy of `message` with sensitive tokens replaced by `<redacted>`.

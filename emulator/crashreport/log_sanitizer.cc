@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -197,6 +198,19 @@ constexpr auto kNonNameSnapshotWords = std::to_array<std::string_view>({
     "version",
 });
 static_assert(std::ranges::is_sorted(kNonNameSnapshotWords));
+
+// QEMU options whose argument is a comma-separated `key=value` list.
+constexpr auto kQemuOptionListFlags = std::to_array<std::string_view>({
+    "blockdev",
+    "chardev",
+    "device",
+    "drive",
+    "fsdev",
+    "global",
+    "netdev",
+    "object",
+});
+static_assert(std::ranges::is_sorted(kQemuOptionListFlags));
 
 // Normalizes `input` onto a stack buffer (lowercasing ASCII and optionally
 // mapping '_' to '-') for O(log N) binary search without heap allocation.
@@ -426,26 +440,35 @@ TokenParts SplitTokenPunctuation(std::string_view token) {
     };
 }
 
+// Returns the position of the first comma that separates QEMU options, or
+// npos. QEMU escapes a literal comma inside a value as `,,`.
+size_t FindUnescapedComma(std::string_view text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != ',') {
+            continue;
+        }
+        if (i + 1 < text.size() && text[i + 1] == ',') {
+            ++i;
+            continue;
+        }
+        return i;
+    }
+    return std::string_view::npos;
+}
+
 // Splits a QEMU comma-delimited option string (such as
 // `avdstart,avd_display_name=Doe,, Jane,snapshot_name=work`) on single commas
 // while keeping QEMU's escaped double commas (`,,`) inside a single property.
 absl::InlinedVector<std::string_view, 16> SplitQemuCommaOptions(std::string_view input) {
     absl::InlinedVector<std::string_view, 16> segments;
-    size_t seg_start = 0;
-    size_t i = 0;
-    while (i < input.size()) {
-        if (input[i] == ',') {
-            if (i + 1 < input.size() && input[i + 1] == ',') {
-                i += 2;
-                continue;
-            }
-            segments.push_back(input.substr(seg_start, i - seg_start));
-            seg_start = i + 1;
+    while (true) {
+        const size_t comma = FindUnescapedComma(input);
+        segments.push_back(input.substr(0, comma));
+        if (comma == std::string_view::npos) {
+            return segments;
         }
-        ++i;
+        input.remove_prefix(comma + 1);
     }
-    segments.push_back(input.substr(seg_start));
-    return segments;
 }
 
 bool IsSensitiveValueToken(std::string_view value) {
@@ -458,11 +481,18 @@ bool IsSensitiveValueToken(std::string_view value) {
     return StartsLikePath(value) || ContainsKnownHostPathMarker(value) || HasUrlCredentials(value);
 }
 
-void AppendSanitizedSingleKeyValue(std::string_view segment, std::string* out) {
+// Appends `segment`, redacting its value when sensitive. Returns the original
+// text of the redacted value, or nullopt when the segment was kept.
+std::optional<std::string_view> AppendSanitizedSingleKeyValue(std::string_view segment,
+                                                              std::string* out) {
     const size_t eq = segment.find('=');
     if (eq == std::string_view::npos || eq == 0) {
-        absl::StrAppend(out, IsSensitiveValueToken(segment) ? kRedactedPlaceholder : segment);
-        return;
+        if (!IsSensitiveValueToken(segment)) {
+            absl::StrAppend(out, segment);
+            return std::nullopt;
+        }
+        absl::StrAppend(out, kRedactedPlaceholder);
+        return segment;
     }
 
     std::string_view key = segment.substr(0, eq);
@@ -475,41 +505,51 @@ void AppendSanitizedSingleKeyValue(std::string_view segment, std::string* out) {
         absl::EqualsIgnoreCase(key, "snapshot-name")) {
         if (!val.empty() && val != kDefaultBootSnapshot) {
             absl::StrAppend(out, segment.substr(0, eq + 1), kRedactedPlaceholder);
-            return;
+            return val;
         }
         absl::StrAppend(out, segment);
-        return;
+        return std::nullopt;
     }
     if (IsSensitiveKeyName(key, written_as_flag) || IsSensitiveValueToken(val)) {
         absl::StrAppend(out, segment.substr(0, eq + 1), kRedactedPlaceholder);
-        return;
+        return val;
     }
     absl::StrAppend(out, segment);
+    return std::nullopt;
 }
 
-void AppendSanitizedCoreToken(std::string_view core, std::string* out) {
+struct CoreTokenResult {
+    // Original text of the token's last value when it was redacted.
+    std::optional<std::string_view> redacted_value;
+    // The token holds several comma-separated QEMU options.
+    bool in_option_list = false;
+};
+
+CoreTokenResult AppendSanitizedCoreToken(std::string_view core, std::string* out) {
     if (core.empty()) {
-        return;
+        return {};
     }
     if (StartsLikePath(core) || HasUrlCredentials(core) || (core[0] == '@' && core.size() > 1)) {
         absl::StrAppend(out, kRedactedPlaceholder);
-        return;
+        return {};
     }
     if (core.find('=') != std::string_view::npos) {
         const auto segments = SplitQemuCommaOptions(core);
+        CoreTokenResult result{.in_option_list = segments.size() > 1};
         for (size_t i = 0; i < segments.size(); ++i) {
             if (i > 0) {
                 out->push_back(',');
             }
-            AppendSanitizedSingleKeyValue(segments[i], out);
+            result.redacted_value = AppendSanitizedSingleKeyValue(segments[i], out);
         }
-        return;
+        return result;
     }
     if (ContainsKnownHostPathMarker(core)) {
         absl::StrAppend(out, kRedactedPlaceholder);
-        return;
+        return {};
     }
     absl::StrAppend(out, core);
+    return {};
 }
 
 std::string_view LastWordBefore(std::string_view prefix) {
@@ -550,6 +590,16 @@ struct RawSpan {
 };
 
 using SpanList = absl::InlinedVector<RawSpan, 32>;
+
+// An apostrophe right after a letter or digit (`Jane's`, `José's`, `Chris'`)
+// is part of the word. After whitespace or punctuation it opens a quote.
+bool IsWordApostrophe(std::string_view message, size_t pos, size_t word_start) {
+    if (message[pos] != '\'' || pos <= word_start) {
+        return false;
+    }
+    const auto prev = static_cast<unsigned char>(message[pos - 1]);
+    return absl::ascii_isalnum(prev) || prev >= 0x80;
+}
 
 // Partitions `message` into alternating leading-whitespace + token spans
 // without copying characters. Three non-trivial lexical rules are handled here
@@ -602,7 +652,8 @@ SpanList TokenizePreservingQuotes(std::string_view message) {
 
         const size_t start = i;
         bool saw_equals = false;
-        while (i < message.size() && message[i] != '\'' && message[i] != '"') {
+        while (i < message.size() &&
+               ((message[i] != '\'' && message[i] != '"') || IsWordApostrophe(message, i, start))) {
             if (message[i] == '=') {
                 saw_equals = true;
             }
@@ -665,6 +716,164 @@ size_t CountSpacedPathContinuation(const SpanList& spans, size_t start_idx) {
         consumed += match_offset + 1;
         probe = start_idx + consumed + 1;
     }
+    return consumed;
+}
+
+// True for a word that starts a new CLI flag (`-no-window`, `--port`).
+bool LooksLikeCliFlag(std::string_view word) {
+    return word.size() >= 2 && word[0] == '-' &&
+           (word[1] == '-' || absl::ascii_isalpha(static_cast<unsigned char>(word[1])));
+}
+
+// True when the word before `idx` on the same line is a QEMU option-list flag
+// such as `-drive`, whose argument is an option list even without commas.
+bool FollowsQemuOptionListFlag(const SpanList& spans, size_t idx) {
+    if (idx == 0 || spans[idx].whitespace.find('\n') != std::string_view::npos ||
+        spans[idx - 1].is_quoted) {
+        return false;
+    }
+    std::string_view flag = SplitTokenPunctuation(spans[idx - 1].text).core;
+    if (!LooksLikeCliFlag(flag)) {
+        return false;
+    }
+    flag.remove_prefix(flag[1] == '-' ? 2 : 1);
+    return ContainsNormalizedSorted(kQemuOptionListFlags, flag, /*underscore_to_hyphen=*/false);
+}
+
+// Returns where a QEMU option value ends inside `text`: at an option comma, at
+// a closing bracket without an opener in the value (`*open_brackets` counts
+// those), or at trailing `:` or `;`. Returns npos when the value may go on.
+size_t FindValueEnd(std::string_view text, int* open_brackets) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        switch (text[i]) {
+        case ',':
+            if (i + 1 < text.size() && text[i + 1] == ',') {
+                ++i;  // `,,` is an escaped comma inside the value.
+                break;
+            }
+            return i;
+        case '(':
+        case '[':
+        case '{':
+            ++*open_brackets;
+            break;
+        case ')':
+        case ']':
+        case '}':
+            if (*open_brackets == 0) {
+                return i;
+            }
+            --*open_brackets;
+            break;
+        case ':':
+        case ';':
+            if (text.find_first_not_of(":;", i) == std::string_view::npos) {
+                return i;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return std::string_view::npos;
+}
+
+struct ValueContinuation {
+    size_t words = 0;       // Following words that hold part of the value.
+    std::string_view rest;  // What follows the value in the last of those words.
+};
+
+// EscapeQemuOptionValue() only doubles commas, so a value such as
+// `avd_display_name=Jane Doe (Work)` reaches logs split into words. Finds the
+// words after `start_idx` that still belong to it, given the brackets it left
+// open. The value also stops before a flag, quote, `key=` word or line break.
+ValueContinuation FindValueContinuation(const SpanList& spans, size_t start_idx,
+                                        int open_brackets) {
+    ValueContinuation result;
+    for (size_t probe = start_idx + 1; probe < spans.size(); ++probe) {
+        const RawSpan& cand = spans[probe];
+        if (cand.text.empty() || cand.is_quoted || LooksLikeCliFlag(cand.text) ||
+            cand.whitespace.find('\n') != std::string_view::npos) {
+            break;
+        }
+        const size_t end = FindValueEnd(cand.text, &open_brackets);
+        if (cand.text.substr(0, end).find('=') != std::string_view::npos) {
+            break;
+        }
+        ++result.words;
+        if (end != std::string_view::npos) {
+            result.rest = cand.text.substr(end);
+            break;
+        }
+    }
+    return result;
+}
+
+// True when `rest`, the text after a value, goes on with a `key=value` option.
+bool ResumesWithKeyValue(std::string_view rest) {
+    const size_t comma = FindUnescapedComma(rest);
+    if (comma == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view next = rest.substr(comma + 1);
+    return next.substr(0, FindUnescapedComma(next)).find('=') != std::string_view::npos;
+}
+
+// Outside option lists, prose after `key=value` is kept, but a redacted path
+// value still takes its spaced segments (`file=/srv/Jane Doe/disks/a.img`).
+// Returns how many spans were consumed and updates `*suffix`.
+size_t CountSpacedPathValue(const SpanList& spans, size_t idx, std::string_view value,
+                            std::string_view* suffix) {
+    if (!StartsLikePath(value)) {
+        return 0;
+    }
+    const size_t extra = CountSpacedPathContinuation(spans, idx);
+    if (extra > 0) {
+        *suffix = SplitTokenPunctuation(spans[idx + extra].text).suffix;
+    }
+    return extra;
+}
+
+// Appends one unquoted word. When it ends in a redacted QEMU option value that
+// goes on into the next words, those words are redacted with it. Returns how
+// many of the following spans were consumed.
+size_t AppendSanitizedOptionWord(const SpanList& spans, size_t idx, const TokenParts& parts,
+                                 std::string* out) {
+    absl::StrAppend(out, parts.prefix);
+    CoreTokenResult result = AppendSanitizedCoreToken(parts.core, out);
+    result.in_option_list = result.in_option_list || FollowsQemuOptionListFlag(spans, idx);
+    std::string_view suffix = parts.suffix;
+    size_t consumed = 0;
+    while (result.redacted_value.has_value()) {
+        int open_brackets = 0;
+        if (FindValueEnd(*result.redacted_value, &open_brackets) != std::string_view::npos ||
+            FindValueEnd(suffix, &open_brackets) != std::string_view::npos) {
+            break;  // The value ends inside this word.
+        }
+        const ValueContinuation cont = FindValueContinuation(spans, idx + consumed, open_brackets);
+        if (cont.words == 0 || !(result.in_option_list || ResumesWithKeyValue(cont.rest))) {
+            if (!result.in_option_list) {
+                consumed += CountSpacedPathValue(spans, idx + consumed, *result.redacted_value,
+                                                 &suffix);
+            }
+            break;
+        }
+        consumed += cont.words;
+        // Keep the closing bracket or clause punctuation that ended the value.
+        const size_t options_at = FindUnescapedComma(cont.rest);
+        absl::StrAppend(out, cont.rest.substr(0, options_at));
+        suffix = {};
+        if (options_at == std::string_view::npos) {
+            break;
+        }
+        // More options follow the comma.
+        const TokenParts more = SplitTokenPunctuation(cont.rest.substr(options_at + 1));
+        absl::StrAppend(out, ",", more.prefix);
+        result = AppendSanitizedCoreToken(more.core, out);
+        result.in_option_list = true;
+        suffix = more.suffix;
+    }
+    absl::StrAppend(out, suffix);
     return consumed;
 }
 
@@ -790,9 +999,7 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
             continue;
         }
 
-        absl::StrAppend(&out, parts.prefix);
-        AppendSanitizedCoreToken(parts.core, &out);
-        absl::StrAppend(&out, parts.suffix);
+        i += AppendSanitizedOptionWord(spans, i, parts, &out);
     }
 
     return out;

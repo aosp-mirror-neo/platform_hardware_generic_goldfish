@@ -206,6 +206,67 @@ TEST(LogSanitizerTest, KeepsBareKeyValuePropertiesNamedLikeCliFlags) {
               "avdstart,serial_number=5554,avd_id=<redacted>");
 }
 
+TEST(LogSanitizerTest, RedactsQemuOptionValuesContainingPlainSpaces) {
+    // EscapeQemuOptionValue() only doubles commas, so spaces inside option
+    // values (AVD display names, paths) reach logs unescaped.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "emulator -device avdstart,avd_display_name=Jane Doe,avd_id=Pixel_9"),
+              "emulator -device avdstart,avd_display_name=<redacted>,avd_id=<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-device avdstart,serial_number=5554,avd_display_name=Pixel 9 Pro API 35 "
+                      "-no-window"),
+              "-device avdstart,serial_number=5554,avd_display_name=<redacted> -no-window");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "qemu: -device avdstart,avd_display_name=Jane Doe: Property 'avdstart.foo' "
+                      "not found"),
+              "qemu: -device avdstart,avd_display_name=<redacted>: Property 'avdstart.foo' "
+              "not found");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-device avdstart,avd_display_name=Doe,, Jane Q,avd_id=Pixel_9"),
+              "-device avdstart,avd_display_name=<redacted>,avd_id=<redacted>");
+
+    // Apostrophes after ASCII or UTF-8 letters and balanced brackets stay in the value.
+    for (const std::string_view name :
+         {"Jane's Pixel", "José's Pixel", "Chris' Pixel", "17 (C) - API 37",
+          "Jane Doe (Work) API 37", "(Work) Jane Doe"}) {
+        EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(absl::StrCat(
+                          "-device avdstart,avd_display_name=", name, ",avd_id=Pixel_9")),
+                  "-device avdstart,avd_display_name=<redacted>,avd_id=<redacted>")
+                << name;
+    }
+    // A quote after `=` or `(` still opens a quoted span.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("config='/Users/Jane Doe/a.ini'"),
+              "config='<redacted>'");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("Ignoring ('/Users/Jane Doe/out.txt')"),
+              "Ignoring ('<redacted>')");
+    // A closing bracket the value did not open ends it.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "(-device avdstart,avd_display_name=Jane Doe) failed"),
+              "(-device avdstart,avd_display_name=<redacted>) failed");
+
+    // Paths with spaces, including UTF-8 ones, in single- and multi-option lists.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-drive file=/srv/Jane Doe/disks/system.img,if=none,id=system"),
+              "-drive file=<redacted>,if=none,id=system");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("-drive file=/srv/Jane Doe/disks/system.img"),
+              "-drive file=<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-drive file=/srv/Jane Doe/disks/system.img,readonly"),
+              "-drive file=<redacted>,readonly");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-drive file=/srv/山田 太郎/disks/system.img,if=none"),
+              "-drive file=<redacted>,if=none");
+
+    // Outside option lists a spaced path value is still redacted, but prose after a
+    // standalone property is kept.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "Opened file=/srv/Jane Doe/disks/system.img successfully"),
+              "Opened file=<redacted> successfully");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "Failed to load snapshot_name=work from disk, retrying"),
+              "Failed to load snapshot_name=<redacted> from disk, retrying");
+}
+
 TEST(LogSanitizerTest, AllCmdlineParameterFlagsAreClassifiedOrRedacted) {
     constexpr std::string_view kCanarySecret = "CustomSensitiveCanaryValue99";
     const std::vector<std::string_view> param_flags = CollectAllCmdlineParamFlags();
