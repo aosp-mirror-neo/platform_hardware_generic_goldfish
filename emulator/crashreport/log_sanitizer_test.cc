@@ -14,10 +14,12 @@
 
 #include "android/crashreport/log_sanitizer.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -274,6 +276,14 @@ TEST(LogSanitizerTest, RedactsQemuOptionValuesContainingPlainSpaces) {
     EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
                       "Failed to load snapshot_name=work from disk, retrying"),
               "Failed to load snapshot_name=<redacted> from disk, retrying");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "auth passwd=topsecret proxy.passwd=hunter2 mode=auto"),
+              "auth passwd=<redacted> proxy.passwd=<redacted> mode=auto");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("cli: -d -avd MySecretAvd -snapshot -no-window"),
+              "cli: -d -avd <redacted> -snapshot -no-window");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "cli: -netsim-args \"--log-dir /Users/alice/netsim\" -no-window"),
+              "cli: -netsim-args \"<redacted>\" -no-window");
 }
 
 TEST(LogSanitizerTest, RedactsAvdStartPhoneNumber) {
@@ -312,8 +322,363 @@ TEST(LogSanitizerTest, AllCmdlineParameterFlagsAreClassifiedOrRedacted) {
                     absl::StrCat("cli error: -", hyphen_name, "=", kCanarySecret));
             EXPECT_FALSE(absl::StrContains(eq_form, kCanarySecret))
                     << "Equals-form CLI flag '-" << hyphen_name << "=...' leaked its value.";
+
+            const std::string eq_argv =
+                    SanitizeCommandLineForCrashAnnotation(std::array<std::string_view, 2>{
+                        "emulator", absl::StrCat("-", hyphen_name, "=", kCanarySecret)});
+            EXPECT_FALSE(absl::StrContains(eq_argv, kCanarySecret))
+                    << "Argv equals-form CLI flag '-" << hyphen_name << "=...' leaked its value.";
         }
+
+        const std::string space_argv =
+                SanitizeCommandLineForCrashAnnotation(std::array<std::string_view, 3>{
+                    "emulator", absl::StrCat("-", hyphen_name), kCanarySecret});
+        EXPECT_FALSE(absl::StrContains(space_argv, kCanarySecret))
+                << "Argv CLI flag '-" << hyphen_name << "' leaked its argument.";
     }
+}
+
+TEST(LogSanitizerTest, SanitizesLauncherAndQemuCommandLineArguments) {
+    using ::testing::HasSubstr;
+    using ::testing::Not;
+
+    const std::vector<std::string_view> launcher_args = {
+        "/Users/alice/Library/Android/sdk/emulator/emulator",
+        "-avd",
+        "Alice_Secret_Pixel_9",
+        "@Another_Secret_Avd",
+        "-gpu",
+        "host",
+        "-feature",
+        "Vulkan,-GLDirectMem",
+        "-studio-params",
+        "/Users/alice/tmp/测试_🚀_é/studio_params.txt",
+        "-metrics-to-file=/Users/alice/.android/metrics/spool",
+        "-net-tap",
+        "tap_alice0",
+        "-vmnet-start-address",
+        "10.42.0.1",
+        "-wifi-user-mode-options",
+        "hostfwd=tcp::8080-:8080",
+        "-no-snapshot-load",
+    };
+    const std::string sanitized_launcher = SanitizeCommandLineForCrashAnnotation(launcher_args);
+    EXPECT_EQ(sanitized_launcher,
+              "emulator -avd <redacted> <redacted> -gpu host -feature Vulkan,-GLDirectMem "
+              "-studio-params <redacted> -metrics-to-file=<redacted> -net-tap <redacted> "
+              "-vmnet-start-address <redacted> -wifi-user-mode-options <redacted> "
+              "-no-snapshot-load");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(sanitized_launcher), sanitized_launcher);
+    EXPECT_THAT(sanitized_launcher, Not(HasSubstr("alice")));
+    EXPECT_THAT(sanitized_launcher, Not(HasSubstr("Secret")));
+    EXPECT_THAT(sanitized_launcher, Not(HasSubstr("测试_🚀_é")));
+
+    const std::vector<std::string_view> qemu_args = {
+        R"(C:\Users\bob\AppData\Local\Android\Sdk\emulator\qemu\windows-x86_64\qemu-system-x86_64.exe)",
+        "-smp",
+        "cores=4",
+        "-m",
+        "4096",
+        "-hda",
+        "secret_disk.qcow2",
+        "-bios",
+        "custom_ovmf.fd",
+        "-initrd",
+        "custom_ramdisk.cpio",
+        "-drive",
+        "if=none,index=0,id=system,file=/Users/bob/.android/avd/Comma,,Avd.avd/"
+        "system.img,read-only",
+        "-device",
+        "avdinfo,avd_dir=C:\\Users\\bob\\.android\\avd\\Test.avd,avd_name=SecretAvd,"
+        "avd_display_name=Jane Doe,metrics_type=studio,metrics_file_path=C:\\Users\\bob\\spool,"
+        "metrics_user_id=user-uuid-123",
+        "-L",
+        R"(C:\Users\bob\Sdk\emulator\lib\pc-bios)",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(qemu_args),
+              "qemu-system-x86_64.exe -smp cores=4 -m 4096 -hda <redacted> -bios <redacted> "
+              "-initrd <redacted> -drive if=none,index=0,id=system,file=<redacted>,read-only "
+              "-device avdinfo,avd_dir=<redacted>,avd_name=<redacted>,"
+              "avd_display_name=<redacted>,metrics_type=studio,metrics_file_path=<redacted>,"
+              "metrics_user_id=<redacted> -L <redacted>");
+}
+
+TEST(LogSanitizerTest, SanitizesCommandLineEdgeCasesQemuVmFlagsAndPassthrough) {
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(std::span<const std::string_view>{}), "");
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(0, nullptr), "");
+    const char* raw_argv[] = {"/opt/sdk/emulator", nullptr, "-avd", "Secret", "-no-window"};
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(5, raw_argv),
+              "emulator -avd <redacted> -no-window");
+    const std::vector<std::string_view> dev_null_args = {"qemu", "/dev/null", "stdio"};
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(dev_null_args), "qemu /dev/null stdio");
+
+    const std::vector<std::string_view> flags_and_bundles = {
+        "emulator",
+        "-id",
+        "PrivateAvdId",
+        "-metrics-session-id",
+        "session-secret-123",
+        "--device=avdstart,avd_name=SecretAvd,metrics_user_id=user-uuid-999,mode=fast",
+        "-d",
+        "-avd",
+        "MySecretAvdAfterFlagWithoutArg",
+        "-hda",
+        "-avd",
+        "SecretAvdAfterMalformedFlag",
+        "-netsim-args",
+        "--log-dir /Users/alice/netsim",
+        "-L/Users/alice/bios",
+        R"(-LC:\Users\alice\bios)",
+        "-phttp://user:pw@proxy:8080",
+        "-prop",
+        "passwd=secret123",
+        "-device",
+        "virtio-net,passwd=secret456,spice.passwd=secret789,mode=fast",
+        "-serial",
+        "stdio",
+        "-chardev",
+        "file,id=log0,path=/dev/null",
+        "C:drive_relative_secret.img",
+        "-qemu",
+        "-vnc",
+        ":0,password=secret_pw",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(flags_and_bundles),
+              "emulator -id <redacted> -metrics-session-id <redacted> "
+              "--device=avdstart,avd_name=<redacted>,metrics_user_id=<redacted>,mode=fast "
+              "-d -avd <redacted> -hda -avd <redacted> -netsim-args <redacted> "
+              "<redacted> <redacted> <redacted> -prop <redacted> "
+              "-device virtio-net,passwd=<redacted>,spice.passwd=<redacted>,mode=fast "
+              "-serial stdio -chardev file,id=log0,path=<redacted> "
+              "<redacted> -qemu <redacted>");
+
+    const std::vector<std::string_view> qemu_vm_args = {
+        "/Users/alice/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64",
+        "-name",
+        "Alice_Secret_Pixel_9,debug-threads=on",
+        "-kernel",
+        "/Users/alice/sdk/system-images/android-30/kernel-ranchu",
+        "-append",
+        "console=ttyAMA0 earlyprintk=ttyAMA0 qemu=1 androidboot.serialno=AliceSecretSerial "
+        "qemu.avd_name=Alice_Secret_Pixel_9",
+        "-device",
+        "virtserialport,chardev=uwb,name=uwb",
+        "-device",
+        "avdstart,serial_number=5554,adb_port=5555,avd_display_name=Alice,, Secret Pixel 9,"
+        "avd_id=Alice_Secret_Pixel_9,icc_profile=custom_display.icc,snapshot_name=SecretSnap,"
+        "snapshots_enabled=true,snapshot_version=42",
+        "-loadvm",
+        "SecretSnap",
+        "-loadvm",
+        "default_boot",
+        "-strict-loadvm",
+        "-savevm",
+        "SecretSaveSnap",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(qemu_vm_args),
+              "qemu-system-aarch64 -name <redacted> -kernel <redacted> -append <redacted> "
+              "-device virtserialport,chardev=uwb,name=uwb "
+              "-device avdstart,serial_number=5554,adb_port=5555,avd_display_name=<redacted>,"
+              "avd_id=<redacted>,icc_profile=<redacted>,snapshot_name=<redacted>,"
+              "snapshots_enabled=true,snapshot_version=42 "
+              "-loadvm <redacted> -loadvm default_boot -strict-loadvm -savevm <redacted>");
+}
+
+TEST(LogSanitizerTest, RedactsSinglePropertyEqualsFormQemuFlags) {
+    const std::vector<std::string_view> args = {
+        "qemu-system-x86_64",
+        "--global=virtio-serial-pci.ioeventfd=off",
+        "--global=spice.passwd=hunter2",
+        "--drive=file=secret_disk.qcow2",
+        "--chardev=path=secret.sock",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(args),
+              "qemu-system-x86_64 --global=virtio-serial-pci.ioeventfd=off "
+              "--global=spice.passwd=<redacted> --drive=file=<redacted> "
+              "--chardev=path=<redacted>");
+}
+
+TEST(LogSanitizerTest, RedactsPathsAndCredentialsContainingEqualsInArgv) {
+    const std::vector<std::string_view> args = {
+        "emulator",
+        "-vmodule=/Users/alice/work=2",
+        "-vmodule=foo=2,/Users/alice/work=2",
+        "--custom-flag=/Users/alice/dir=1/file.txt",
+        R"(--custom-flag=C:\Users\alice\dir=1)",
+        "--custom-flag=relative/dir=1/file.txt",
+        "--custom-flag=alice=1/file.txt",
+        "--custom-flag=C:dir=1,alice_secret",
+        "--custom-flag=//Users/alice/my,secret=1",
+        "--custom-flag=relative/dir=1,alice_secret",
+        "--endpoint=https://corp.internal/alice?a=1,org=mycorp",
+        "-L/Users/alice/dir=1",
+        "-LC:secret_bios",
+        "-LC:dir=1",
+        "/Users/alice/dir=1",
+        "-phttp://user:pw@proxy:8080/pac?k=v",
+        "-foo,passwd=hunter2,mode=fast",
+        "/Users/alice/work=2,foo=2",
+        "--flag=@SecretAvd",
+        "foo,@SecretAvd,bar=1",
+        "--drive=file=/Users/alice/a.img,format=raw",
+        "--global=virtio-blk-pci.disable-modern=on",
+    };
+    const std::string sanitized = SanitizeCommandLineForCrashAnnotation(args);
+    EXPECT_EQ(sanitized,
+              "emulator -vmodule=<redacted> -vmodule=foo=2,<redacted> "
+              "--custom-flag=<redacted> --custom-flag=<redacted> --custom-flag=<redacted> "
+              "--custom-flag=<redacted> --custom-flag=<redacted> --custom-flag=<redacted> "
+              "--custom-flag=<redacted> --endpoint=<redacted> "
+              "<redacted> <redacted> <redacted> <redacted> <redacted> "
+              "-foo,passwd=<redacted>,mode=fast <redacted>,foo=2 "
+              "--flag=<redacted> foo,<redacted>,bar=1 "
+              "--drive=file=<redacted>,format=raw --global=virtio-blk-pci.disable-modern=on");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(sanitized), sanitized);
+
+    // Null argv[0] must not promote argv[1] into the executable-basename slot.
+    const char* null_argv0[] = {nullptr, "-avd", "SecretAvd", "-no-window"};
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(4, null_argv0), "-avd <redacted> -no-window");
+
+    // Preserve safe diagnostic slash-valued QEMU properties without leaking host paths.
+    const std::vector<std::string_view> safe_slash_args = {
+        "qemu-system-aarch64",
+        "-device",
+        "avdstart,build_fingerprint=google/sdk_gphone64_arm64/emu64a:16/BP2A/123:userdebug/"
+        "dev-keys,"
+        "timezone=America/Los_Angeles,host_timezone=America/Los_Angeles",
+        "-timezone=America/Los_Angeles",
+        "-timezone=/Users/alice/tz",
+        "/dev/null",
+    };
+    const std::string sanitized_safe = SanitizeCommandLineForCrashAnnotation(safe_slash_args);
+    EXPECT_EQ(sanitized_safe,
+              "qemu-system-aarch64 -device "
+              "avdstart,build_fingerprint=google/sdk_gphone64_arm64/emu64a:16/BP2A/123:userdebug/"
+              "dev-keys,timezone=America/Los_Angeles,host_timezone=America/Los_Angeles "
+              "-timezone=America/Los_Angeles -timezone=<redacted> /dev/null");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(sanitized_safe), sanitized_safe);
+
+    // Free-text log sanitizer also handles single-property equals-form QEMU flags and multi-URLs.
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "qemu --global=spice.passwd=hunter2 --drive=file=secret.qcow2 "
+                      "--global=virtio-serial-pci.ioeventfd=off"),
+              "qemu --global=spice.passwd=<redacted> --drive=file=<redacted> "
+              "--global=virtio-serial-pci.ioeventfd=off");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "http://public.example/a;http://alice:hunter2@proxy:8080"),
+              "<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "proxy=http://public.example/a;http://alice:hunter2@proxy:8080"),
+              "<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("Using proxy http://alice:p;ss@proxy:8080"),
+              "Using proxy <redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("smb://CORP;alice:pw@files/share"),
+              "<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("http://alice:p,ss@proxy:8080"), "<redacted>");
+
+    // Safe slash-valued keys still redact Windows backslash paths.
+    const std::vector<std::string_view> backslash_safe_key_args = {
+        "qemu-system-x86_64",
+        "-timezone=alice\\secret_tz",
+        "-device",
+        "avdstart,build_fingerprint=alice\\secret,timezone=America/Los_Angeles",
+        "--fsdev=foo.bar=/Users/alice/share",
+        "--audiodev=foo.bar=/Users/alice/audio",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(backslash_safe_key_args),
+              "qemu-system-x86_64 -timezone=<redacted> -device "
+              "avdstart,build_fingerprint=<redacted>,timezone=America/Los_Angeles "
+              "--fsdev=foo.bar=<redacted> --audiodev=foo.bar=<redacted>");
+
+    // Deeply nested `-=-=...` tokens stay bounded to depth 1 without overflowing the stack.
+    std::string repeated_dash_eq;
+    repeated_dash_eq.reserve(4000);
+    for (int i = 0; i < 2000; ++i) {
+        repeated_dash_eq += "-=";
+    }
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(repeated_dash_eq), repeated_dash_eq);
+}
+
+TEST(LogSanitizerTest, RedactsDashPrefixedValuesForRequiredArgumentFlags) {
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(std::array<std::string_view, 3>{
+                  "qemu-system-x86_64", "-name", "-Alice_Pixel,debug-threads=on"}),
+              "qemu-system-x86_64 -name <redacted>");
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(std::array<std::string_view, 3>{
+                  "emulator", "-google-maps-key", "-AIzaSySecretKey123"}),
+              "emulator -google-maps-key <redacted>");
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(std::array<std::string_view, 3>{
+                  "emulator", "-netsim-args", "--instance-name=Secret123"}),
+              "emulator -netsim-args <redacted>");
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(
+                      std::array<std::string_view, 3>{"emulator", "-snapshot", "-no-window"}),
+              "emulator -snapshot -no-window");
+
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("qemu -name -Alice_Pixel,debug-threads=on"),
+              "qemu -name <redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("cli: -google-maps-key -AIzaSySecretKey123"),
+              "cli: -google-maps-key <redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation("cli: -netsim-args --instance-name=Secret123"),
+              "cli: -netsim-args <redacted>");
+}
+
+TEST(LogSanitizerTest, RedactsSpacedEqualsFormAndTranslatedQemuPassthroughFlags) {
+    const std::vector<std::string_view> spaced_eq_args = {
+        "emulator",
+        "-name=Jane Doe",
+        "-loadvm=my snap",
+        "--name=Doe, Jane,debug-threads=on",
+        "--device=avdstart,avd_display_name=Jane Doe,mode=fast",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(spaced_eq_args),
+              "emulator -name=<redacted> -loadvm=<redacted> --name=<redacted> "
+              "--device=avdstart,avd_display_name=<redacted>,mode=fast");
+
+    const std::vector<std::string_view> qemu_passthrough_args = {
+        "qemu-system-x86_64",
+        "-device",
+        "netsim-connection,id=netsim,grpc_endpoint=myhost.corp:8554,ws_endpoint=myhost.corp:8888",
+        "-blockdev",
+        "driver=qcow2,node-name=userdata,file.driver=file,file.filename=secret_user.qcow2",
+        "-device",
+        "virtio-gpu-gfxstream,id=gpu0,snapshot_directory=secret_snaps",
+        "-object",
+        "secret,id=sec0,data=hunter2",
+        "-pidfile",
+        "alice.pid",
+        "-readconfig",
+        "alice.cfg",
+        "-writeconfig",
+        "bob.cfg",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(qemu_passthrough_args),
+              "qemu-system-x86_64 "
+              "-device netsim-connection,id=netsim,grpc_endpoint=<redacted>,ws_endpoint=<redacted> "
+              "-blockdev driver=qcow2,node-name=userdata,file.driver=file,file.filename=<redacted> "
+              "-device virtio-gpu-gfxstream,id=gpu0,snapshot_directory=<redacted> "
+              "-object secret,id=sec0,data=<redacted> "
+              "-pidfile <redacted> -readconfig <redacted> -writeconfig <redacted>");
+}
+
+TEST(LogSanitizerTest, ArgvToStringViewsHandlesEmptyNullAndValidEntries) {
+    using ::testing::ElementsAre;
+    using ::testing::IsEmpty;
+
+    const char* valid_argv[] = {"emulator", "-avd", "Pixel_9", "-no-window"};
+    EXPECT_THAT(internal::ArgvToStringViews(0, valid_argv), IsEmpty());
+    EXPECT_THAT(internal::ArgvToStringViews(-1, valid_argv), IsEmpty());
+    EXPECT_THAT(internal::ArgvToStringViews(4, nullptr), IsEmpty());
+    EXPECT_THAT(internal::ArgvToStringViews(4, valid_argv),
+                ElementsAre("emulator", "-avd", "Pixel_9", "-no-window"));
+
+    const char* null_argv0[] = {nullptr, "-avd", "SecretAvd"};
+    EXPECT_THAT(internal::ArgvToStringViews(3, null_argv0), ElementsAre("", "-avd", "SecretAvd"));
+
+    const char* interior_nulls[] = {"emulator", nullptr, "-avd", nullptr, "Pixel_9"};
+    EXPECT_THAT(internal::ArgvToStringViews(5, interior_nulls),
+                ElementsAre("emulator", "-avd", "Pixel_9"));
+
+    const char* all_nulls[] = {nullptr, nullptr};
+    EXPECT_THAT(internal::ArgvToStringViews(2, all_nulls), ElementsAre(""));
 }
 
 }  // namespace

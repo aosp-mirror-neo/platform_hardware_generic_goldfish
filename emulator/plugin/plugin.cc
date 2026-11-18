@@ -34,6 +34,7 @@
 #include "android/crashreport/crash_reporter.h"
 #include "android/crashreport/crash_system.h"
 #include "android/crashreport/debug.h"
+#include "android/crashreport/log_sanitizer.h"
 #include "emulator/plugin/webrtc/webrtc_device.h"
 #include "goldfish/adb_device/adb_device.h"
 #include "goldfish/audio/goldfish_audio_mux.h"
@@ -269,6 +270,8 @@ static void stop_tracing() {}
 
 extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
     absl::InitializeSymbolizer(argv[0]);
+    const std::string sanitized_cmdline =
+            android::crashreport::SanitizeCommandLineForCrashAnnotation(argc, argv);
 
     setup_logging();
     android::base::System::DisableAppNap();
@@ -300,6 +303,10 @@ extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
         crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "INIT_GENERAL");
         crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "false");
         crash_reporter.SetAnnotation(android::crashreport::kAnnotationGuestBootCompleted, "false");
+        if (!sanitized_cmdline.empty()) {
+            crash_reporter.SetAnnotation(android::crashreport::kAnnotationCmdlineFlags,
+                                         sanitized_cmdline);
+        }
     }
 
     absl::FailureSignalHandlerOptions options;

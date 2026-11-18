@@ -46,6 +46,7 @@
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
 #include "android/crashreport/crash_system.h"
+#include "android/crashreport/log_sanitizer.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/goldfish/input_paths.h"
@@ -332,6 +333,8 @@ struct MainResult {
 MainResult RunMain(int argc, char** argv) {
     // Take a copy of the args before the parser modifies them.
     std::vector<std::string> args_copy(argv + 1, argv + argc);
+    const std::string sanitized_cmdline =
+            android::crashreport::SanitizeCommandLineForCrashAnnotation(argc, argv);
 
     for (int nn = 1; nn < argc; nn++) {
         const char* opt = argv[nn];
@@ -498,6 +501,10 @@ MainResult RunMain(int argc, char** argv) {
         auto& crash_reporter = android::crashreport::CrashReporter::Get();
         crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "LAUNCHER");
         crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "false");
+        if (!sanitized_cmdline.empty()) {
+            crash_reporter.SetAnnotation(android::crashreport::kAnnotationCmdlineFlags,
+                                         sanitized_cmdline);
+        }
     }
 
     absl::FailureSignalHandlerOptions options;

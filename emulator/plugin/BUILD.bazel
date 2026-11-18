@@ -48,6 +48,7 @@ cc_exported_shared_library(
         "//emulator/crashreport:crash_reporter",
         "//emulator/crashreport:crash_system",
         "//emulator/crashreport:debug",
+        "//emulator/crashreport:log_sanitizer",
         "//emulator/libs/logging:color_log_sink",
         "//emulator/libs/perfetto:init",
         "//emulator/libs/perfetto:qemu_trace_bridge",
