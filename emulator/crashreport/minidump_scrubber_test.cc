@@ -48,6 +48,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -1213,6 +1214,94 @@ TEST(MinidumpScrubberTest, TrimsRealisticLinuxCreateElfTablesStackWithAuxvAndExe
     EXPECT_EQ(parsed.Threads()[0]->Stack()->Size(), 0x140U);
 }
 
+// Expects every MemoryListStream region in `parsed` to lie fully inside a thread
+// stack or a loaded module image.
+void ExpectOnlyStackAndModuleMemory(const crashpad::ProcessSnapshotMinidump& parsed) {
+    std::vector<std::pair<uint64_t, uint64_t>> allowed;
+    for (const crashpad::ThreadSnapshot* th : parsed.Threads()) {
+        if (th->Stack() != nullptr) {
+            allowed.emplace_back(th->Stack()->Address(), th->Stack()->Size());
+        }
+    }
+    for (const crashpad::ModuleSnapshot* m : parsed.Modules()) {
+        allowed.emplace_back(m->Address(), m->Size());
+    }
+    for (const crashpad::MemorySnapshot* mem : parsed.ExtraMemory()) {
+        const uint64_t start = mem->Address();
+        const uint64_t size = mem->Size();
+        const bool contained = std::ranges::any_of(allowed, [&](const auto& r) {
+            return start >= r.first && start - r.first <= r.second &&
+                   size <= r.second - (start - r.first);
+        });
+        EXPECT_TRUE(contained) << "Unattributed memory region 0x" << std::hex << start
+                               << " (size 0x" << size << ") survived scrubbing";
+    }
+}
+
+TEST(MinidumpScrubberTest, DropsRegisterWindowsOutsideThreadStacksAndModules) {
+    constexpr uint64_t kModBase = 0x400000ULL;
+    constexpr uint64_t kModSize = 0x10000ULL;
+    constexpr uint64_t kStackBase = 0x70000000ULL;
+    constexpr uint64_t kGuestRamAddr = 0x200001000ULL;
+    constexpr uint64_t kHostHeapAddr = 0x50000100ULL;
+    constexpr std::string_view kGuestSecret = "GUEST_RAM_REGISTER_WINDOW_测试_🚀_é";
+    constexpr std::string_view kHeapSecret = "HOST_HEAP_REGISTER_WINDOW_SECRET";
+    constexpr std::string_view kStraddleSecret = "MODULE_TAIL_STRADDLING_WINDOW_SECRET";
+    constexpr std::string_view kModuleGlobal = "MODULE_GLOBAL_REGISTER_WINDOW_KEEP";
+    constexpr std::string_view kStackLocal = "WORKER_STACK_LOCAL_KEEP";
+
+    for (const auto os : {crashpad::SystemSnapshot::kOperatingSystemLinux,
+                          crashpad::SystemSnapshot::kOperatingSystemWindows}) {
+        SCOPED_TRACE(testing::Message() << "os=" << static_cast<int>(os));
+        crashpad::test::TestProcessSnapshot snap;
+        InitProcessSnapshot(&snap, crashpad::kCPUArchitectureX86_64, os);
+        snap.SetProcessID(1001);
+
+        auto mod = std::make_unique<crashpad::test::TestModuleSnapshot>();
+        mod->SetName("qemu-system-x86_64");
+        mod->SetAddressAndSize(kModBase, kModSize);
+        snap.AddModule(std::move(mod));
+
+        // A worker thread whose ID differs from the Linux PID, so main-stack trimming
+        // stays out of the way and the full stack is kept.
+        std::vector<uint8_t> stack_bytes(0x200U, 0U);
+        std::memcpy(stack_bytes.data() + 0x80U, kStackLocal.data(), kStackLocal.size());
+        auto th = std::make_unique<crashpad::test::TestThreadSnapshot>();
+        th->SetThreadID(4242ULL);
+        SetStackRegisters(th->MutableContext(), crashpad::kCPUArchitectureX86_64,
+                          kStackBase + 0x40ULL, /*fp=*/0ULL);
+        th->SetStack(std::make_unique<BufferMemorySnapshot>(kStackBase, std::move(stack_bytes)));
+        snap.AddThread(std::move(th));
+
+        auto add_slice = [&](uint64_t addr, std::string_view marker) {
+            snap.AddExtraMemory(std::make_unique<BufferMemorySnapshot>(
+                    addr, std::vector<uint8_t>(marker.begin(), marker.end())));
+        };
+        add_slice(kGuestRamAddr, kGuestSecret);
+        add_slice(kHostHeapAddr, kHeapSecret);
+        add_slice(kModBase + kModSize - 8U, kStraddleSecret);
+        add_slice(kModBase + 0x100ULL, kModuleGlobal);
+
+        crashpad::StringFile scrubbed;
+        ASSERT_TRUE(WriteAndScrubMinidump(&snap, &scrubbed));
+
+        EXPECT_FALSE(absl::StrContains(scrubbed.string(), kGuestSecret));
+        EXPECT_FALSE(absl::StrContains(scrubbed.string(), kHeapSecret));
+        EXPECT_FALSE(absl::StrContains(scrubbed.string(), kStraddleSecret));
+        EXPECT_TRUE(absl::StrContains(scrubbed.string(), kModuleGlobal));
+        EXPECT_TRUE(absl::StrContains(scrubbed.string(), kStackLocal));
+
+        // Thread stack + module global.
+        VerifyBreakpadAcceptsMinidump(scrubbed.string(), /*expected_memory_regions=*/2);
+
+        crashpad::ProcessSnapshotMinidump parsed;
+        ASSERT_TRUE(parsed.Initialize(&scrubbed));
+        ASSERT_EQ(parsed.Threads().size(), 1U);
+        EXPECT_EQ(parsed.Threads()[0]->Stack()->Size(), 0x200U);
+        ExpectOnlyStackAndModuleMemory(parsed);
+    }
+}
+
 TEST(MinidumpScrubberTest, ScrubsRealCrashMinidumpCapturedByCrashpadHandler) {
 #ifdef _WIN32
     // Matches crash_dump_test.cc (b/449212254).
@@ -1324,6 +1413,7 @@ TEST(MinidumpScrubberTest, ScrubsRealCrashMinidumpCapturedByCrashpadHandler) {
         EXPECT_EQ(m->Name().find('/'), std::string::npos) << m->Name();
         EXPECT_EQ(m->Name().find('\\'), std::string::npos) << m->Name();
     }
+    ExpectOnlyStackAndModuleMemory(parsed);
     const auto params = crashpad::BreakpadHTTPFormParametersFromMinidump(&parsed);
     ASSERT_TRUE(params.contains("kQemu"));
     EXPECT_EQ(params.at("kQemu"), "Booting <redacted>");
@@ -1443,9 +1533,12 @@ TEST(MinidumpScrubberTest, CoversAndroidMacX64And32BitX86ContextsAndAlignedMemor
         th->SetStack(std::make_unique<BufferMemorySnapshot>(kMainBase, std::move(main_stack)));
         snap.AddThread(std::move(th));
 
-        constexpr std::string_view kHeap8 = "ALIGNED8_HOST_HEAP_KEEP";
+        constexpr std::string_view kHeap8 = "ALIGNED8_HOST_HEAP_DROP";
         snap.AddExtraMemory(std::make_unique<BufferMemorySnapshot>(
                 0x50000100ULL, std::vector<uint8_t>(kHeap8.begin(), kHeap8.end())));
+        constexpr std::string_view kModule8 = "ALIGNED8_MODULE_GLOBAL_KEEP";
+        snap.AddExtraMemory(std::make_unique<BufferMemorySnapshot>(
+                0x400100ULL, std::vector<uint8_t>(kModule8.begin(), kModule8.end())));
 
         std::string raw;
         ASSERT_TRUE(WriteRawMinidump(&snap, &raw));
@@ -1457,7 +1550,7 @@ TEST(MinidumpScrubberTest, CoversAndroidMacX64And32BitX86ContextsAndAlignedMemor
         ASSERT_TRUE(mem_loc.has_value());
         uint32_t orig_count = 0;
         std::memcpy(&orig_count, raw.data() + mem_loc->Rva, sizeof(orig_count));
-        ASSERT_EQ(orig_count, 2U);
+        ASSERT_EQ(orig_count, 3U);
 
         while ((raw.size() & 7U) != 0) {
             raw.push_back('\0');
@@ -1479,9 +1572,11 @@ TEST(MinidumpScrubberTest, CoversAndroidMacX64And32BitX86ContextsAndAlignedMemor
         crashpad::StringFile scrubbed;
         ASSERT_TRUE(ScrubRawMinidumpString(raw, &scrubbed));
         EXPECT_FALSE(absl::StrContains(scrubbed.string(), "jane_doe"));
-        EXPECT_TRUE(absl::StrContains(scrubbed.string(), kHeap8));
+        EXPECT_FALSE(absl::StrContains(scrubbed.string(), kHeap8));
+        EXPECT_TRUE(absl::StrContains(scrubbed.string(), kModule8));
 
-        // 2 surviving regions (trimmed stack + host heap) with 8-byte aligned MemoryList header.
+        // 2 surviving regions (trimmed stack + module global) with 8-byte aligned MemoryList
+        // header.
         VerifyBreakpadAcceptsMinidump(scrubbed.string(), /*expected_memory_regions=*/2);
         auto out_mem_loc = FindStreamLocation(scrubbed.string(),
                                               crashpad::kMinidumpStreamTypeMemoryList, nullptr);

@@ -1128,12 +1128,79 @@ std::optional<uint32_t> SelectPosixMainThreadIndex(const std::vector<MINIDUMP_TH
     return uint32_t{0};
 }
 
+// Zeroes the POSIX main-thread `argv`/`environ`/`auxv` tail above the root call
+// frame and shrinks `(*threads)[main]` plus its MemoryListStream descriptor.
+void TrimPosixMainThreadStack(std::string* dmp, uint64_t threads_off,
+                              const std::optional<IndexedStream>& mem_list_stream,
+                              const MINIDUMP_SYSTEM_INFO& sys_info,
+                              std::optional<uint32_t> process_id,
+                              const std::vector<AddressRange>& module_ranges,
+                              std::vector<MINIDUMP_THREAD>* threads) {
+    if (threads->empty() || !IsPosixPlatform(sys_info.PlatformId)) {
+        return;
+    }
+
+    const std::optional<uint32_t> main_idx =
+            SelectPosixMainThreadIndex(*threads, sys_info.PlatformId, process_id);
+    if (!main_idx.has_value()) {
+        return;
+    }
+
+    MINIDUMP_THREAD& main_th = (*threads)[*main_idx];
+    if (main_th.Stack.Memory.Rva == 0 || main_th.Stack.Memory.DataSize == 0) {
+        return;
+    }
+
+    const size_t ptr_bytes = PointerBytesForArch(sys_info.ProcessorArchitecture);
+    const uint64_t stack_start = main_th.Stack.StartOfMemoryRange;
+    const uint32_t stack_size = main_th.Stack.Memory.DataSize;
+    const RVA stack_rva = main_th.Stack.Memory.Rva;
+    const ThreadFrameRegs regs =
+            ReadThreadFrameRegs(*dmp, sys_info.ProcessorArchitecture, main_th.ThreadContext);
+    const uint64_t sp_addr =
+            (regs.sp.has_value() && *regs.sp >= stack_start && *regs.sp < stack_start + stack_size)
+                    ? *regs.sp
+                    : stack_start;
+    const uint64_t sp_off = sp_addr - stack_start;
+
+    const std::optional<ExecStackTrimCandidate> exec_trim = FindExecArgEnvTrimOffset(
+            *dmp, stack_rva, stack_start, stack_size, sp_off, ptr_bytes, sys_info.PlatformId);
+    std::optional<uint32_t> trim_off;
+    if (exec_trim.has_value()) {
+        trim_off = exec_trim->offset;
+    }
+    if ((!exec_trim.has_value() || !exec_trim->verified_argv_vector) && regs.fp.has_value()) {
+        if (auto fp_off = FindRootFrameEndOffset(*dmp, stack_rva, stack_start, stack_size, sp_addr,
+                                                 *regs.fp, ptr_bytes,
+                                                 sys_info.ProcessorArchitecture, module_ranges)) {
+            if (*fp_off >= sp_off && *fp_off < stack_size) {
+                trim_off = trim_off.has_value() ? std::min(*trim_off, *fp_off) : *fp_off;
+            }
+        }
+    }
+
+    if (!trim_off.has_value() || *trim_off >= stack_size || *trim_off < sp_off) {
+        return;
+    }
+
+    std::memset(dmp->data() + stack_rva + *trim_off, 0, stack_size - *trim_off);
+    const uint32_t kept_size =
+            *trim_off > 0 ? *trim_off
+                          : std::min<uint32_t>(stack_size, static_cast<uint32_t>(ptr_bytes));
+    main_th.Stack.Memory.DataSize = kept_size;
+    WritePod(dmp, threads_off + static_cast<uint64_t>(*main_idx) * sizeof(MINIDUMP_THREAD),
+             main_th);
+    UpdateMatchingMemoryListSize(dmp, mem_list_stream, stack_start, stack_rva, kept_size);
+}
+
 bool CollectThreadStacksAndScrubMainStack(std::string* dmp,
                                           const std::optional<IndexedStream>& thread_list_stream,
                                           const std::optional<IndexedStream>& mem_list_stream,
                                           const std::optional<MINIDUMP_SYSTEM_INFO>& sys_info,
                                           std::optional<uint32_t> process_id,
-                                          const std::vector<AddressRange>& module_ranges) {
+                                          const std::vector<AddressRange>& module_ranges,
+                                          std::vector<AddressRange>* stack_ranges_out) {
+    stack_ranges_out->clear();
     if (!thread_list_stream.has_value()) {
         return true;
     }
@@ -1167,61 +1234,105 @@ bool CollectThreadStacksAndScrubMainStack(std::string* dmp,
         }
     }
 
-    if (count == 0 || !sys_info.has_value() || !IsPosixPlatform(sys_info->PlatformId)) {
-        return true;
+    if (sys_info.has_value()) {
+        TrimPosixMainThreadStack(dmp, threads_off, mem_list_stream, *sys_info, process_id,
+                                 module_ranges, &threads);
     }
-
-    const std::optional<uint32_t> main_idx =
-            SelectPosixMainThreadIndex(threads, sys_info->PlatformId, process_id);
-    if (!main_idx.has_value()) {
-        return true;
-    }
-
-    MINIDUMP_THREAD main_th = threads[*main_idx];
-    if (main_th.Stack.Memory.Rva == 0 || main_th.Stack.Memory.DataSize == 0) {
-        return true;
-    }
-
-    const size_t ptr_bytes = PointerBytesForArch(sys_info->ProcessorArchitecture);
-    const uint64_t stack_start = main_th.Stack.StartOfMemoryRange;
-    const uint32_t stack_size = main_th.Stack.Memory.DataSize;
-    const RVA stack_rva = main_th.Stack.Memory.Rva;
-    const ThreadFrameRegs regs =
-            ReadThreadFrameRegs(*dmp, sys_info->ProcessorArchitecture, main_th.ThreadContext);
-    const uint64_t sp_addr =
-            (regs.sp.has_value() && *regs.sp >= stack_start && *regs.sp < stack_start + stack_size)
-                    ? *regs.sp
-                    : stack_start;
-    const uint64_t sp_off = sp_addr - stack_start;
-
-    const std::optional<ExecStackTrimCandidate> exec_trim = FindExecArgEnvTrimOffset(
-            *dmp, stack_rva, stack_start, stack_size, sp_off, ptr_bytes, sys_info->PlatformId);
-    std::optional<uint32_t> trim_off;
-    if (exec_trim.has_value()) {
-        trim_off = exec_trim->offset;
-    }
-    if ((!exec_trim.has_value() || !exec_trim->verified_argv_vector) && regs.fp.has_value()) {
-        if (auto fp_off = FindRootFrameEndOffset(*dmp, stack_rva, stack_start, stack_size, sp_addr,
-                                                 *regs.fp, ptr_bytes,
-                                                 sys_info->ProcessorArchitecture, module_ranges)) {
-            if (*fp_off >= sp_off && *fp_off < stack_size) {
-                trim_off = trim_off.has_value() ? std::min(*trim_off, *fp_off) : *fp_off;
-            }
+    for (const MINIDUMP_THREAD& th : threads) {
+        if (th.Stack.Memory.DataSize != 0) {
+            stack_ranges_out->push_back({th.Stack.StartOfMemoryRange,
+                                         th.Stack.StartOfMemoryRange + th.Stack.Memory.DataSize});
         }
     }
+    return true;
+}
 
-    if (!trim_off.has_value() || *trim_off >= stack_size || *trim_off < sp_off) {
+bool IsContainedInRanges(uint64_t start, uint64_t size, const std::vector<AddressRange>& ranges) {
+    return std::ranges::any_of(ranges, [start, size](const AddressRange& r) {
+        return start >= r.start && start <= r.end && size <= r.end - start;
+    });
+}
+
+// Drops every MemoryListStream region that is not fully contained in a thread
+// stack or a loaded module image. Crashpad saves ~512 bytes around every
+// register value (CaptureMemory::PointedToByContext) and, on Windows, the PEB,
+// process parameters and environment block. Those slices can land in QEMU
+// guest RAM or host buffers holding user data, so only stacks (needed for
+// unwinding) and module images (code and globals) are uploaded.
+bool DropUnattributedMemoryRegions(std::string* dmp,
+                                   const std::optional<IndexedStream>& mem_list_stream,
+                                   const std::vector<AddressRange>& stack_ranges,
+                                   const std::vector<AddressRange>& module_ranges) {
+    if (!mem_list_stream.has_value() || IsEmptyLocation(mem_list_stream->location)) {
         return true;
     }
+    const MINIDUMP_LOCATION_DESCRIPTOR& loc = mem_list_stream->location;
+    uint32_t count = 0;
+    if (loc.Rva == 0 || loc.DataSize < sizeof(uint32_t) ||
+        !HasBounds(dmp->size(), loc.Rva, loc.DataSize) || !ReadPod(*dmp, loc.Rva, &count)) {
+        LOG(WARNING) << "Failed to scrub minidump MemoryListStream: RVA 0x" << std::hex << loc.Rva
+                     << std::dec << " (size " << loc.DataSize << ") exceeds file size "
+                     << dmp->size() << "; rejecting minidump so unverified bytes are not uploaded.";
+        return false;
+    }
+    const uint64_t ranges_bytes = static_cast<uint64_t>(count) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR);
+    const size_t header_bytes = (loc.DataSize == kMemoryListAlignedHeaderBytes + ranges_bytes)
+                                        ? kMemoryListAlignedHeaderBytes
+                                        : sizeof(uint32_t);
+    const uint64_t ranges_off = static_cast<uint64_t>(loc.Rva) + header_bytes;
+    if (loc.DataSize < header_bytes + ranges_bytes ||
+        !HasBounds(dmp->size(), ranges_off, ranges_bytes)) {
+        LOG(WARNING) << "Failed to scrub minidump MemoryListStream: " << count << " descriptors ("
+                     << ranges_bytes << " bytes) at RVA 0x" << std::hex << loc.Rva << std::dec
+                     << " exceed stream size " << loc.DataSize << " or file size " << dmp->size()
+                     << "; rejecting minidump so unverified bytes are not uploaded.";
+        return false;
+    }
 
-    std::memset(dmp->data() + stack_rva + *trim_off, 0, stack_size - *trim_off);
-    const uint32_t kept_size =
-            *trim_off > 0 ? *trim_off
-                          : std::min<uint32_t>(stack_size, static_cast<uint32_t>(ptr_bytes));
-    main_th.Stack.Memory.DataSize = kept_size;
-    WritePod(dmp, threads_off + static_cast<uint64_t>(*main_idx) * sizeof(MINIDUMP_THREAD),
-             main_th);
-    UpdateMatchingMemoryListSize(dmp, mem_list_stream, stack_start, stack_rva, kept_size);
+    uint32_t kept_count = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        ReadPod(*dmp, ranges_off + static_cast<uint64_t>(i) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR),
+                &desc);
+        if (desc.Memory.DataSize == 0) {
+            continue;
+        }
+        if (desc.Memory.Rva == 0 ||
+            !HasBounds(dmp->size(), desc.Memory.Rva, desc.Memory.DataSize) ||
+            desc.StartOfMemoryRange > std::numeric_limits<uint64_t>::max() - desc.Memory.DataSize) {
+            LOG(WARNING) << "Failed to scrub minidump MemoryListStream: descriptor " << i
+                         << " at RVA 0x" << std::hex << desc.Memory.Rva << std::dec << " (size "
+                         << desc.Memory.DataSize << ") exceeds file size " << dmp->size()
+                         << "; rejecting minidump so unverified bytes are not uploaded.";
+            return false;
+        }
+        if (!IsContainedInRanges(desc.StartOfMemoryRange, desc.Memory.DataSize, stack_ranges) &&
+            !IsContainedInRanges(desc.StartOfMemoryRange, desc.Memory.DataSize, module_ranges)) {
+            std::memset(dmp->data() + desc.Memory.Rva, 0, desc.Memory.DataSize);
+            continue;
+        }
+        // Compact surviving descriptors so Breakpad's MinidumpMemoryList::Read() never sees
+        // DataSize == 0 or a stream DataSize that disagrees with the count.
+        WritePod(
+                dmp,
+                ranges_off + static_cast<uint64_t>(kept_count) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR),
+                desc);
+        ++kept_count;
+    }
+    if (kept_count == count) {
+        return true;
+    }
+    const uint64_t kept_bytes =
+            static_cast<uint64_t>(kept_count) * sizeof(MINIDUMP_MEMORY_DESCRIPTOR);
+    std::memset(dmp->data() + ranges_off + kept_bytes, 0, ranges_bytes - kept_bytes);
+    WritePod(dmp, loc.Rva, kept_count);
+
+    MINIDUMP_DIRECTORY dir_entry{};
+    if (!ReadPod(*dmp, mem_list_stream->dir_entry_offset, &dir_entry)) {
+        return false;
+    }
+    dir_entry.Location.DataSize = static_cast<uint32_t>(header_bytes + kept_bytes);
+    WritePod(dmp, mem_list_stream->dir_entry_offset, dir_entry);
     return true;
 }
 
@@ -1418,8 +1529,10 @@ bool ScrubMinidumpPii(crashpad::FileReaderInterface* reader, crashpad::StringFil
         return false;
     }
 
+    std::vector<AddressRange> stack_ranges;
     if (!CollectThreadStacksAndScrubMainStack(&dmp, locs.thread_list, locs.memory_list, sys_info,
-                                              process_id, module_ranges)) {
+                                              process_id, module_ranges, &stack_ranges) ||
+        !DropUnattributedMemoryRegions(&dmp, locs.memory_list, stack_ranges, module_ranges)) {
         return false;
     }
 

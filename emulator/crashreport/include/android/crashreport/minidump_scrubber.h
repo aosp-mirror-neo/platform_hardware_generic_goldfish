@@ -47,7 +47,11 @@ bool ShouldScrubCrashPii();
  *   - Loaded and unloaded module paths and CodeView/Misc debug record paths
  *     (stripped in-place to basenames),
  *   - POSIX main-thread stack `argv[]`, host `environ`, `auxv`, and `AT_EXECFN`
- *     tail above the root call frame.
+ *     tail above the root call frame,
+ *   - Every MemoryListStream region not fully inside a thread stack or a loaded
+ *     module image: register-pointed memory windows (which can land in guest
+ *     RAM or host heap buffers) and Windows PEB/environment blocks are zeroed
+ *     and removed.
  *
  * Out of scope by design: active stack frame bytes (all worker-thread stacks,
  * and the main-thread stack below the `argv`/`environ` trim offset) as well as
