@@ -122,6 +122,7 @@ class Launcher {
     Launcher(LauncherConfig config)
             : config_(std::move(config))
             , use_netsim_(ShouldUseNetsim(config_))
+            , is_embedded_device_hub_(config_.opts.qt_hide_window != 0)
             , host_timezone_(::goldfish::timezone::GetHostTimezone()) {
         config_.signal_handlers->SetCallback(
                 [this](int signal) { forwarding_signal_handler(signal); });
@@ -412,6 +413,18 @@ class Launcher {
                         const std::filesystem::path discovery_file =
                                 config_.user_paths.discovery_directory /
                                 absl::StrCat("pid_", qemu_pid_, ".ini");
+                        if (is_embedded_device_hub_) {
+                            LOG(WARNING)
+                                    << "Timed out after "
+                                    << absl::FormatDuration(config_.device_hub_discovery_timeout)
+                                    << " waiting for emulator discovery file '"
+                                    << discovery_file.string()
+                                    << "' before launching embedded Android Device Hub helper; "
+                                       "emulator continues running, and Extended Controls will be "
+                                       "unavailable. Re-run with '-verbose' to inspect QEMU gRPC "
+                                       "startup logs.";
+                            return false;
+                        }
                         const std::string msg = absl::StrCat(
                                 "Timed out after ",
                                 absl::FormatDuration(config_.device_hub_discovery_timeout),
@@ -430,9 +443,14 @@ class Launcher {
 
     void device_hub_exit(int64_t exit_status, int term_signal) {
         device_hub_process_.reset();
+        const bool shutdown_in_progress = shutting_down_ || qemu_shutdown_requested_;
+        if (is_embedded_device_hub_) {
+            ::goldfish::launcher::device_hub::LogEmbeddedExit(exit_status, term_signal,
+                                                              shutdown_in_progress);
+            return;
+        }
         const auto outcome = ::goldfish::launcher::device_hub::ClassifyWindowedExit(
-                exit_status, term_signal,
-                /*shutdown_in_progress=*/shutting_down_ || qemu_shutdown_requested_);
+                exit_status, term_signal, shutdown_in_progress);
         switch (outcome.disposition) {
         case ::goldfish::launcher::device_hub::ExitDisposition::kIgnoredDuringShutdown:
             return;
@@ -453,9 +471,21 @@ class Launcher {
         if (shutting_down_ || qemu_shutdown_requested_) {
             return;
         }
-        auto device_hub_config = ::goldfish::launcher::device_hub::BuildWindowedLaunchConfig(
-                config_.emulator_paths.android_device_hub_binary, ports_.serial_number);
+        auto device_hub_config =
+                is_embedded_device_hub_
+                        ? ::goldfish::launcher::device_hub::BuildEmbeddedLaunchConfig(
+                                  config_.emulator_paths.android_device_hub_binary,
+                                  ports_.serial_number)
+                        : ::goldfish::launcher::device_hub::BuildWindowedLaunchConfig(
+                                  config_.emulator_paths.android_device_hub_binary,
+                                  ports_.serial_number);
         if (!device_hub_config.ok()) {
+            if (is_embedded_device_hub_) {
+                LOG(WARNING) << "Failed to configure embedded Android Device Hub helper: "
+                             << device_hub_config.status().message()
+                             << " Emulator continues running without Extended Controls.";
+                return;
+            }
             const std::string msg = absl::StrCat(
                     "Failed to configure Android Device Hub launch: ",
                     device_hub_config.status().message());
@@ -467,6 +497,15 @@ class Launcher {
                 *std::move(device_hub_config),
                 [this](int64_t status, int signal) { device_hub_exit(status, signal); });
         if (!proc.ok()) {
+            if (is_embedded_device_hub_) {
+                LOG(WARNING) << "Failed to launch embedded Android Device Hub helper at '"
+                             << config_.emulator_paths.android_device_hub_binary.string()
+                             << "': " << proc.status().message()
+                             << "; emulator continues running, and Extended Controls will be "
+                                "unavailable. Verify executable permissions under "
+                                "'android-device-hub'.";
+                return;
+            }
             const std::string msg = absl::StrCat(
                     "Failed to launch Android Device Hub at '",
                     config_.emulator_paths.android_device_hub_binary.string(),
@@ -582,7 +621,12 @@ class Launcher {
                 report_host_info_metrics();
                 report_quickboot_metrics(emulator);
                 if (ShouldLaunchDeviceHub(config_.opts)) {
-                    schedule_device_hub_launch();
+                    if (is_embedded_device_hub_ &&
+                        (config_.opts.no_grpc || !config_.emulator_paths.HasAndroidDeviceHub())) {
+                        VLOG(1) << "Skipping embedded Android Device Hub helper launch";
+                    } else {
+                        schedule_device_hub_launch();
+                    }
                 }
             } else {
                 fail_startup(
@@ -660,6 +704,7 @@ class Launcher {
     std::optional<android::base::file::ScopedFileLock> shutdown_snapshot_lock_;
     const LauncherConfig config_;
     const bool use_netsim_;
+    const bool is_embedded_device_hub_;
     // The zoneinfo name of the host timezone, or std::nullopt if it is unknown.
     const std::optional<std::string> host_timezone_;
 

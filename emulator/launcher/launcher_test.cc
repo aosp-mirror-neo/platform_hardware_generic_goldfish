@@ -647,24 +647,133 @@ TEST_F(LauncherTest, DoesNotLaunchDeviceHubWhenWindowIsDisabled) {
     trigger.join();
 }
 
-TEST_F(LauncherTest, DoesNotLaunchWindowedDeviceHubWhenQtHideWindowIsSet) {
+TEST_F(LauncherTest,
+       LaunchesEmbeddedDeviceHubWhenQtHideWindowIsSetAndKeepsEmulatorRunningOnHelperExit) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
     opts.qt_hide_window = true;
+
+    absl::Notification device_hub_launched;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    EXPECT_CALL(
+            *mock_launcher,
+            Launch(testing::AllOf(
+                           testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                          emulator_paths.android_device_hub_binary),
+                           testing::Field(&::goldfish::async::LaunchConfig::args,
+                                          testing::ElementsAre("--emulator-serial-port", "5554",
+                                                               "--config",
+                                                               "android-studio-embedded",
+                                                               "--protocol", "v1")),
+                           testing::Field(&::goldfish::async::LaunchConfig::environment,
+                                          testing::Contains(
+                                                  testing::Pair("AEMU_EXTENDED_CONTROLS", "1")))),
+                   _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                device_hub_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process, Kill(_)).Times(0);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         testing::HasSubstr(
+                                 "Embedded Android Device Hub helper exited unexpectedly with "
+                                 "status 42")))
+            .Times(1);
+    log.StartCapturingLogs();
+
+    std::thread trigger = TriggerEmulatorScript(
+            emulator_launched,
+            [&]() {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(_)).Times(0);
+                event_loop
+                        ->Post([&]() {
+                            if (device_hub_exit_cb) device_hub_exit_cb(42, 0);
+                        })
+                        .IgnoreError();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
+            },
+            &device_hub_launched);
+
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+    log.StopCapturingLogs();
+}
+
+TEST_F(LauncherTest, EmbeddedDeviceHubLaunchFailureLeavesEmulatorRunning) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    opts.qt_hide_window = true;
+
+    absl::Notification emulator_launched;
+    absl::Notification device_hub_failed;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      emulator_paths.android_device_hub_binary),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback) {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(_)).Times(0);
+                device_hub_failed.Notify();
+                return absl::PermissionDeniedError("permission denied");
+            });
+
+    std::thread trigger = TriggerEmulatorExit(emulator_launched, emulator_exit_cb,
+                                              /*exit_code=*/0, &device_hub_failed);
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+}
+
+TEST_F(LauncherTest, EmbeddedDeviceHubDiscoveryTimeoutLeavesEmulatorRunning) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    opts.qt_hide_window = true;
+    create_discovery_on_launch = false;
+    device_hub_discovery_timeout = absl::Milliseconds(40);
+
+    absl::Notification emulator_launched;
+    absl::Notification timeout_logged;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
 
     EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
                                                       emulator_paths.android_device_hub_binary),
                                        _))
             .Times(0);
 
-    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
-    absl::Notification launched;
-    ExpectEmulatorLaunch(launched, emulator_exit_cb);
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb);
 
-    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, _,
+                    testing::HasSubstr("before launching embedded Android Device Hub helper")))
+            .WillOnce([&](absl::LogSeverity, const std::string&, const std::string&) {
+                timeout_logged.Notify();
+            });
+    log.StartCapturingLogs();
 
-    RunLauncher(std::move(avd));
+    std::thread trigger =
+            TriggerEmulatorExit(emulator_launched, emulator_exit_cb, /*exit_code=*/0,
+                                &timeout_logged);
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
     trigger.join();
+    log.StopCapturingLogs();
 }
 
 TEST_F(LauncherTest, HandlesEmulatorExitFailure) {

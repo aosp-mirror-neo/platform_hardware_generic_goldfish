@@ -45,8 +45,18 @@ struct ExitOutcome {
 absl::StatusOr<::goldfish::async::LaunchConfig> BuildWindowedLaunchConfig(
         const std::filesystem::path& device_hub_binary, int serial_number);
 
+// Builds the subprocess configuration for launching Android Device Hub as the
+// hidden Extended Controls helper for an embedded Android Studio emulator
+// (`-qt-hide-window`).
+absl::StatusOr<::goldfish::async::LaunchConfig> BuildEmbeddedLaunchConfig(
+        const std::filesystem::path& device_hub_binary, int serial_number);
+
 // Classifies and logs Android Device Hub process termination for a standalone
 // windowed session.
 ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress);
+
+// Logs process termination for the embedded Android Studio Extended Controls
+// helper without treating helper crashes or exits as fatal to the emulator.
+void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress);
 
 }  // namespace goldfish::launcher::device_hub

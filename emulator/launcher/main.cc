@@ -445,18 +445,33 @@ MainResult RunMain(int argc, char** argv) {
     }
 
     if (android::goldfish::ShouldLaunchDeviceHub(opts)) {
+        const bool is_embedded = opts.qt_hide_window != 0;
         if (opts.no_grpc) {
-            LOG(ERROR) << "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
-                          "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
-                          "'-no-window' to run in headless mode.";
-            return {.exit_code = 1};
-        }
-        if (!emulator_paths->HasAndroidDeviceHub()) {
-            LOG(ERROR) << "Android Device Hub UI binary is missing under '"
-                       << (emulator_paths->launcher_directory / "android-device-hub").string()
-                       << "'. Reinstall the Android Emulator package, or pass '-no-window' to run "
-                          "in headless mode.";
-            return {.exit_code = 1};
+            if (is_embedded) {
+                LOG(WARNING) << "Skipping embedded Android Device Hub helper because '-no-grpc' is "
+                                "set; Extended Controls will be unavailable. Remove '-no-grpc' to "
+                                "enable Extended Controls.";
+            } else {
+                LOG(ERROR) << "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
+                              "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
+                              "'-no-window' to run in headless mode.";
+                return {.exit_code = 1};
+            }
+        } else if (!emulator_paths->HasAndroidDeviceHub()) {
+            const std::string expected_dir =
+                    (emulator_paths->launcher_directory / "android-device-hub").string();
+            if (is_embedded) {
+                LOG(WARNING) << "Skipping embedded Android Device Hub helper because the UI binary "
+                                "is missing under '"
+                             << expected_dir
+                             << "'; Extended Controls will be unavailable. Reinstall the Android "
+                                "Emulator package to restore Extended Controls.";
+            } else {
+                LOG(ERROR) << "Android Device Hub UI binary is missing under '" << expected_dir
+                           << "'. Reinstall the Android Emulator package, or pass '-no-window' to "
+                              "run in headless mode.";
+                return {.exit_code = 1};
+            }
         }
     }
 

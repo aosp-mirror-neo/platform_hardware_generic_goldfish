@@ -68,7 +68,7 @@ struct LauncherConfig {
 absl::StatusOr<int> RunLauncher(LauncherConfig config);
 
 inline bool ShouldLaunchDeviceHub(const AndroidOptions& opts) {
-    return !opts.no_window && !opts.qt_hide_window;
+    return !opts.no_window;
 }
 
 }  // namespace android::goldfish

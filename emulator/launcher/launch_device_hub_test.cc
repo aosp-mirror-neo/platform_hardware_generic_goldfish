@@ -49,12 +49,31 @@ TEST(LaunchDeviceHubTest, BuildsWindowedConfigWithProtocolV1AndExtendedControlsE
     EXPECT_EQ(config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kNone);
 }
 
+TEST(LaunchDeviceHubTest, BuildsEmbeddedConfigWithStudioEmbeddedModeProtocolV1AndExtendedControls) {
+    const std::filesystem::path binary_path("/tmp/täst_中文_🚀/android-device-hub");
+    auto config = BuildEmbeddedLaunchConfig(binary_path, 5554);
+    ASSERT_TRUE(config.ok()) << config.status();
+
+    EXPECT_EQ(config->exe_path, binary_path);
+    EXPECT_THAT(config->args, ElementsAre("--emulator-serial-port", "5554", "--config",
+                                          "android-studio-embedded", "--protocol", "v1"));
+    EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
+    EXPECT_TRUE(config->new_process_group);
+    EXPECT_EQ(config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kNone);
+}
+
 TEST(LaunchDeviceHubTest, RejectsInvalidBinaryPathOrSerialPort) {
     EXPECT_THAT(BuildWindowedLaunchConfig(std::filesystem::path(), 5554),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("executable path is empty")));
     EXPECT_THAT(BuildWindowedLaunchConfig(std::filesystem::path("/bin/adh"), 0),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 0")));
     EXPECT_THAT(BuildWindowedLaunchConfig(std::filesystem::path("/bin/adh"), 70000),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 70000")));
+    EXPECT_THAT(BuildEmbeddedLaunchConfig(std::filesystem::path(), 5554),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("executable path is empty")));
+    EXPECT_THAT(BuildEmbeddedLaunchConfig(std::filesystem::path("/bin/adh"), 0),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 0")));
+    EXPECT_THAT(BuildEmbeddedLaunchConfig(std::filesystem::path("/bin/adh"), 70000),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 70000")));
 }
 
@@ -87,6 +106,25 @@ TEST(LaunchDeviceHubTest, ClassifiesWindowedExitOutcomes) {
     EXPECT_THAT(non_zero.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("-no-window")));
     EXPECT_EQ(signaled.disposition, ExitDisposition::kUnexpectedFailure);
     EXPECT_THAT(signaled.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("signal 9")));
+}
+
+TEST(LaunchDeviceHubTest, LogsWarningOnlyForUnexpectedEmbeddedExitOutsideShutdown) {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         HasSubstr("Embedded Android Device Hub helper exited unexpectedly with "
+                                   "status 17")))
+            .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         HasSubstr("Embedded Android Device Hub helper terminated unexpectedly "
+                                   "with signal 11")))
+            .Times(1);
+    log.StartCapturingLogs();
+    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/true);
+    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false);
+    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/false);
+    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/11, /*shutdown_in_progress=*/false);
+    log.StopCapturingLogs();
 }
 
 #ifdef _WIN32

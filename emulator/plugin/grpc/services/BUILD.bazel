@@ -420,6 +420,8 @@ clang_tidy_test(
         ":service_forwarder",
         ":snapshot_service",
         ":snapshot_service_impl_test",
+        ":ui_controller_forwarder",
+        ":ui_controller_forwarder_test",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

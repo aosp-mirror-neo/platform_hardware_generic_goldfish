@@ -189,4 +189,49 @@ TEST_F(UiControllerForwarderTest, NonLocalInsecureEndpoint_ReturnsFailedPrecondi
     EXPECT_THAT(status.error_message(), Not(HasSubstr("secret-token-12345")));
 }
 
+TEST_F(UiControllerForwarderTest,
+       UnreachableEndpoint_MapsUnavailableToFailedPreconditionAndEvictsStaleRule) {
+    ForwardingRule rule;
+    rule.set_service_uri("android.emulation.control.UiController");
+    rule.mutable_endpoint()->set_target(backend_target_);
+    auto* header = rule.mutable_endpoint()->add_required_headers();
+    header->set_key("authorization");
+    header->set_value("Bearer secret-token-98765");
+    ASSERT_TRUE(service_forwarder_->registerForwarder(nullptr, &rule, nullptr).ok());
+
+    server_->Shutdown();
+    server_->Wait();
+    server_.reset();
+
+    PaneEntry request;
+    ExtendedControlsStatus response;
+
+    const Status first_status = ui_forwarder_->showExtendedControls(nullptr, &request, &response);
+    EXPECT_EQ(first_status.error_code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_THAT(first_status.error_message(),
+                HasSubstr("android.emulation.control.UiController"));
+    EXPECT_THAT(first_status.error_message(), HasSubstr(backend_target_));
+    EXPECT_THAT(first_status.error_message(), HasSubstr("ServiceForwarder.registerForwarder"));
+    EXPECT_THAT(first_status.error_message(), Not(HasSubstr("secret-token-98765")));
+    EXPECT_FALSE(
+            service_forwarder_->GetEndpoint("android.emulation.control.UiController").has_value());
+
+    const Status second_status = ui_forwarder_->showExtendedControls(nullptr, &request, &response);
+    EXPECT_EQ(second_status.error_code(), StatusCode::UNIMPLEMENTED);
+}
+
+TEST_F(UiControllerForwarderTest, NonUnavailableBackendError_PreservesStatusCodeAndKeepsRule) {
+    PaneEntry request;
+    ExtendedControlsStatus response;
+
+    EXPECT_CALL(mock_service_, showExtendedControls(_, _, _))
+            .WillOnce(Return(Status(StatusCode::INVALID_ARGUMENT, "bad pane index (pane_测试)")));
+
+    const Status status = ui_forwarder_->showExtendedControls(nullptr, &request, &response);
+    EXPECT_EQ(status.error_code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(status.error_message(), HasSubstr("bad pane index (pane_测试)"));
+    EXPECT_TRUE(
+            service_forwarder_->GetEndpoint("android.emulation.control.UiController").has_value());
+}
+
 }  // namespace android::emulation::forwarding

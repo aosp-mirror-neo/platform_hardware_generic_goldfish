@@ -38,6 +38,8 @@ namespace {
 constexpr int kMinTcpPort = 1;
 constexpr int kMaxTcpPort = 65535;
 constexpr std::string_view kFlagEmulator = "--emulator";
+constexpr std::string_view kFlagConfig = "--config";
+constexpr std::string_view kConfigAndroidStudioEmbedded = "android-studio-embedded";
 constexpr std::string_view kFlagProtocol = "--protocol";
 constexpr std::string_view kDefaultProtocolV1 = "v1";
 constexpr std::string_view kFlagEmulatorSerialPort = "--emulator-serial-port";
@@ -103,6 +105,34 @@ absl::StatusOr<::goldfish::async::LaunchConfig> BuildWindowedLaunchConfig(
     };
 }
 
+absl::StatusOr<::goldfish::async::LaunchConfig> BuildEmbeddedLaunchConfig(
+        const std::filesystem::path& device_hub_binary, int serial_number) {
+    if (absl::Status status = ValidateLaunchInputs(device_hub_binary, serial_number);
+        !status.ok()) {
+        return status;
+    }
+
+    std::vector<std::string> args = {
+        std::string(kFlagEmulatorSerialPort),
+        absl::StrCat(serial_number),
+        std::string(kFlagConfig),
+        std::string(kConfigAndroidStudioEmbedded),
+        std::string(kFlagProtocol),
+        std::string(kDefaultProtocolV1),
+    };
+
+    LOG(INFO) << "Launching embedded Android Device Hub helper: " << device_hub_binary.string()
+              << " " << absl::StrJoin(args, " ");
+    return ::goldfish::async::LaunchConfig{
+        .exe_path = device_hub_binary,
+        .args = std::move(args),
+        .environment = {{std::string(kEnvExtendedControls), std::string(kEnabledValue)}},
+        .new_process_group = true,
+        .stdio_mode = ::goldfish::async::LaunchConfig::StdioMode::kNone,
+        .redirect_stderr_to_stdout = true,
+    };
+}
+
 ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress) {
     if (shutdown_in_progress) {
         VLOG(1) << "Android Device Hub exited during shutdown (status " << exit_status
@@ -132,6 +162,33 @@ ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shut
     LOG(ERROR) << failure_msg;
     return {.disposition = ExitDisposition::kUnexpectedFailure,
             .status = absl::InternalError(failure_msg)};
+}
+
+void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress) {
+    if (shutdown_in_progress) {
+        VLOG(1) << "Embedded Android Device Hub helper exited during shutdown (status "
+                << exit_status << ", signal " << term_signal << ")";
+        return;
+    }
+
+    if (exit_status == 0 && term_signal == 0) {
+        LOG(INFO) << "Embedded Android Device Hub helper exited cleanly.";
+        return;
+    }
+
+    const std::string formatted_status = FormatExitStatus(exit_status);
+    if (term_signal != 0) {
+        LOG(WARNING) << "Embedded Android Device Hub helper terminated unexpectedly with signal "
+                     << term_signal << " (exit status " << formatted_status
+                     << "); emulator continues running, and Extended Controls will remain "
+                        "unavailable until the helper restarts. Re-run with '-verbose' to inspect "
+                        "startup logs.";
+        return;
+    }
+    LOG(WARNING) << "Embedded Android Device Hub helper exited unexpectedly with status "
+                 << formatted_status
+                 << "; emulator continues running, and Extended Controls will remain unavailable "
+                    "until the helper restarts. Re-run with '-verbose' to inspect startup logs.";
 }
 
 }  // namespace goldfish::launcher::device_hub
