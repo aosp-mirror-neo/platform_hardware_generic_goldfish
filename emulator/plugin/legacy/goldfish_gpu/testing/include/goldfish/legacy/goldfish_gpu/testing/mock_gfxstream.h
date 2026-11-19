@@ -452,6 +452,7 @@ class MockRenderer final : public gfxstream::Renderer {
         if (wait_for != nullptr) {
             wait_for->WaitForNotificationWithTimeout(absl::Seconds(5));
         }
+        absl::MutexLock lock(&proc_cleanup_mu);
         cleaned_puids.push_back(puid);
     }
     bool waitForProcessCleanup() override { return true; }
@@ -636,8 +637,8 @@ class MockRenderer final : public gfxstream::Renderer {
     bool post_loaded = false;
     gfxstream::ITextureLoaderWPtr captured_texture_loader_wptr;
     std::vector<uint64_t> created_puids;
-    std::vector<uint64_t> cleaned_puids;
     absl::Mutex proc_cleanup_mu;
+    std::vector<uint64_t> cleaned_puids ABSL_GUARDED_BY(proc_cleanup_mu);
     absl::Notification* on_proc_cleanup_started ABSL_GUARDED_BY(proc_cleanup_mu) = nullptr;
     absl::Notification* allow_proc_cleanup_to_finish ABSL_GUARDED_BY(proc_cleanup_mu) = nullptr;
     std::vector<std::unique_ptr<MockAsgConsumer>> asg_consumers;

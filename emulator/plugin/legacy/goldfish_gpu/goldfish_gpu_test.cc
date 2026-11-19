@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -230,8 +231,11 @@ TEST_F(GoldfishGpuTest, SyncAndMemoryCallbacks) {
     WaitForProcessCleanupsForTesting();
     ASSERT_EQ(renderer_->created_puids.size(), 1U);
     EXPECT_EQ(renderer_->created_puids[0], puid);
-    ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
-    EXPECT_EQ(renderer_->cleaned_puids[0], puid);
+    {
+        absl::MutexLock lock(renderer_->proc_cleanup_mu);
+        ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
+        EXPECT_EQ(renderer_->cleaned_puids[0], puid);
+    }
 
     GetGoldfishGpu().ColorBufferLastRef(77);
     EXPECT_EQ(last_lib_->last_color_buffer_ref, 77U);
@@ -1030,12 +1034,12 @@ TEST_F(GoldfishGpuTest, QuiesceDrainsRuntimeAsgDestroyWithoutBlockingOnProcessCl
     GetGoldfishGpu().OnSnapshotOperationFinished();
     allow_proc_cleanup.Notify();
     WaitForProcessCleanupsForTesting();
-    ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
-    EXPECT_EQ(renderer_->cleaned_puids[0], puid);
     {
         absl::MutexLock lock(&renderer_->proc_cleanup_mu);
         renderer_->on_proc_cleanup_started = nullptr;
         renderer_->allow_proc_cleanup_to_finish = nullptr;
+        ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
+        EXPECT_EQ(renderer_->cleaned_puids[0], puid);
     }
 }
 
@@ -1872,6 +1876,77 @@ TEST_F(GoldfishGpuTest, Bar1AccessCallbacksForwardAndResetCleanly) {
     EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
     EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset, 4));
     EXPECT_FALSE(GetGoldfishGpu().WriteBar1Mapping(kMappedOffset, payload, sizeof(payload)));
+}
+
+TEST_F(GoldfishGpuTest, PreLoadDrainsProcessCleanupsFromSystemResetBeforeLoad) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    const uint64_t puid = GetGoldfishGpu().CreateProcessContext();
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap_proc"));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap_proc"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_proc"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap_proc"));
+
+    // Simulate load_snapshot(): vm_stop quiesces the GPU, then qemu_system_reset
+    // closes pre-load GLProcessPipes (enqueuing DestroyProcessContext) before PreLoad.
+    ASSERT_TRUE(GoldfishGpuCoreQuiesce(nullptr));
+    absl::Notification cleanup_started;
+    absl::Notification allow_cleanup_finish;
+    {
+        absl::MutexLock lock(renderer_->proc_cleanup_mu);
+        renderer_->on_proc_cleanup_started = &cleanup_started;
+        renderer_->allow_proc_cleanup_to_finish = &allow_cleanup_finish;
+    }
+    absl::Cleanup hook_reset = [&] {
+        if (!allow_cleanup_finish.HasBeenNotified()) {
+            allow_cleanup_finish.Notify();
+        }
+        WaitForProcessCleanupsForTesting();
+        absl::MutexLock lock(renderer_->proc_cleanup_mu);
+        renderer_->on_proc_cleanup_started = nullptr;
+        renderer_->allow_proc_cleanup_to_finish = nullptr;
+    };
+
+    GetGoldfishGpu().DestroyProcessContext(puid);
+    ASSERT_TRUE(cleanup_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    // PreLoad must block until the in-flight cleanup finishes so it cannot race Load().
+    absl::Notification preload_finished;
+    absl::Status preload_status;
+    std::thread preload_thread([&]() {
+        preload_status = GetGoldfishGpu().PreLoad("snap_proc");
+        preload_finished.Notify();
+    });
+    EXPECT_FALSE(preload_finished.WaitForNotificationWithTimeout(absl::Milliseconds(25)));
+
+    allow_cleanup_finish.Notify();
+    const bool preload_done = preload_finished.WaitForNotificationWithTimeout(absl::Seconds(5));
+    preload_thread.join();
+    ASSERT_TRUE(preload_done);
+    ASSERT_OK(preload_status);
+    {
+        absl::MutexLock lock(renderer_->proc_cleanup_mu);
+        ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
+        EXPECT_EQ(renderer_->cleaned_puids[0], puid);
+        renderer_->cleaned_puids.clear();
+    }
+
+    // DestroyProcessContext while in kPreLoaded is ignored (like ColorBufferLastRef).
+    GetGoldfishGpu().DestroyProcessContext(puid + 100);
+    WaitForProcessCleanupsForTesting();
+    {
+        absl::MutexLock lock(renderer_->proc_cleanup_mu);
+        EXPECT_TRUE(renderer_->cleaned_puids.empty());
+    }
+
+    ASSERT_OK(GetGoldfishGpu().Load("snap_proc", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap_proc"));
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
 }
 
 }  // namespace
