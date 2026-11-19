@@ -50,6 +50,18 @@ using ResolveDmaHostAddrCallback = std::function<void*(uint64_t gpa)>;
 using GoldfishPostCallback =
         std::function<void(uint32_t width, uint32_t height, const uint8_t* bgra_pixels)>;
 
+// Color aspects of a YUV frame handed to `UploadYuv420Frame()`, in the Android
+// ColorAspects numbering (the same values goldfish::media::MediaColorMetadata
+// carries and gfxstream's YUVConverter selects its conversion matrix by):
+//   primaries: 1 = BT.709, 4 = BT.601, 6 = BT.2020
+//   range:     1 = full, 2 = limited
+//   transfer:  3 = SMPTE 170M
+struct YuvColorAspects {
+    uint32_t primaries = 4;
+    uint32_t range = 2;
+    uint32_t transfer = 3;
+};
+
 // Controls how state-invariant verification in GoldfishGpu reacts to a
 // violation at snapshot and lifecycle boundaries (mirrors GfxstreamVerifyMode
 // in virtio_gpu_gfxstream). Can also be overridden via the
@@ -176,6 +188,22 @@ class IGoldfishGpu {
                                   int* dpi_y) const = 0;
     // -1 until SetDisplayActiveConfig() was called.
     virtual int GetDisplayActiveConfig() const = 0;
+    // Host video decoding (goldfish_address_space kMedia subdevice): uploads an
+    // 8-bit planar I420 frame (Y of `width * height` bytes, then U and V of
+    // `(width / 2) * (height / 2)` bytes each, the YV21 layout gfxstream
+    // reads for FRAMEWORK_FORMAT_YUV_420_888) into the
+    // gfxstream ColorBuffer `handle`; gfxstream converts it to the buffer's
+    // RGBA texture on the host using `aspects`.
+    // Must never be called while holding the QEMU BQL: gfxstream's
+    // `update_color_buffer_from_framework_format` (`FrameBuffer::updateColorBuffer`)
+    // acquires `FrameBuffer::Impl::m_lock`, whereas gfxstream render threads
+    // acquire `m_lock` (and `VkEmulation::mMutex`) before the BQL.
+    // FAILED_PRECONDITION while the renderer is not running (before Start(),
+    // quiesced for a snapshot, or during a snapshot pre-load), INVALID_ARGUMENT
+    // when `size` does not match the dimensions or `handle` is 0.
+    virtual absl::Status UploadYuv420Frame(uint32_t handle, uint32_t width, uint32_t height,
+                                           const uint8_t* i420, size_t size,
+                                           const YuvColorAspects& aspects) = 0;
     virtual absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback on_host_data,
                                                         OpenglesWritableCallback on_writable) = 0;
     // Snapshot load: re-attaches the pipe's callbacks to a saved `id`. The

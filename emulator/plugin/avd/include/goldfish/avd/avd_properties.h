@@ -54,6 +54,12 @@ struct AvdProperties {
     // "Europe/Paris"), or empty to keep the timezone of the guest.
     std::string timezone;
     std::string host_timezone;
+    // Host video decoders (//emulator/plugin/media) may use the GPU through
+    // FFmpeg hwaccels; false = software only (-no-hw-video-decode).
+    bool hw_video_decode{true};
+    // VAAPI render node for hardware video decoding on Linux; empty = the
+    // FFmpeg default (/dev/dri/renderD128).
+    std::string vaapi_device;
 
     android::goldfish::HardwareConfig hw_config;
 };

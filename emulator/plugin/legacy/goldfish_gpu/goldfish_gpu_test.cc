@@ -17,6 +17,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1160,6 +1161,233 @@ TEST_F(GoldfishGpuTest, ReadColorBufferValidatesStateAndReadsLivePixels) {
     renderer_->virtio_gpu_ops_enabled = false;
     EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(GoldfishGpuTest, UploadYuv420FrameForwardsToVirtioGpuOpsWithColorAspects) {
+    constexpr uint32_t kW = 8;
+    constexpr uint32_t kH = 4;
+    std::vector<uint8_t> i420(kW * kH * 3 / 2);
+    for (size_t i = 0; i < i420.size(); ++i) {
+        i420[i] = static_cast<uint8_t>(i * 7);
+    }
+    const YuvColorAspects bt2020{.primaries = 6, .range = 2, .transfer = 3};
+
+    // Before Start(): no renderer.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("not started")));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    // A renderer without the ops table (e.g. a stripped-down backend).
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kUnimplemented));
+    renderer_->EnableVirtioGpuOps();
+
+    // Argument validation happens before touching the renderer.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(0, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("handle 0")));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size() - 1, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("bytes")));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, nullptr, i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, 0, kH, i420.data(), 0, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimensions")));
+    // Odd dimensions floor the chroma planes (7x3: 21 + 2 * 3 * 1 bytes), as
+    // gfxstream reads YUV_420_888; 7 * 3 * 3 / 2 = 31 bytes is wrong.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, 7, 3, i420.data(), 31, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("needs 27 bytes")));
+    EXPECT_TRUE(renderer_->YuvUpdates().empty());
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, 7, 3, i420.data(), 27, bt2020));
+    ASSERT_EQ(renderer_->YuvUpdates().size(), 1U);
+    EXPECT_EQ(renderer_->YuvUpdates()[0].width, 7);
+    renderer_->ClearYuvUpdates();
+
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020));
+    std::vector<MockRenderer::YuvUpdate> updates = renderer_->YuvUpdates();
+    ASSERT_EQ(updates.size(), 1U);
+    const MockRenderer::YuvUpdate& u = updates[0];
+    EXPECT_EQ(u.handle, 7U);
+    EXPECT_EQ(u.x, 0);
+    EXPECT_EQ(u.y, 0);
+    EXPECT_EQ(u.width, static_cast<int>(kW));
+    EXPECT_EQ(u.height, static_cast<int>(kH));
+    EXPECT_EQ(u.fwk_format, 2U);   // FRAMEWORK_FORMAT_YUV_420_888
+    EXPECT_EQ(u.format, 0x1908U);  // GL_RGBA
+    EXPECT_EQ(u.type, 0x1401U);    // GL_UNSIGNED_BYTE
+    // gfxstream ignores the aspects, so a BT.2020 frame arrives re-encoded as
+    // (and described as) limited-range BT.601.
+    EXPECT_EQ(u.pixels.size(), i420.size());
+    EXPECT_NE(u.pixels, i420);
+    EXPECT_EQ(u.meta_type, 1U);
+    EXPECT_EQ(u.meta_primaries, 4U);
+    EXPECT_EQ(u.meta_range, 2U);
+    EXPECT_EQ(u.meta_transfer, 3U);
+
+    // Defaults are BT.601 limited range.
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(8, kW, kH, i420.data(), i420.size(),
+                                                 YuvColorAspects{}));
+    updates = renderer_->YuvUpdates();
+    ASSERT_EQ(updates.size(), 2U);
+    EXPECT_EQ(updates[1].handle, 8U);
+    EXPECT_EQ(updates[1].pixels, i420);  // already BT.601 limited: passed through
+    EXPECT_EQ(updates[1].meta_primaries, 4U);
+    EXPECT_EQ(updates[1].meta_range, 2U);
+    EXPECT_EQ(updates[1].meta_transfer, 3U);
+
+    // While quiesced for a snapshot (render threads parked) the upload is
+    // refused rather than queued behind a parked thread; it works again once
+    // the snapshot operation is over.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("renderer")));
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020));
+
+    // Same during a pre-load: the ColorBuffers are being replaced.
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap"));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    EXPECT_EQ(renderer_->YuvUpdates().size(), 3U);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// The renderer always converts uploads as limited-range BT.601, so frames in
+// another encoding are re-encoded first: decoding the uploaded bytes as
+// limited-range BT.601 must give the colors the source encoding meant.
+TEST_F(GoldfishGpuTest, UploadYuv420FrameReencodesToBt601Limited) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    renderer_->EnableVirtioGpuOps();
+
+    struct Rgb {
+        double r, g, b;
+    };
+    const auto decode = [](double y8, double u8, double v8, double kr, double kb, bool full) {
+        const double y = full ? y8 / 255.0 : (y8 - 16.0) / 219.0;
+        const double cb = (u8 - 128.0) / (full ? 255.0 : 224.0);
+        const double cr = (v8 - 128.0) / (full ? 255.0 : 224.0);
+        const double kg = 1.0 - kr - kb;
+        const double r = y + 2.0 * (1.0 - kr) * cr;
+        const double b = y + 2.0 * (1.0 - kb) * cb;
+        return Rgb{r, (y - kr * r - kb * b) / kg, b};
+    };
+    struct Case {
+        YuvColorAspects aspects;
+        double kr, kb;
+        bool full;
+    };
+    const Case cases[] = {
+        {{.primaries = 4, .range = 1, .transfer = 3}, 0.299, 0.114, true},     // BT.601 full
+        {{.primaries = 1, .range = 2, .transfer = 3}, 0.2126, 0.0722, false},  // BT.709 limited
+        {{.primaries = 1, .range = 1, .transfer = 3}, 0.2126, 0.0722, true},   // BT.709 full
+        {{.primaries = 6, .range = 2, .transfer = 3}, 0.2627, 0.0593, false},  // BT.2020 limited
+    };
+    // 4x2 luma with one chroma sample per 2x2 block; the odd 3x3 frame checks
+    // that the last row and column reuse the nearest chroma sample.
+    const std::vector<uint8_t> frame = {40, 90, 160, 220, 60, 120, 180, 235, 100, 170, 150, 90};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(absl::StrCat("primaries ", c.aspects.primaries, " range ", c.aspects.range));
+        renderer_->ClearYuvUpdates();
+        ASSERT_OK(
+                GetGoldfishGpu().UploadYuv420Frame(7, 4, 2, frame.data(), frame.size(), c.aspects));
+        const std::vector<MockRenderer::YuvUpdate> updates = renderer_->YuvUpdates();
+        ASSERT_EQ(updates.size(), 1U);
+        const std::vector<uint8_t>& out = updates[0].pixels;
+        ASSERT_EQ(out.size(), frame.size());
+        EXPECT_EQ(updates[0].meta_primaries, 4U);
+        EXPECT_EQ(updates[0].meta_range, 2U);
+        for (int i = 0; i < 8; ++i) {
+            const int chroma = (i % 4) / 2;
+            const Rgb want =
+                    decode(frame[i], frame[8 + chroma], frame[10 + chroma], c.kr, c.kb, c.full);
+            const Rgb got = decode(out[i], out[8 + chroma], out[10 + chroma], 0.299, 0.114, false);
+            // 8-bit rounding of three samples; values outside [0, 1] cannot be
+            // represented and are not compared.
+            if (want.r < 0.0 || want.r > 1.0 || want.g < 0.0 || want.g > 1.0 || want.b < 0.0 ||
+                want.b > 1.0) {
+                continue;
+            }
+            EXPECT_NEAR(got.r, want.r, 2.5 / 255.0) << "pixel " << i;
+            EXPECT_NEAR(got.g, want.g, 2.5 / 255.0) << "pixel " << i;
+            EXPECT_NEAR(got.b, want.b, 2.5 / 255.0) << "pixel " << i;
+        }
+    }
+
+    // 3x3: 9 luma bytes and one chroma sample per plane.
+    const std::vector<uint8_t> odd = {16, 50, 90, 120, 150, 180, 200, 220, 235, 128, 128};
+    renderer_->ClearYuvUpdates();
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, 3, 3, odd.data(), odd.size(),
+                                                 YuvColorAspects{.primaries = 1}));
+    ASSERT_EQ(renderer_->YuvUpdates().size(), 1U);
+    // Neutral chroma: grey stays grey, so the bytes are unchanged.
+    EXPECT_EQ(renderer_->YuvUpdates()[0].pixels, odd);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// Several vCPU threads upload at once while the QEMU main thread quiesces and
+// resumes the GPU: the facade lock is only held for the renderer pointer copy,
+// and each call sees either RUNNING (upload recorded) or a FAILED_PRECONDITION,
+// never a torn state. Run under --config=tsan.
+TEST_F(GoldfishGpuTest, UploadYuv420FrameConcurrentWithQuiesce) {
+    constexpr uint32_t kW = 4;
+    constexpr uint32_t kH = 2;
+    const std::vector<uint8_t> i420(kW * kH * 3 / 2, 0x55);
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    renderer_->EnableVirtioGpuOps();
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 200;
+    std::atomic<bool> go{false};
+    std::atomic<int> ok_count{0};
+    std::atomic<int> refused{0};
+    std::atomic<int> other{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < kPerThread; ++i) {
+                const absl::Status st = GetGoldfishGpu().UploadYuv420Frame(
+                        static_cast<uint32_t>(100 + t), kW, kH, i420.data(), i420.size(),
+                        YuvColorAspects{});
+                if (st.ok()) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (absl::IsFailedPrecondition(st)) {
+                    refused.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    other.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+        GetGoldfishGpu().OnSnapshotOperationFinished();
+    }
+    for (std::thread& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(other.load(), 0);
+    EXPECT_EQ(ok_count.load() + refused.load(), kThreads * kPerThread);
+    EXPECT_EQ(renderer_->YuvUpdates().size(), static_cast<size_t>(ok_count.load()));
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
 }
 
 }  // namespace

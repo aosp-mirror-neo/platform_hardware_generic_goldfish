@@ -14,7 +14,9 @@
 
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -91,6 +93,122 @@
 
 namespace goldfish::legacy {
 namespace {
+
+// Arguments of AndroidVirtioGpuOps::update_color_buffer_from_framework_format
+// for an I420 upload: gfxstream's FrameworkFormat::FRAMEWORK_FORMAT_YUV_420_888
+// (host/common/include/gfxstream/host/framework_formats.h), GL_RGBA and
+// GL_UNSIGNED_BYTE. Mirrors the legacy MediaHostRenderer::renderToHostColorBuffer.
+constexpr uint32_t kFrameworkFormatYuv420888 = 2;
+constexpr uint32_t kGlRgba = 0x1908;
+constexpr uint32_t kGlUnsignedByte = 0x1401;
+// Largest frame edge UploadYuv420Frame() accepts; keeps the frame size far
+// from overflowing and rejects garbage dimensions from a guest.
+constexpr uint32_t kMaxYuvFrameDimension = 16384;
+
+// YuvColorAspects values (see goldfish_gpu.h).
+constexpr uint32_t kPrimariesBt709 = 1;
+constexpr uint32_t kPrimariesBt601 = 4;
+constexpr uint32_t kPrimariesBt2020 = 6;
+constexpr uint32_t kRangeFull = 1;
+constexpr uint32_t kRangeLimited = 2;
+
+// gfxstream's update_color_buffer_from_framework_format drops the color
+// aspects it is handed and always converts YUV to RGB as limited-range
+// BT.601. Frames in any other encoding are therefore re-encoded as
+// limited-range BT.601 here, so that fixed conversion yields the right RGB.
+bool NeedsBt601LimitedConversion(const YuvColorAspects& aspects) {
+    const bool bt601 =
+            aspects.primaries != kPrimariesBt709 && aspects.primaries != kPrimariesBt2020;
+    return !bt601 || aspects.range == kRangeFull;
+}
+
+// Rewrites an I420 frame (planar Y, U, V; chroma planes width / 2 x height / 2,
+// floored) from the encoding in `aspects` to limited-range BT.601. The
+// transform is affine in (Y, U, V): chroma never depends on luma, and luma
+// depends on chroma only when the matrix coefficients differ.
+std::vector<uint8_t> ConvertI420ToBt601Limited(const uint8_t* i420, uint32_t width, uint32_t height,
+                                               const YuvColorAspects& aspects) {
+    double kr = 0.299;
+    double kb = 0.114;
+    if (aspects.primaries == kPrimariesBt709) {
+        kr = 0.2126;
+        kb = 0.0722;
+    } else if (aspects.primaries == kPrimariesBt2020) {
+        kr = 0.2627;
+        kb = 0.0593;
+    }
+    const double kg = 1.0 - kr - kb;
+    const bool full = aspects.range == kRangeFull;
+    const double y_scale = full ? 255.0 : 219.0;
+    const double c_scale = full ? 255.0 : 224.0;
+    const double y_offset = full ? 0.0 : 16.0;
+
+    // Source (cb, cr) to R - y, G - y, B - y.
+    const double r_cr = 2.0 * (1.0 - kr);
+    const double b_cb = 2.0 * (1.0 - kb);
+    const double g_cb = -kb * b_cb / kg;
+    const double g_cr = -kr * r_cr / kg;
+    // BT.601 luma and chroma of those differences.
+    constexpr double kKr601 = 0.299;
+    constexpr double kKb601 = 0.114;
+    constexpr double kKg601 = 1.0 - kKr601 - kKb601;
+    const double y_cb = kKg601 * g_cb + kKb601 * b_cb;
+    const double y_cr = kKr601 * r_cr + kKg601 * g_cr;
+    const double cb_cb = (b_cb - y_cb) / (2.0 * (1.0 - kKb601));
+    const double cb_cr = -y_cr / (2.0 * (1.0 - kKb601));
+    const double cr_cb = -y_cb / (2.0 * (1.0 - kKr601));
+    const double cr_cr = (r_cr - y_cr) / (2.0 * (1.0 - kKr601));
+
+    constexpr int kShift = 14;
+    constexpr double kOne = static_cast<double>(1 << kShift);
+    const auto fixed = [](double v) { return static_cast<int32_t>(std::lround(v * kOne)); };
+    const int32_t yy = fixed(219.0 / y_scale);
+    const int32_t yu = fixed(219.0 * y_cb / c_scale);
+    const int32_t yv = fixed(219.0 * y_cr / c_scale);
+    const int32_t uu = fixed(224.0 * cb_cb / c_scale);
+    const int32_t uv = fixed(224.0 * cb_cr / c_scale);
+    const int32_t vu = fixed(224.0 * cr_cb / c_scale);
+    const int32_t vv = fixed(224.0 * cr_cr / c_scale);
+    const int32_t y_bias = fixed(16.0 - 219.0 * y_offset / y_scale) + (1 << (kShift - 1));
+    const int32_t c_bias = (128 << kShift) + (1 << (kShift - 1));
+    const auto clamp8 = [](int32_t v) {
+        return static_cast<uint8_t>(std::clamp(v >> kShift, 0, 255));
+    };
+
+    const size_t luma_size = static_cast<size_t>(width) * height;
+    const uint32_t chroma_w = width / 2;
+    const uint32_t chroma_h = height / 2;
+    const size_t chroma_size = static_cast<size_t>(chroma_w) * chroma_h;
+    std::vector<uint8_t> out(luma_size + 2 * chroma_size);
+    const uint8_t* src_u = i420 + luma_size;
+    const uint8_t* src_v = src_u + chroma_size;
+
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint8_t* src_y = i420 + static_cast<size_t>(row) * width;
+        uint8_t* dst_y = out.data() + static_cast<size_t>(row) * width;
+        // The last row / column of an odd-sized frame reuses the nearest chroma sample.
+        const bool has_chroma = chroma_size != 0;
+        const size_t chroma_row =
+                has_chroma ? static_cast<size_t>(std::min(row / 2, chroma_h - 1)) * chroma_w : 0;
+        for (uint32_t col = 0; col < width; ++col) {
+            int32_t v = yy * src_y[col] + y_bias;
+            if (has_chroma) {
+                const size_t c = chroma_row + std::min(col / 2, chroma_w - 1);
+                v += yu * (src_u[c] - 128) + yv * (src_v[c] - 128);
+            }
+            dst_y[col] = clamp8(v);
+        }
+    }
+    uint8_t* dst_u = out.data() + luma_size;
+    uint8_t* dst_v = dst_u + chroma_size;
+    for (size_t i = 0; i < chroma_size; ++i) {
+        const int32_t u = src_u[i] - 128;
+        const int32_t v = src_v[i] - 128;
+        dst_u[i] = clamp8(uu * u + uv * v + c_bias);
+        dst_v[i] = clamp8(vu * u + vv * v + c_bias);
+    }
+    return out;
+}
 
 // Runs Renderer::cleanupProcGLObjects() for closed GLProcessPipes on its own
 // thread. gfxstream's cleanupGuestProcess() spins until every render thread of
@@ -1087,6 +1205,74 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     int GetDisplayActiveConfig() const ABSL_LOCKS_EXCLUDED(mu_) override {
         absl::MutexLock lock(&mu_);
         return active_display_config_;
+    }
+
+    // Called by the goldfish_address_space kMedia subdevice after dropping the
+    // QEMU BQL (`IBar1Mapper::RunWithoutBql`). Must never be called with the
+    // BQL held: gfxstream's `update_color_buffer_from_framework_format`
+    // acquires `FrameBuffer::Impl::m_lock`, which ranks above the QEMU BQL
+    // (gfxstream render threads acquire `m_lock` / `VkEmulation::mMutex` before
+    // taking the BQL for BAR 1 memory mappings). Refused while the renderer is
+    // quiesced or pre-loaded: the ColorBuffer may be gone or half-restored, and
+    // the render threads are parked.
+    absl::Status UploadYuv420Frame(uint32_t handle, uint32_t width, uint32_t height,
+                                   const uint8_t* i420, size_t size, const YuvColorAspects& aspects)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        if (handle == 0) {
+            return absl::InvalidArgumentError("UploadYuv420Frame: ColorBuffer handle 0");
+        }
+        if (width == 0 || height == 0 || width > kMaxYuvFrameDimension ||
+            height > kMaxYuvFrameDimension) {
+            return absl::InvalidArgumentError(
+                    absl::StrCat("UploadYuv420Frame: bad dimensions ", width, "x", height));
+        }
+        // gfxstream reads YUV_420_888 as planar Y, U, V with width / 2 x
+        // height / 2 chroma planes (YUVConverter's YV21 layout), floored.
+        const size_t expected = static_cast<size_t>(width) * height +
+                                2 * static_cast<size_t>(width / 2) * (height / 2);
+        if (i420 == nullptr || size != expected) {
+            return absl::InvalidArgumentError(absl::StrCat("UploadYuv420Frame: ", width, "x",
+                                                           height, " I420 needs ", expected,
+                                                           " bytes, got ", size));
+        }
+        gfxstream::RendererPtr renderer;
+        {
+            absl::MutexLock lock(&mu_);
+            if (!renderer_ || !phase_.IsRunning()) {
+                return absl::FailedPreconditionError(absl::StrCat(
+                        "UploadYuv420Frame: renderer ",
+                        renderer_ ? SnapshotPhaseName(phase_.phase()) : "not started"));
+            }
+            renderer = renderer_;
+        }
+        AndroidVirtioGpuOps* ops = renderer->getVirtioGpuOps();
+        if (ops == nullptr || ops->update_color_buffer_from_framework_format == nullptr) {
+            return absl::UnimplementedError(
+                    "UploadYuv420Frame: renderer has no update_color_buffer_from_framework_format");
+        }
+        // gfxstream YUVConverter::checkAndUpdateColorAspectsChanged reads this
+        // 32-byte block: type 1 = color aspects, then primaries/range/transfer.
+        struct YuvConverterMetadata {
+            uint64_t type;
+            uint64_t primaries;
+            uint64_t range;
+            uint64_t transfer;
+        } metadata{1, aspects.primaries, aspects.range, aspects.transfer};
+        static_assert(sizeof(YuvConverterMetadata) == 32);
+        std::vector<uint8_t> converted;
+        if (NeedsBt601LimitedConversion(aspects)) {
+            converted = ConvertI420ToBt601Limited(i420, width, height, aspects);
+            i420 = converted.data();
+            // Describe the bytes as they are now, in case the renderer reads this.
+            metadata.primaries = kPrimariesBt601;
+            metadata.range = kRangeLimited;
+        }
+        ops->update_color_buffer_from_framework_format(
+                handle, 0, 0, static_cast<int>(width), static_cast<int>(height),
+                kFrameworkFormatYuv420888, kGlRgba, kGlUnsignedByte,
+                const_cast<uint8_t*>(i420),  // gfxstream takes void*, it only reads
+                &metadata);
+        return absl::OkStatus();
     }
 
     absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback on_host_data,

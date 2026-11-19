@@ -1,0 +1,140 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# GPU-agnostic host video codec core (decoders and encoders) shared by the
+# API <= 36 (goldfish_address_space) and API >= 37 (HalPlug) media transports.
+# FFmpeg decoding/encoding, hardware accelerated when the host allows it;
+# see README.md.
+cc_library(
+    name = "media",
+    srcs = [
+        "H264NaluParser.cc",
+        "H264PingInfoParser.cc",
+        "HevcNaluParser.cc",
+        "HevcPingInfoParser.cc",
+        "MediaFfmpegDecoderBase.cc",
+        "MediaFfmpegDecoderBase.h",
+        "MediaFfmpegUtils.h",
+        "MediaFfmpegVideoHelper.cc",
+        "MediaH264Decoder.cc",
+        "MediaHevcDecoder.cc",
+        "MediaHostRenderer.cc",
+        "MediaHwDevice.cc",
+        "MediaSnapshotHelper.cc",
+        "MediaSnapshotState.cc",
+        "MediaVideoEncoder.cc",
+        "MediaVideoHelper.cc",
+        "MediaVpxDecoder.cc",
+        "VpxFrameParser.cc",
+        "VpxPingInfoParser.cc",
+        "encoder_frame_convert.cc",
+        "encoder_frame_convert.h",
+        "frame_convert.cc",
+        "h264_pcm_encoder.cc",
+        "h264_pcm_encoder.h",
+        "hevc_pcm_encoder.cc",
+        "hevc_pcm_encoder.h",
+        "media_codec_core.cc",
+        "rbsp_bit_writer.h",
+        "x265_dynamic_encoder.cc",
+        "x265_dynamic_encoder.h",
+    ],
+    hdrs = [
+        "include/goldfish/media/GoldfishMediaDefs.h",
+        "include/goldfish/media/H264NaluParser.h",
+        "include/goldfish/media/H264PingInfoParser.h",
+        "include/goldfish/media/HevcNaluParser.h",
+        "include/goldfish/media/HevcPingInfoParser.h",
+        "include/goldfish/media/MediaCodec.h",
+        "include/goldfish/media/MediaFfmpegVideoHelper.h",
+        "include/goldfish/media/MediaH264Decoder.h",
+        "include/goldfish/media/MediaHevcDecoder.h",
+        "include/goldfish/media/MediaHostRenderer.h",
+        "include/goldfish/media/MediaHwDevice.h",
+        "include/goldfish/media/MediaSnapshotHelper.h",
+        "include/goldfish/media/MediaSnapshotState.h",
+        "include/goldfish/media/MediaVideoEncoder.h",
+        "include/goldfish/media/MediaVideoHelper.h",
+        "include/goldfish/media/MediaVpxDecoder.h",
+        "include/goldfish/media/VideoEncoderPingInfoParser.h",
+        "include/goldfish/media/VpxFrameParser.h",
+        "include/goldfish/media/VpxPingInfoParser.h",
+        "include/goldfish/media/frame_convert.h",
+        "include/goldfish/media/media_codec_core.h",
+        "include/goldfish/media/media_codec_options.h",
+        "include/goldfish/media/media_frame_sink.h",
+    ],
+    includes = ["include"],
+    deps = [
+        "//emulator/libs/archive",
+        "//emulator/libs/archive:collections",
+        "//emulator/libs/os",
+        "//emulator/libs/status_macros",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@ffmpeg//libavcodec:avcodec",
+        "@ffmpeg//libavutil:avutil",
+        "@ffmpeg//libswscale:swscale",
+    ],
+)
+
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/*"]),
+)
+
+cc_library(
+    name = "media_test_helpers",
+    testonly = True,
+    hdrs = ["include/goldfish/media/media_test_helpers.h"],
+    includes = ["include"],
+    deps = [
+        "//emulator/libs/file",
+        "//emulator/libs/system:bazel_info",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "media_decoder_test",
+    size = "medium",
+    srcs = [
+        "h264_pcm_encoder.h",
+        "media_decoder_fixes_test.cc",
+        "media_decoder_test.cc",
+        "media_encoder_fixes_test.cc",
+    ],
+    data = [":testdata"],
+    shard_count = 4,
+    deps = [
+        ":media",
+        ":media_test_helpers",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/system:bazel_info",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@ffmpeg//libavcodec:avcodec",
+        "@ffmpeg//libavutil:avutil",
+        "@googletest//:gtest",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":media",
+        ":media_decoder_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)

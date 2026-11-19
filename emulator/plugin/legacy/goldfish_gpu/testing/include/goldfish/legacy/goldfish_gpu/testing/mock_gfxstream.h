@@ -19,6 +19,7 @@
 // enough of RenderChannelImpl's event semantics and of the Renderer snapshot
 // hooks for the tables and the facade to be exercised without a GPU.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -380,11 +381,16 @@ class MockRenderer final : public gfxstream::Renderer {
     void onGuestGraphicsProcessCreate(uint64_t puid) override { created_puids.push_back(puid); }
     void cleanupProcGLObjects(uint64_t puid) override { cleaned_puids.push_back(puid); }
     bool waitForProcessCleanup() override { return true; }
+
+    // The ops table is a C struct of context-free function pointers, so the
+    // recorders are static: the most recent MockRenderer whose ops were fetched
+    // receives the calls.
     struct AndroidVirtioGpuOps* getVirtioGpuOps() override {
         if (!virtio_gpu_ops_enabled) {
             return nullptr;
         }
         active_color_buffer_owner.store(this, std::memory_order_release);
+        current_yuv_recorder_.store(this, std::memory_order_release);
         return &virtio_gpu_ops;
     }
 
@@ -392,6 +398,38 @@ class MockRenderer final : public gfxstream::Renderer {
             ABSL_LOCKS_EXCLUDED(color_buffer_mu) {
         absl::MutexLock lock(&color_buffer_mu);
         color_buffers[handle] = std::move(rgba_pixels);
+    }
+
+    void EnableVirtioGpuOps() {
+        virtio_gpu_ops_enabled = true;
+        virtio_gpu_ops.read_color_buffer2 = &MockRenderer::ReadColorBuffer2Hook;
+        virtio_gpu_ops.update_color_buffer_from_framework_format =
+                &MockRenderer::RecordUpdateColorBufferFromFrameworkFormat;
+    }
+
+    struct YuvUpdate {
+        uint32_t handle = 0;
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+        uint32_t fwk_format = 0;
+        uint32_t format = 0;
+        uint32_t type = 0;
+        std::vector<uint8_t> pixels;  // I420: width * height + 2 * (width / 2) * (height / 2)
+        uint64_t meta_type = 0;
+        uint64_t meta_primaries = 0;
+        uint64_t meta_range = 0;
+        uint64_t meta_transfer = 0;
+    };
+    // Copy of every recorded update_color_buffer_from_framework_format call.
+    std::vector<YuvUpdate> YuvUpdates() const {
+        absl::MutexLock lock(&yuv_mu_);
+        return yuv_updates_;
+    }
+    void ClearYuvUpdates() {
+        absl::MutexLock lock(&yuv_mu_);
+        yuv_updates_.clear();
     }
 
     void stop(bool /*wait*/) override { stopped = true; }
@@ -532,6 +570,46 @@ class MockRenderer final : public gfxstream::Renderer {
     std::vector<std::unique_ptr<MockAsgConsumer>> destroyed_consumers ABSL_GUARDED_BY(destroy_mu);
     absl::Notification* on_destroy_started ABSL_GUARDED_BY(destroy_mu) = nullptr;
     absl::Duration destroy_delay = absl::ZeroDuration();
+
+  private:
+    static void RecordUpdateColorBufferFromFrameworkFormat(uint32_t handle, int x, int y, int width,
+                                                           int height, uint32_t fwk_format,
+                                                           uint32_t format, uint32_t type,
+                                                           void* pixels, void* metadata) {
+        MockRenderer* self = current_yuv_recorder_.load(std::memory_order_acquire);
+        if (self == nullptr) {
+            return;
+        }
+        YuvUpdate u;
+        u.handle = handle;
+        u.x = x;
+        u.y = y;
+        u.width = width;
+        u.height = height;
+        u.fwk_format = fwk_format;
+        u.format = format;
+        u.type = type;
+        if (pixels != nullptr && width > 0 && height > 0) {
+            const auto* p = static_cast<const uint8_t*>(pixels);
+            // Chroma planes are width / 2 x height / 2, floored.
+            u.pixels.assign(p, p + static_cast<size_t>(width) * height +
+                                       2 * static_cast<size_t>(width / 2) * (height / 2));
+        }
+        if (metadata != nullptr) {
+            uint64_t fields[4];
+            std::memcpy(fields, metadata, sizeof(fields));
+            u.meta_type = fields[0];
+            u.meta_primaries = fields[1];
+            u.meta_range = fields[2];
+            u.meta_transfer = fields[3];
+        }
+        absl::MutexLock lock(&self->yuv_mu_);
+        self->yuv_updates_.push_back(std::move(u));
+    }
+
+    static inline std::atomic<MockRenderer*> current_yuv_recorder_{nullptr};
+    mutable absl::Mutex yuv_mu_;
+    std::vector<YuvUpdate> yuv_updates_ ABSL_GUARDED_BY(yuv_mu_);
 };
 
 class MockRenderLib final : public gfxstream::RenderLib {

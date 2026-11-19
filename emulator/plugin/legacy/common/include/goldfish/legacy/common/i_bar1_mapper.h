@@ -86,6 +86,14 @@ class IBar1Mapper {
      * @param fn Synchronous critical section to execute under the BQL.
      */
     virtual void RunUnderBql(const std::function<void()>& fn) { fn(); }
+
+    /**
+     * @brief Executes `fn` synchronously without holding the QEMU BQL, releasing it first if held
+     *        by the calling thread and re-acquiring it before returning.
+     *
+     * @param fn Synchronous operation (such as a `gfxstream` upload) that must run outside the BQL.
+     */
+    virtual void RunWithoutBql(const std::function<void()>& fn) { fn(); }
 };
 
 }  // namespace goldfish::legacy

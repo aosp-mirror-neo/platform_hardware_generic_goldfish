@@ -90,6 +90,18 @@ class Bar1Adapter final : public IBar1Mapper {
         ops_.run_locked(ops_.opaque, +[](void* p) { (*static_cast<Ctx*>(p)->fn)(); }, &ctx);
     }
 
+    void RunWithoutBql(const std::function<void()>& fn) override {
+        DCHECK(fn);
+        if (ops_.run_unlocked == nullptr) {
+            fn();
+            return;
+        }
+        struct Ctx {
+            const std::function<void()>* fn;
+        } ctx{&fn};
+        ops_.run_unlocked(ops_.opaque, +[](void* p) { (*static_cast<Ctx*>(p)->fn)(); }, &ctx);
+    }
+
   private:
     GoldfishBar1Ops ops_;
 };

@@ -784,6 +784,126 @@ TEST(BootProperties, SystemUiRendererGraphiteBelowApi37UsesPreviousDefaults) {
                         "androidboot.surface_flinger.renderengine_graphite_vulkan", testing::_))));
 }
 
+TEST(BootProperties, HostVideoDecoderTransportFollowsApiLevel) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    // "2": /dev/goldfish_address_space (API <= 36); "3": the "media" pipe.
+    const std::vector hwcodec_address_space{
+        std::pair{"androidboot.qemu.hwcodec.avcdec", "2"},
+        std::pair{"androidboot.qemu.hwcodec.hevcdec", "2"},
+        std::pair{"androidboot.qemu.hwcodec.vpxdec", "2"},
+        std::pair{"androidboot.qemu.hwcodec.av1dec", "2"},
+        std::pair{"androidboot.qemu.hwcodec.avcenc", "2"},
+        std::pair{"androidboot.qemu.hwcodec.hevcenc", "2"},
+        std::pair{"androidboot.qemu.hwcodec.vp8enc", "2"},
+        std::pair{"androidboot.qemu.hwcodec.vp9enc", "2"},
+        std::pair{"androidboot.qemu.hwcodec.av1enc", "2"},
+    };
+    const std::vector hwcodec_pipe{
+        std::pair{"androidboot.qemu.hwcodec.avcdec", "3"},
+        std::pair{"androidboot.qemu.hwcodec.hevcdec", "3"},
+        std::pair{"androidboot.qemu.hwcodec.vpxdec", "3"},
+        std::pair{"androidboot.qemu.hwcodec.av1dec", "3"},
+        std::pair{"androidboot.qemu.hwcodec.avcenc", "3"},
+        std::pair{"androidboot.qemu.hwcodec.hevcenc", "3"},
+        std::pair{"androidboot.qemu.hwcodec.vp8enc", "3"},
+        std::pair{"androidboot.qemu.hwcodec.vp9enc", "3"},
+        std::pair{"androidboot.qemu.hwcodec.av1enc", "3"},
+    };
+    const std::vector hwcodec_off{
+        std::pair{"androidboot.qemu.hwcodec.avcdec", "0"},
+        std::pair{"androidboot.qemu.hwcodec.hevcdec", "0"},
+        std::pair{"androidboot.qemu.hwcodec.vpxdec", "0"},
+        std::pair{"androidboot.qemu.hwcodec.av1dec", "0"},
+        std::pair{"androidboot.qemu.hwcodec.avcenc", "0"},
+        std::pair{"androidboot.qemu.hwcodec.hevcenc", "0"},
+        std::pair{"androidboot.qemu.hwcodec.vp8enc", "0"},
+        std::pair{"androidboot.qemu.hwcodec.vp9enc", "0"},
+        std::pair{"androidboot.qemu.hwcodec.av1enc", "0"},
+    };
+
+    // API 36 reaches the host decoders through goldfish_address_space.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::HARDWARE_DECODER, true);
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
+                    testing::IsSupersetOf(hwcodec_address_space));
+    }
+
+    // The HardwareDecoder feature turns it off.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::HARDWARE_DECODER, false);
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
+                    testing::IsSupersetOf(hwcodec_off));
+    }
+
+    // An API 36 AVD with MINIGBM runs virtio-gpu: the address-space sink has
+    // no legacy renderer to upload into, and the guest codecs below API 37
+    // do not know the pipe, so host decoding stays off.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        emu.feature_flags().SetEnabledOverride(S::HARDWARE_DECODER, true);
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
+                    testing::IsSupersetOf(hwcodec_off));
+    }
+
+    // API >= 37 has no goldfish_address_space; the guest uses the "media"
+    // pipe (value "3", ignored by older guest codecs that only know "2").
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::HARDWARE_DECODER, true);
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(37));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
+                    testing::IsSupersetOf(hwcodec_pipe));
+    }
+
+    // ... unless the feature is off.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::HARDWARE_DECODER, false);
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(37));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
+                    testing::IsSupersetOf(hwcodec_off));
+    }
+}
+
 TEST(BootPropertiesDeathTest, FailsBelowMinSupportedApiLevel) {
     base::TestSystem sys("");
     FakeEmulator emu;

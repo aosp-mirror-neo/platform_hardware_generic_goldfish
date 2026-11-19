@@ -18,10 +18,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,12 +34,14 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 
+#include "android/base/bazel_info.h"
 #include "android/status/status_matcher_macros.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/archive/reader.h"
@@ -42,6 +49,9 @@
 #include "goldfish/legacy/common/fake_guest_memory.h"
 #include "goldfish/legacy/common/i_bar1_mapper.h"
 #include "goldfish/legacy/goldfish_gpu/fake_goldfish_gpu.h"
+#include "goldfish/media/GoldfishMediaDefs.h"
+#include "goldfish/media/media_codec_core.h"
+#include "goldfish/media/media_test_helpers.h"
 
 struct QEMUFile {
     goldfish::archive::DequeArchive archive;
@@ -86,6 +96,39 @@ class FakeBar1State {
     uint64_t guest_phys_base = 0x100000000ULL;
     bool defer_rcu = false;
     absl::Mutex bql_mu;
+    std::atomic<std::thread::id> bql_owner{std::thread::id{}};
+
+    bool IsBqlLockedByCurrentThread() const {
+        return bql_owner.load(std::memory_order_acquire) == std::this_thread::get_id();
+    }
+
+    void RunUnderBql(const std::function<void()>& fn) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        const std::thread::id self = std::this_thread::get_id();
+        const bool need_bql = (bql_owner.load(std::memory_order_acquire) != self);
+        if (need_bql) {
+            bql_mu.Lock();
+            bql_owner.store(self, std::memory_order_release);
+        }
+        fn();
+        if (need_bql) {
+            bql_owner.store(std::thread::id{}, std::memory_order_release);
+            bql_mu.Unlock();
+        }
+    }
+
+    void RunWithoutBql(const std::function<void()>& fn) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        const std::thread::id self = std::this_thread::get_id();
+        const bool unlock_bql = (bql_owner.load(std::memory_order_acquire) == self);
+        if (unlock_bql) {
+            bql_owner.store(std::thread::id{}, std::memory_order_release);
+            bql_mu.Unlock();
+        }
+        fn();
+        if (unlock_bql) {
+            bql_mu.Lock();
+            bql_owner.store(self, std::memory_order_release);
+        }
+    }
 
     void FlushRcu() {
         std::vector<IBar1Mapper::OnRetiredCallback> cbs;
@@ -139,10 +182,9 @@ class FakeBar1Mapper : public IBar1Mapper {
         }
     }
 
-    void RunUnderBql(const BqlCallback& fn) override {
-        absl::MutexLock lock(&state_->bql_mu);
-        fn();
-    }
+    void RunUnderBql(const BqlCallback& fn) override { state_->RunUnderBql(fn); }
+
+    void RunWithoutBql(const BqlCallback& fn) override { state_->RunWithoutBql(fn); }
 
   private:
     const std::shared_ptr<FakeBar1State> state_;
@@ -216,9 +258,25 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
         return absl::OkStatus();
     }
 
+    absl::Status UploadYuv420Frame(uint32_t handle, uint32_t width, uint32_t height,
+                                   const uint8_t* i420, size_t size, const YuvColorAspects& aspects)
+            ABSL_LOCKS_EXCLUDED(gpu_mu) override {
+        if (on_before_yuv_upload) {
+            on_before_yuv_upload();
+        }
+        if (lock_gpu_on_upload) {
+            absl::MutexLock lock(&gpu_mu);
+            return FakeGoldfishGpu::UploadYuv420Frame(handle, width, height, i420, size, aspects);
+        }
+        return FakeGoldfishGpu::UploadYuv420Frame(handle, width, height, i420, size, aspects);
+    }
+
     MapUserMemoryCallback map_user_memory_cb;
     UnmapUserMemoryCallback unmap_user_memory_cb;
     ResolveDmaHostAddrCallback resolve_dma_cb;
+    absl::Mutex gpu_mu;
+    bool lock_gpu_on_upload = false;
+    std::function<void()> on_before_yuv_upload;
     int create_asg_calls = 0;
     int start_asg_calls = 0;
     int ping_asg_calls = 0;
@@ -1331,6 +1389,963 @@ TEST(GoldfishAddressSpaceTest, GraphicsAsgSubdeviceAlignsAllocationTo16KHostAndG
     EXPECT_TRUE(saved.Empty());
     ASSERT_EQ(bar1_state2->mappings.size(), 1U);
     EXPECT_EQ(bar1_state2->mappings.at(mapped_off).size, 1064960ULL);
+}
+
+// ============================================================================
+// kMedia subdevice: host video decoding driven exactly as the guest's
+// GoldfishMediaTransport / C2 decoders do it (MMIO registers + ping block +
+// BAR 1 shared region).
+// ============================================================================
+
+constexpr uint32_t kMediaWidth = 64;
+constexpr uint32_t kMediaHeight = 64;
+constexpr int kMediaFrames = 4;
+constexpr size_t kMediaFrameSize = kMediaWidth * kMediaHeight * 3 / 2;
+constexpr uint32_t kMediaVersion200 = 200;
+constexpr uint32_t kMediaSlot = 5;
+constexpr size_t kMediaReturnOffset = 256;
+constexpr size_t kMediaInputOffset = 4096;
+constexpr size_t kMediaOutputOffset = 4096 + 512 * 1024;
+constexpr int32_t kNoColorBuffer = -1;
+constexpr uint32_t kMediaColorBuffer = 7;
+constexpr uint64_t kMediaRegionSize = media::MediaCodecCore::kRegionSize;
+
+uint64_t Fnv1a64(const uint8_t* data, size_t size) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+// The H.264 clip from //emulator/plugin/media:testdata split into Annex-B NAL
+// units (start code included), which is how the guest C2 decoder sends it.
+std::vector<std::vector<uint8_t>> LoadH264Nalus() {
+    const std::vector<uint8_t> stream =
+            goldfish::media::testing::LoadTestDataFile("test_64x64_4f.h264");
+    std::vector<std::vector<uint8_t>> nalus = goldfish::media::testing::SplitAnnexBNalus(stream);
+    EXPECT_GT(nalus.size(), 4U);
+    return nalus;
+}
+
+struct MediaFrame {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t pts = 0;
+    uint64_t checksum = 0;
+};
+
+// One device plus the guest-side bookkeeping of GoldfishMediaTransportImpl:
+// the region block, the handle and its ping block.
+class MediaDevice {
+  public:
+    static constexpr uint64_t kPingGpa = 0x1000;
+
+    MediaDevice() {
+        auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+        mem_ = mem.get();
+        dev_ = std::make_unique<GoldfishAddressSpaceDevice>(
+                std::move(mem), std::make_unique<FakeBar1Mapper>(bar1_state_), [](bool /*high*/) {},
+                gpu_);
+    }
+
+    GoldfishAddressSpaceDevice& Dev() { return *dev_; }
+    FakeGuestMemory& Mem() { return *mem_; }
+    FakeBar1State& Bar1State() { return *bar1_state_; }
+    std::shared_ptr<FakeBar1State> Bar1StatePtr() const { return bar1_state_; }
+    TestGoldfishGpu& Gpu() { return gpu_; }
+    uint32_t Handle() const { return handle_; }
+    uint64_t BlockOffset() const { return block_offset_; }
+    uint64_t RegionGpa() const { return bar1_state_->guest_phys_base + block_offset_; }
+
+    // GoldfishAddressSpaceBlockProvider: one block of kRegionSize bytes.
+    void AllocateRegionBlock(uint64_t size = kMediaRegionSize) {
+        dev_->Write(kAsRegBlockSizeLow, static_cast<uint32_t>(size));
+        dev_->Write(kAsRegBlockSizeHigh, static_cast<uint32_t>(size >> 32));
+        dev_->Write(kAsRegCommand, kAsCmdAllocateBlock);
+        ASSERT_EQ(dev_->Read(kAsRegStatus), kAsStatusOk);
+        block_offset_ = (static_cast<uint64_t>(dev_->Read(kAsRegBlockOffsetHigh)) << 32) |
+                        dev_->Read(kAsRegBlockOffsetLow);
+    }
+
+    void GenHandle() {
+        dev_->Write(kAsRegCommand, kAsCmdGenHandle);
+        ASSERT_EQ(dev_->Read(kAsRegStatus), kAsStatusOk);
+        handle_ = dev_->Read(kAsRegHandle);
+        ASSERT_NE(handle_, 0U);
+        dev_->Write(kAsRegPingInfoAddrLow, static_cast<uint32_t>(kPingGpa));
+        dev_->Write(kAsRegPingInfoAddrHigh, 0);
+        dev_->Write(kAsRegCommand, kAsCmdTellPingInfoAddr);
+        ASSERT_EQ(dev_->Read(kAsRegStatus), kAsStatusOk);
+    }
+
+    // The creating ping: metadata = kMedia, offset = the region's guest address.
+    uint32_t OpenMedia(uint64_t offset) {
+        AddressSpacePing ping{};
+        ping.metadata = static_cast<uint64_t>(AddressSpaceSubdeviceType::kMedia);
+        ping.offset = offset;
+        mem_->Put(kPingGpa, ping);
+        dev_->Write(kAsRegPing, handle_);
+        return dev_->Read(kAsRegStatus);
+    }
+
+    void DestroyHandle() {
+        dev_->Write(kAsRegHandle, handle_);
+        dev_->Write(kAsRegCommand, kAsCmdDestroyHandle);
+        ASSERT_EQ(dev_->Read(kAsRegStatus), kAsStatusOk);
+    }
+
+    // After LoadState(): the guest keeps its block offset and handle.
+    void Adopt(uint64_t block_offset, uint32_t handle) {
+        block_offset_ = block_offset;
+        handle_ = handle;
+    }
+
+    // What the guest sees through its mmap of BAR 1.
+    uint8_t* Region() {
+        auto it = bar1_state_->mappings.find(block_offset_);
+        if (it == bar1_state_->mappings.end()) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(it->second.hva);
+    }
+
+  private:
+    FakeGuestMemory* mem_ = nullptr;
+    std::shared_ptr<FakeBar1State> bar1_state_ = std::make_shared<FakeBar1State>();
+    TestGoldfishGpu gpu_;
+    std::unique_ptr<GoldfishAddressSpaceDevice> dev_;
+    uint64_t block_offset_ = 0;
+    uint32_t handle_ = 0;
+};
+
+// Writes the H.264 parameter blocks of goldfish_media_utils / C2GoldfishAvcDec
+// into the slot and pings through the device's MMIO path.
+class H264Guest {
+  public:
+    explicit H264Guest(MediaDevice* device) : device_(device) {}
+
+    // After a snapshot load the same guest continues against the new device.
+    void SetDevice(MediaDevice* device) { device_ = device; }
+
+    void InitContext() {
+        ClearParams();
+        WriteParam<uint32_t>(0, kMediaVersion200);
+        WriteParam<uint32_t>(8, kMediaWidth);
+        WriteParam<uint32_t>(16, kMediaHeight);
+        WriteParam<uint32_t>(24, kMediaWidth);
+        WriteParam<uint32_t>(32, kMediaHeight);
+        WriteParam<uint8_t>(40, 0);  // YUV420P
+        Ping(media::MediaOperation::InitContext);
+        id_ = ReadReturn<uint64_t>(0);
+        ASSERT_NE(id_, 0U);
+    }
+
+    void DecodeImage(const std::vector<uint8_t>& nalu, uint64_t pts) {
+        ASSERT_LE(nalu.size(), kMediaOutputOffset - kMediaInputOffset);
+        std::memcpy(Slot() + kMediaInputOffset, nalu.data(), nalu.size());
+        DecodeImageAt(kMediaInputOffset, nalu.size(), pts);
+        EXPECT_EQ(ReadReturn<uint64_t>(0), nalu.size());
+        EXPECT_EQ(ReadReturn<int32_t>(8), 0);
+    }
+
+    // DecodeImage with a raw (possibly hostile) slot-relative data offset and
+    // size; the caller inspects the return block via DecodeImageResult().
+    void DecodeImageAt(uint64_t data_offset, uint64_t size, uint64_t pts) {
+        ClearParams();
+        WriteParam<uint64_t>(0, id_);
+        WriteParam<uint64_t>(8, data_offset);
+        WriteParam<uint64_t>(16, size);
+        WriteParam<uint64_t>(24, pts);
+        Ping(media::MediaOperation::DecodeImage);
+    }
+
+    // Consumed bytes and error code of the last DecodeImage.
+    std::pair<uint64_t, int32_t> DecodeImageResult() {
+        return {ReadReturn<uint64_t>(0), ReadReturn<int32_t>(8)};
+    }
+
+    bool GetImage(int32_t color_buffer, MediaFrame* frame) {
+        std::memset(Slot() + kMediaOutputOffset, 0, kMediaFrameSize);
+        return GetImageAt(kMediaOutputOffset, color_buffer, frame);
+    }
+
+    // GetImage with a raw (possibly hostile) slot-relative output offset.
+    bool GetImageAt(uint64_t output_offset, int32_t color_buffer, MediaFrame* frame) {
+        ClearParams();
+        WriteParam<uint64_t>(0, id_);
+        WriteParam<uint64_t>(8, output_offset);
+        WriteParam<int32_t>(16, color_buffer);
+        Ping(media::MediaOperation::GetImage);
+        const int32_t err = ReadReturn<int32_t>(0);
+        if (err < 0) {
+            EXPECT_EQ(err, -1);  // Err::NoDecodedFrame
+            return false;
+        }
+        frame->width = ReadReturn<uint32_t>(8);
+        frame->height = ReadReturn<uint32_t>(16);
+        frame->pts = ReadReturn<uint64_t>(24);
+        EXPECT_EQ(static_cast<size_t>(err), kMediaFrameSize);
+        EXPECT_LE(output_offset, Capacity() - kMediaFrameSize);
+        frame->checksum = Fnv1a64(Slot() + output_offset, kMediaFrameSize);
+        return true;
+    }
+
+    // Bytes addressable from the slot base to the end of the mapped region.
+    static constexpr uint64_t Capacity() {
+        return kMediaRegionSize - (static_cast<uint64_t>(kMediaSlot) << 20);
+    }
+
+    std::vector<MediaFrame> DrainFrames(int32_t color_buffer) {
+        std::vector<MediaFrame> frames;
+        MediaFrame frame;
+        while (GetImage(color_buffer, &frame)) {
+            frames.push_back(frame);
+            frame = MediaFrame{};
+        }
+        return frames;
+    }
+
+    void Flush() {
+        ClearParams();
+        WriteParam<uint64_t>(0, id_);
+        Ping(media::MediaOperation::Flush);
+    }
+
+    void DestroyContext() {
+        ClearParams();
+        WriteParam<uint64_t>(0, id_);
+        Ping(media::MediaOperation::DestroyContext);
+    }
+
+    // Feeds NAL units [begin, end), collecting the frames available after each.
+    void Feed(const std::vector<std::vector<uint8_t>>& nalus, size_t begin, size_t end,
+              int32_t color_buffer, std::vector<MediaFrame>* frames) {
+        for (size_t i = begin; i < end; ++i) {
+            DecodeImage(nalus[i], 1000 * (i + 1));
+            for (const MediaFrame& f : DrainFrames(color_buffer)) {
+                frames->push_back(f);
+            }
+        }
+    }
+
+    // Whole clip; `color_buffer` < 0 is guest CPU rendering, otherwise the
+    // host uploads to that ColorBuffer and leaves the output area untouched.
+    std::vector<MediaFrame> DecodeClip(const std::vector<std::vector<uint8_t>>& nalus,
+                                       int32_t color_buffer) {
+        InitContext();
+        std::vector<MediaFrame> frames;
+        Feed(nalus, 0, nalus.size(), color_buffer, &frames);
+        Flush();
+        for (const MediaFrame& f : DrainFrames(color_buffer)) {
+            frames.push_back(f);
+        }
+        DestroyContext();
+        return frames;
+    }
+
+  private:
+    uint8_t* Slot() {
+        uint8_t* region = device_->Region();
+        EXPECT_NE(region, nullptr) << "media region is not mapped";
+        return region + (static_cast<size_t>(kMediaSlot) << 20);
+    }
+
+    void ClearParams() { std::memset(Slot(), 0, kMediaInputOffset); }
+
+    template <class T>
+    void WriteParam(size_t offset, T value) {
+        std::memcpy(Slot() + offset, &value, sizeof(value));
+    }
+
+    template <class T>
+    T ReadReturn(size_t offset) {
+        T value;
+        std::memcpy(&value, Slot() + kMediaReturnOffset + offset, sizeof(value));
+        return value;
+    }
+
+    void Ping(media::MediaOperation op) {
+        const uint64_t metadata = (static_cast<uint64_t>(media::MediaCodecType::H264Codec) << 56) |
+                                  (static_cast<uint64_t>(kMediaSlot) << 8) |
+                                  static_cast<uint64_t>(op);
+        AddressSpacePing ping{};
+        ping.metadata = metadata;
+        device_->Mem().Put(MediaDevice::kPingGpa, ping);
+        device_->Dev().Write(kAsRegPing, device_->Handle());
+        ASSERT_EQ(device_->Dev().Read(kAsRegStatus), kAsStatusOk);
+        // Results travel through the shared region; the ping block is echoed back.
+        EXPECT_EQ(device_->Mem().Get<AddressSpacePing>(MediaDevice::kPingGpa).metadata, metadata);
+    }
+
+    MediaDevice* device_;
+    uint64_t id_ = 0;
+};
+
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceRejectsRegionOutsideGuestBlock) {
+    MediaDevice md;
+    md.GenHandle();
+
+    // No guest block allocated at all.
+    EXPECT_EQ(md.OpenMedia(md.Bar1State().guest_phys_base), kAsErrnoEinval);
+    EXPECT_TRUE(md.Bar1State().mappings.empty());
+
+    // A block that is too small for the 32 MiB + 4 KiB region.
+    md.AllocateRegionBlock(0x8000);
+    EXPECT_EQ(md.OpenMedia(md.RegionGpa()), kAsErrnoEinval);
+    EXPECT_TRUE(md.Bar1State().mappings.empty());
+
+    // A misaligned offset inside a large enough block.
+    MediaDevice md2;
+    md2.GenHandle();
+    md2.AllocateRegionBlock();
+    EXPECT_EQ(md2.OpenMedia(md2.RegionGpa() + 16), kAsErrnoEinval);
+    // Beyond BAR 1.
+    EXPECT_EQ(md2.OpenMedia(md2.Bar1State().guest_phys_base + md2.Bar1State().bar1_size),
+              kAsErrnoEinval);
+    EXPECT_TRUE(md2.Bar1State().mappings.empty());
+
+    // The handle stays usable: the failed creation left no subdevice behind.
+    EXPECT_EQ(md2.OpenMedia(md2.RegionGpa()), kAsStatusOk);
+    ASSERT_TRUE(md2.Bar1State().mappings.contains(md2.BlockOffset()));
+    EXPECT_EQ(md2.Bar1State().mappings[md2.BlockOffset()].size, kMediaRegionSize);
+    EXPECT_EQ(md2.Mem().Get<AddressSpacePing>(MediaDevice::kPingGpa).metadata,
+              static_cast<uint64_t>(AddressSpaceSubdeviceType::kMedia));
+    // The region is mapped where the GPU's DMA resolver finds it too.
+    EXPECT_EQ(md2.Gpu().resolve_dma_cb(md2.RegionGpa()), md2.Region());
+}
+
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceDecodesH264ToGuestAndToGpu) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+
+    MediaDevice md;
+    md.AllocateRegionBlock();
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    H264Guest guest(&md);
+
+    // (i) hostColorBufferId = -1: frames land in the slot's output area.
+    const std::vector<MediaFrame> cpu_frames = guest.DecodeClip(nalus, kNoColorBuffer);
+    ASSERT_EQ(cpu_frames.size(), static_cast<size_t>(kMediaFrames));
+    for (int i = 0; i < kMediaFrames; ++i) {
+        EXPECT_EQ(cpu_frames[i].width, kMediaWidth);
+        EXPECT_EQ(cpu_frames[i].height, kMediaHeight);
+        EXPECT_NE(cpu_frames[i].pts, 0U);
+    }
+    EXPECT_NE(cpu_frames[0].checksum, cpu_frames[1].checksum);
+    EXPECT_TRUE(md.Gpu().yuv_uploads.empty());
+
+    // (ii) hostColorBufferId = 7: the frames go to the GPU, same pixels.
+    const std::vector<MediaFrame> gpu_frames = guest.DecodeClip(nalus, kMediaColorBuffer);
+    ASSERT_EQ(gpu_frames.size(), static_cast<size_t>(kMediaFrames));
+    ASSERT_EQ(md.Gpu().yuv_uploads.size(), static_cast<size_t>(kMediaFrames));
+    for (int i = 0; i < kMediaFrames; ++i) {
+        const FakeGoldfishGpu::YuvUpload& u = md.Gpu().yuv_uploads[i];
+        EXPECT_EQ(u.handle, kMediaColorBuffer);
+        EXPECT_EQ(u.width, kMediaWidth);
+        EXPECT_EQ(u.height, kMediaHeight);
+        EXPECT_EQ(u.checksum, cpu_frames[i].checksum) << "frame " << i;
+        EXPECT_EQ(u.aspects.primaries, 4U);
+        EXPECT_EQ(gpu_frames[i].pts, cpu_frames[i].pts);
+        // Nothing was copied to the output area.
+        EXPECT_NE(gpu_frames[i].checksum, cpu_frames[i].checksum) << "frame " << i;
+    }
+
+    // With no renderer (-gpu off) the upload fails. The guest renders from
+    // the color buffer in this mode and would not look at a copy in its
+    // output area, so the host reports "no frame" instead of pretending the
+    // frame was delivered; the decoder stays usable.
+    md.Gpu().yuv_upload_status = absl::FailedPreconditionError("renderer not started");
+    const size_t uploads_before = md.Gpu().yuv_uploads.size();
+    EXPECT_TRUE(guest.DecodeClip(nalus, kMediaColorBuffer).empty());
+    EXPECT_EQ(md.Gpu().yuv_uploads.size(), uploads_before + kMediaFrames);
+    md.Gpu().yuv_upload_status = absl::OkStatus();
+    const std::vector<MediaFrame> after = guest.DecodeClip(nalus, kNoColorBuffer);
+    ASSERT_EQ(after.size(), static_cast<size_t>(kMediaFrames));
+    for (int i = 0; i < kMediaFrames; ++i) {
+        EXPECT_EQ(after[i].checksum, cpu_frames[i].checksum) << "frame " << i;
+    }
+}
+
+// Through the MMIO path, a hostile DecodeImage / GetImage offset in the
+// parameter block never makes the host touch memory outside the mapped
+// region (ASAN guards it): the request fails and decoding continues.
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceBoundsGuestOffsetsToRegion) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+    constexpr uint64_t kCapacity = H264Guest::Capacity();
+
+    MediaDevice md;
+    md.AllocateRegionBlock();
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    H264Guest guest(&md);
+    const std::vector<MediaFrame> reference = guest.DecodeClip(nalus, kNoColorBuffer);
+    ASSERT_EQ(reference.size(), static_cast<size_t>(kMediaFrames));
+    guest.InitContext();
+
+    // DecodeImage reaching past the region: nothing consumed, error reported.
+    guest.DecodeImageAt(kCapacity + 1, nalus[0].size(), /*pts=*/1);
+    EXPECT_EQ(guest.DecodeImageResult(), std::make_pair(uint64_t{0}, int32_t{-4}));
+    guest.DecodeImageAt(kMediaInputOffset, kCapacity, /*pts=*/1);
+    EXPECT_EQ(guest.DecodeImageResult(), std::make_pair(uint64_t{0}, int32_t{-4}));
+    guest.DecodeImageAt(std::numeric_limits<uint64_t>::max() - 8, 64, /*pts=*/1);
+    EXPECT_EQ(guest.DecodeImageResult(), std::make_pair(uint64_t{0}, int32_t{-4}));
+
+    // Decode the clip without fetching, then ask for the frames at offsets
+    // they do not fit behind: each such request is refused and drops a frame.
+    for (size_t i = 0; i < nalus.size(); ++i) {
+        guest.DecodeImage(nalus[i], 1000 * (i + 1));
+    }
+    guest.Flush();
+    MediaFrame frame;
+    EXPECT_FALSE(guest.GetImageAt(kCapacity - kMediaFrameSize + 1, kNoColorBuffer, &frame));
+    EXPECT_FALSE(guest.GetImageAt(std::numeric_limits<uint64_t>::max(), kNoColorBuffer, &frame));
+    // A frame ending exactly at the region's end is delivered.
+    ASSERT_TRUE(guest.GetImageAt(kCapacity - kMediaFrameSize, kNoColorBuffer, &frame));
+    EXPECT_EQ(frame.pts, reference[2].pts);
+    EXPECT_EQ(frame.checksum, reference[2].checksum);
+    EXPECT_EQ(guest.DrainFrames(kNoColorBuffer).size(), 1U);
+    guest.DestroyContext();
+
+    // The decoder still works.
+    const std::vector<MediaFrame> frames = guest.DecodeClip(nalus, kNoColorBuffer);
+    ASSERT_EQ(frames.size(), static_cast<size_t>(kMediaFrames));
+    EXPECT_EQ(frames[0].checksum, reference[0].checksum);
+}
+
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceSnapshotResumesDecodingMidClip) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+
+    std::vector<MediaFrame> reference;
+    {
+        MediaDevice md;
+        md.AllocateRegionBlock();
+        md.GenHandle();
+        ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+        reference = H264Guest(&md).DecodeClip(nalus, kNoColorBuffer);
+    }
+    ASSERT_EQ(reference.size(), static_cast<size_t>(kMediaFrames));
+
+    auto md1 = std::make_unique<MediaDevice>();
+    md1->AllocateRegionBlock();
+    md1->GenHandle();
+    ASSERT_EQ(md1->OpenMedia(md1->RegionGpa()), kAsStatusOk);
+    H264Guest guest(md1.get());
+    guest.InitContext();
+
+    std::vector<MediaFrame> frames;
+    size_t next = 0;
+    while (frames.size() < 2 && next < nalus.size()) {
+        guest.Feed(nalus, next, next + 1, kNoColorBuffer, &frames);
+        ++next;
+    }
+    ASSERT_EQ(frames.size(), 2U);
+    // A guest-visible marker in the region must survive the round trip too.
+    md1->Region()[kMediaRegionSize - 1] = 0xA5;
+
+    const uint64_t block_offset = md1->BlockOffset();
+    const uint32_t handle = md1->Handle();
+    archive::DequeArchive saved;
+    md1->Dev().SaveState(saved);
+    ASSERT_GT(saved.storage.size(), kMediaRegionSize);
+    EXPECT_EQ(md1->Gpu().gpu_snapshot_calls, 0);
+    md1.reset();
+
+    MediaDevice md2;
+    ASSERT_OK(md2.Dev().LoadState(saved));
+    EXPECT_TRUE(saved.Empty());
+    EXPECT_EQ(md2.Gpu().gpu_snapshot_calls, 0);
+    md2.Adopt(block_offset, handle);
+    // The region mapping came back at the same BAR 1 offset with its bytes.
+    ASSERT_TRUE(md2.Bar1State().mappings.contains(block_offset));
+    EXPECT_EQ(md2.Bar1State().mappings[block_offset].size, kMediaRegionSize);
+    ASSERT_NE(md2.Region(), nullptr);
+    EXPECT_EQ(md2.Region()[kMediaRegionSize - 1], 0xA5);
+    EXPECT_EQ(md2.Gpu().resolve_dma_cb(md2.RegionGpa()), md2.Region());
+
+    // The decoder context survived: the remaining NAL units decode against it
+    // and the frames match a straight decode.
+    guest.SetDevice(&md2);
+    guest.Feed(nalus, next, nalus.size(), kNoColorBuffer, &frames);
+    guest.Flush();
+    for (const MediaFrame& f : guest.DrainFrames(kNoColorBuffer)) {
+        frames.push_back(f);
+    }
+    guest.DestroyContext();
+    ASSERT_EQ(frames.size(), static_cast<size_t>(kMediaFrames));
+    for (int i = 0; i < kMediaFrames; ++i) {
+        EXPECT_EQ(frames[i].checksum, reference[i].checksum) << "frame " << i;
+        EXPECT_EQ(frames[i].pts, reference[i].pts) << "frame " << i;
+    }
+
+    // A second save of the restored device round-trips as well (no state is
+    // lost by the load itself).
+    archive::DequeArchive saved2;
+    md2.Dev().SaveState(saved2);
+    MediaDevice md3;
+    ASSERT_OK(md3.Dev().LoadState(saved2));
+    EXPECT_TRUE(saved2.Empty());
+}
+
+// Truncated or corrupt media records are rejected as DATA_LOSS and leave the
+// device in its reset state, after which the full snapshot still loads. The
+// 32 MiB region makes a byte-by-byte scan too slow, so the header, the start
+// of the region, the region/decoder boundary and the tail are probed.
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceLoadRejectsTruncatedSnapshot) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+    archive::DequeArchive saved;
+    {
+        MediaDevice md;
+        md.AllocateRegionBlock();
+        md.GenHandle();
+        ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+        H264Guest guest(&md);
+        guest.InitContext();
+        std::vector<MediaFrame> frames;
+        guest.Feed(nalus, 0, 4, kNoColorBuffer, &frames);
+        md.Dev().SaveState(saved);
+    }
+    const std::vector<uint8_t> bytes(saved.storage.begin(), saved.storage.end());
+    ASSERT_GT(bytes.size(), kMediaRegionSize + 256);
+
+    std::vector<size_t> probes;
+    for (size_t n = 0; n < 160; ++n) {
+        probes.push_back(n);
+    }
+    for (size_t n = bytes.size() - kMediaRegionSize - 64; n < bytes.size() - kMediaRegionSize + 64;
+         ++n) {
+        probes.push_back(n);
+    }
+    for (size_t n = bytes.size() - 200; n < bytes.size(); ++n) {
+        probes.push_back(n);
+    }
+    MediaDevice target;
+    for (const size_t n : probes) {
+        SliceReader prefix(bytes.data(), n);
+        const absl::Status st = target.Dev().LoadState(prefix);
+        ASSERT_THAT(st, StatusIs(absl::StatusCode::kDataLoss)) << "prefix of " << n << " bytes";
+        EXPECT_TRUE(target.Bar1State().mappings.empty()) << "prefix of " << n << " bytes";
+    }
+    archive::DequeArchive full = saved;
+    ASSERT_OK(target.Dev().LoadState(full));
+    EXPECT_TRUE(full.Empty());
+    EXPECT_EQ(target.Bar1State().mappings.size(), 1U);
+}
+
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceTeardownUnmapsRegionAfterRcu) {
+    MediaDevice md;
+    md.Bar1State().defer_rcu = true;
+    md.AllocateRegionBlock();
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    ASSERT_TRUE(md.Bar1State().mappings.contains(md.BlockOffset()));
+
+    // Guest close -> DestroyHandle: the BAR 1 subregion goes away at once, the
+    // host buffer only once RCU retired it (a vCPU may still be in the window).
+    md.DestroyHandle();
+    EXPECT_FALSE(md.Bar1State().mappings.contains(md.BlockOffset()));
+    EXPECT_EQ(md.Gpu().resolve_dma_cb(md.RegionGpa()), nullptr);
+    ASSERT_EQ(md.Bar1State().deferred_retire_cbs.size(), 1U);
+    md.Bar1State().FlushRcu();
+
+    // A ping on the destroyed handle is -EINVAL, not a crash.
+    AddressSpacePing ping{};
+    ping.metadata = static_cast<uint64_t>(media::MediaCodecType::H264Codec) << 56;
+    md.Mem().Put(MediaDevice::kPingGpa, ping);
+    md.Dev().Write(kAsRegPing, md.Handle());
+    EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsErrnoEinval);
+
+    // Device destruction tears down a live media subdevice the same way.
+    auto md2 = std::make_unique<MediaDevice>();
+    md2->Bar1State().defer_rcu = true;
+    md2->AllocateRegionBlock();
+    md2->GenHandle();
+    ASSERT_EQ(md2->OpenMedia(md2->RegionGpa()), kAsStatusOk);
+    const uint64_t block2 = md2->BlockOffset();
+    // Keep the bar1 state alive past the device: MediaDevice owns it through a shared_ptr that
+    // the FakeBar1Mapper also holds, so grab our own reference first.
+    std::shared_ptr<FakeBar1State> keep = md2->Bar1StatePtr();
+    md2.reset();
+    EXPECT_FALSE(keep->mappings.contains(block2));
+    ASSERT_EQ(keep->deferred_retire_cbs.size(), 1U);
+    keep->FlushRcu();
+}
+
+TEST(GoldfishAddressSpaceTest, DeallocateBlockRejectsLiveMediaSubdeviceMapping) {
+    MediaDevice md;
+    md.AllocateRegionBlock();
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    ASSERT_TRUE(md.Bar1State().mappings.contains(md.BlockOffset()));
+
+    // Deallocating the BAR 1 guest block while MediaSubdevice maps inside it
+    // must fail with EINVAL and keep both the mapping and block intact.
+    md.Dev().Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(md.BlockOffset()));
+    md.Dev().Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(md.BlockOffset() >> 32));
+    md.Dev().Write(kAsRegCommand, kAsCmdDeallocateBlock);
+    EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsErrnoEinval);
+    EXPECT_TRUE(md.Bar1State().mappings.contains(md.BlockOffset()));
+
+    // Once the MediaSubdevice handle is closed, deallocating the block succeeds.
+    md.DestroyHandle();
+    EXPECT_FALSE(md.Bar1State().mappings.contains(md.BlockOffset()));
+    md.Dev().Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(md.BlockOffset()));
+    md.Dev().Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(md.BlockOffset() >> 32));
+    md.Dev().Write(kAsRegCommand, kAsCmdDeallocateBlock);
+    EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+}
+
+class SignalGate {
+  public:
+    void Signal() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            signaled_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    bool Wait() {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(10), [this] { return signaled_; });
+    }
+
+  private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool signaled_ = false;
+};
+
+// Reproduces the legacy GoldfishGpu lock order (`gpu_mu` / FrameBuffer::m_lock
+// -> QEMU BQL): a vCPU MMIO thread enters ExecutePing holding `bql_mu` and
+// uploads a decoded YUV frame (`UploadYuv420Frame`, acquiring `gpu_mu`), while
+// a concurrent gfxstream render thread holds `gpu_mu` and calls
+// MapUserMemory/UnmapUserMemory (`RunUnderBql`, acquiring `bql_mu`). Without
+// `RunWithoutBql` in ExecutePing this deterministically deadlocks; with it,
+// both threads and a subsequent BQL-held snapshot SaveState/LoadState complete
+// without deadlock or Abseil Mutex cycle violations.
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceUploadDropsBqlPreventingRenderThreadDeadlock) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+
+    MediaDevice md;
+    md.AllocateRegionBlock();
+    // Allocate a separate 16 KiB guest block for the render thread's host-visible
+    // Vulkan user-memory mapping.
+    md.Dev().Write(kAsRegBlockSizeLow, 0x4000U);
+    md.Dev().Write(kAsRegBlockSizeHigh, 0U);
+    md.Dev().Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t vk_block_offset =
+            (static_cast<uint64_t>(md.Dev().Read(kAsRegBlockOffsetHigh)) << 32) |
+            md.Dev().Read(kAsRegBlockOffsetLow);
+    const uint64_t vk_gpa = md.Bar1State().guest_phys_base + vk_block_offset;
+
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    H264Guest guest(&md);
+    md.Bar1State().RunUnderBql([&] {
+        guest.InitContext();
+        for (size_t i = 0; i < nalus.size(); ++i) {
+            guest.DecodeImage(nalus[i], 1000ULL * static_cast<uint64_t>(i + 1));
+        }
+        guest.Flush();
+    });
+
+    md.Gpu().lock_gpu_on_upload = true;
+    SignalGate render_holds_gpu_mu;
+    SignalGate upload_entered;
+    SignalGate vcpu_done;
+    SignalGate render_done;
+
+    md.Gpu().on_before_yuv_upload = [&]() {
+        EXPECT_FALSE(md.Bar1State().IsBqlLockedByCurrentThread())
+                << "UploadYuv420Frame must never be called with the QEMU BQL held";
+        upload_entered.Signal();
+    };
+
+    alignas(4096) uint8_t vk_host_buf[4096]{};
+    std::thread render_thread([&]() {
+        {
+            absl::MutexLock gpu_lock(&md.Gpu().gpu_mu);
+            render_holds_gpu_mu.Signal();
+            EXPECT_TRUE(upload_entered.Wait()) << "vCPU thread never reached UploadYuv420Frame";
+            // Acquire `bql_mu` while holding `gpu_mu` (gfxstream render-thread lock order).
+            EXPECT_TRUE(md.Gpu().map_user_memory_cb(vk_gpa, vk_host_buf, sizeof(vk_host_buf)));
+            EXPECT_EQ(md.Gpu().resolve_dma_cb(vk_gpa), vk_host_buf);
+            EXPECT_TRUE(md.Gpu().unmap_user_memory_cb(vk_gpa, sizeof(vk_host_buf)));
+        }
+        render_done.Signal();
+    });
+
+    ASSERT_TRUE(render_holds_gpu_mu.Wait());
+    MediaFrame frame{};
+    bool got_frame = false;
+    std::thread vcpu_thread([&]() {
+        md.Bar1State().RunUnderBql([&] {
+            ASSERT_TRUE(md.Bar1State().IsBqlLockedByCurrentThread());
+            got_frame = guest.GetImage(kMediaColorBuffer, &frame);
+            EXPECT_TRUE(md.Bar1State().IsBqlLockedByCurrentThread());
+        });
+        vcpu_done.Signal();
+    });
+
+    EXPECT_TRUE(render_done.Wait()) << "render thread deadlocked waiting for BQL";
+    EXPECT_TRUE(vcpu_done.Wait()) << "vCPU thread deadlocked waiting for gpu_mu / BQL";
+    render_thread.join();
+    vcpu_thread.join();
+    md.Gpu().on_before_yuv_upload = nullptr;
+
+    EXPECT_TRUE(got_frame);
+    EXPECT_EQ(md.Gpu().yuv_uploads.size(), 1U);
+
+    // Verify BQL-held SaveState / LoadState also preserves strict lock order
+    // (no `bql_mu -> ping_mu_ -> gpu_mu -> bql_mu` cycle).
+    archive::DequeArchive saved;
+    md.Bar1State().RunUnderBql([&] { md.Dev().SaveState(saved); });
+    ASSERT_FALSE(saved.Empty());
+
+    MediaDevice md_restored;
+    md_restored.Bar1State().RunUnderBql([&] { ASSERT_OK(md_restored.Dev().LoadState(saved)); });
+    EXPECT_TRUE(saved.Empty());
+}
+
+// While vCPU 1 has dropped the BQL inside an in-flight MediaSubdevice::Ping(),
+// a concurrent vCPU 2 must:
+// 1. still be prevented from deallocating the backing guest block before
+//    DestroyHandle (`HasMappingInRange` returns true);
+// 2. safely execute DestroyHandle + RCU retirement + DeallocateBlock + BAR 1
+//    slot reuse without freeing the pinned host buffer out from under vCPU 1's
+//    in-flight Ping() or letting vCPU 1 clobber the closed handle on exit.
+TEST(GoldfishAddressSpaceTest,
+     MediaSubdeviceConcurrentDestroyHandleAndDeallocateBlockDuringInFlightPing) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+
+    MediaDevice md;
+    md.Bar1State().defer_rcu = true;
+    md.AllocateRegionBlock();
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    const uint64_t media_block_offset = md.BlockOffset();
+    const uint32_t media_handle = md.Handle();
+
+    H264Guest guest(&md);
+    md.Bar1State().RunUnderBql([&] {
+        guest.InitContext();
+        for (size_t i = 0; i < nalus.size(); ++i) {
+            guest.DecodeImage(nalus[i], 1000ULL * static_cast<uint64_t>(i + 1));
+        }
+        guest.Flush();
+    });
+
+    SignalGate upload_in_flight;
+    SignalGate allow_upload_finish;
+    SignalGate vcpu1_done;
+
+    md.Gpu().lock_gpu_on_upload = true;
+    md.Gpu().on_before_yuv_upload = [&]() {
+        EXPECT_FALSE(md.Bar1State().IsBqlLockedByCurrentThread());
+        upload_in_flight.Signal();
+        EXPECT_TRUE(allow_upload_finish.Wait());
+    };
+
+    // Frame GetImage manually into kPingGpa so we can inspect kAsRegStatus and
+    // verify the ping block is not clobbered after concurrent handle close.
+    constexpr uint64_t kGetImageMetadata =
+            (static_cast<uint64_t>(media::MediaCodecType::H264Codec) << 56) |
+            (static_cast<uint64_t>(kMediaSlot) << 8) |
+            static_cast<uint64_t>(media::MediaOperation::GetImage);
+    uint8_t* slot_ptr = md.Region() + (static_cast<size_t>(kMediaSlot) << 20);
+    uint64_t decoder_id = 0;
+    // Flush left decoder_id in params[0]; read it before clearing the slot header.
+    std::memcpy(&decoder_id, slot_ptr, sizeof(decoder_id));
+    ASSERT_NE(decoder_id, 0ULL);
+    std::memset(slot_ptr, 0, kMediaInputOffset);
+    const uint64_t out_off = kMediaOutputOffset;
+    const int32_t cb_handle = static_cast<int32_t>(kMediaColorBuffer);
+    std::memcpy(slot_ptr + 0, &decoder_id, sizeof(decoder_id));
+    std::memcpy(slot_ptr + 8, &out_off, sizeof(out_off));
+    std::memcpy(slot_ptr + 16, &cb_handle, sizeof(cb_handle));
+
+    AddressSpacePing initial_ping{};
+    initial_ping.metadata = kGetImageMetadata;
+    md.Mem().Put(MediaDevice::kPingGpa, initial_ping);
+
+    uint32_t vcpu1_status = kAsStatusOk;
+    std::thread vcpu1([&]() {
+        md.Bar1State().RunUnderBql([&] {
+            md.Dev().Write(kAsRegPing, media_handle);
+            vcpu1_status = md.Dev().Read(kAsRegStatus);
+        });
+        vcpu1_done.Signal();
+    });
+
+    ASSERT_TRUE(upload_in_flight.Wait());
+
+    alignas(4096) uint8_t reused_host_buf[4096];
+    std::memset(reused_host_buf, 0xCC, sizeof(reused_host_buf));
+    constexpr uint64_t kSentinel = 0xDEADBEEFCAFEBABEULL;
+
+    md.Bar1State().RunUnderBql([&] {
+        // 1. DeallocateBlock while handle is still open must fail with EINVAL.
+        md.Dev().Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(media_block_offset));
+        md.Dev().Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(media_block_offset >> 32));
+        md.Dev().Write(kAsRegCommand, kAsCmdDeallocateBlock);
+        EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsErrnoEinval);
+
+        // 2. DestroyHandle unmaps BAR 1 immediately; RCU retires its reference.
+        md.DestroyHandle();
+        EXPECT_FALSE(md.Bar1State().mappings.contains(media_block_offset));
+        md.Bar1State().FlushRcu();
+
+        // 3. DeallocateBlock now succeeds, and a new block + mapping can reuse
+        //    offset 0 while vCPU 1 is still finishing Ping() on its pinned buffer.
+        md.Dev().Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(media_block_offset));
+        md.Dev().Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(media_block_offset >> 32));
+        md.Dev().Write(kAsRegCommand, kAsCmdDeallocateBlock);
+        ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+
+        md.Dev().Write(kAsRegBlockSizeLow, 0x4000U);
+        md.Dev().Write(kAsRegBlockSizeHigh, 0U);
+        md.Dev().Write(kAsRegCommand, kAsCmdAllocateBlock);
+        ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+        const uint64_t new_gpa = md.Bar1State().guest_phys_base + media_block_offset;
+        ASSERT_TRUE(md.Gpu().map_user_memory_cb(new_gpa, reused_host_buf, sizeof(reused_host_buf)));
+
+        // Overwrite kPingGpa with a sentinel so we verify vCPU 1 does not write
+        // a stale ping reply after noticing the handle was destroyed.
+        AddressSpacePing sentinel_ping{};
+        sentinel_ping.metadata = kSentinel;
+        md.Mem().Put(MediaDevice::kPingGpa, sentinel_ping);
+    });
+
+    allow_upload_finish.Signal();
+    ASSERT_TRUE(vcpu1_done.Wait());
+    vcpu1.join();
+    md.Gpu().on_before_yuv_upload = nullptr;
+
+    EXPECT_EQ(vcpu1_status, kAsErrnoEinval);
+    EXPECT_EQ(md.Mem().Get<AddressSpacePing>(MediaDevice::kPingGpa).metadata, kSentinel);
+    for (uint8_t byte : reused_host_buf) {
+        ASSERT_EQ(byte, 0xCCU);
+    }
+}
+
+// Bounded stress test: two vCPU threads ping the same MediaSubdevice on
+// distinct slots while a gfxstream render thread concurrently acquires `gpu_mu`
+// and maps/unmaps host-visible memory under `bql_mu`.
+TEST(GoldfishAddressSpaceTest, MediaSubdeviceConcurrentMultiVcpuPingsAndRenderMappings) {
+    const std::vector<std::vector<uint8_t>> nalus = LoadH264Nalus();
+
+    MediaDevice md;
+    md.AllocateRegionBlock();
+    md.Dev().Write(kAsRegBlockSizeLow, 0x4000U);
+    md.Dev().Write(kAsRegBlockSizeHigh, 0U);
+    md.Dev().Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t vk_offset = (static_cast<uint64_t>(md.Dev().Read(kAsRegBlockOffsetHigh)) << 32) |
+                               md.Dev().Read(kAsRegBlockOffsetLow);
+    const uint64_t vk_gpa = md.Bar1State().guest_phys_base + vk_offset;
+
+    md.GenHandle();
+    ASSERT_EQ(md.OpenMedia(md.RegionGpa()), kAsStatusOk);
+    md.Gpu().lock_gpu_on_upload = true;
+
+    constexpr uint64_t kPingGpaB = 0x2000;
+    md.Dev().Write(kAsRegCommand, kAsCmdGenHandle);
+    const uint32_t media_handle_b = md.Dev().Read(kAsRegHandle);
+    md.Dev().Write(kAsRegPingInfoAddrLow, static_cast<uint32_t>(kPingGpaB));
+    md.Dev().Write(kAsRegPingInfoAddrHigh, 0U);
+    md.Dev().Write(kAsRegCommand, kAsCmdTellPingInfoAddr);
+    // Allocate a second media region block for handle B so two vCPUs decode &
+    // upload concurrently through GoldfishAddressSpaceDevice.
+    md.Dev().Write(kAsRegBlockSizeLow, static_cast<uint32_t>(kMediaRegionSize));
+    md.Dev().Write(kAsRegBlockSizeHigh, static_cast<uint32_t>(kMediaRegionSize >> 32));
+    md.Dev().Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_b = (static_cast<uint64_t>(md.Dev().Read(kAsRegBlockOffsetHigh)) << 32) |
+                             md.Dev().Read(kAsRegBlockOffsetLow);
+    AddressSpacePing open_b{};
+    open_b.metadata = static_cast<uint64_t>(AddressSpaceSubdeviceType::kMedia);
+    open_b.offset = md.Bar1State().guest_phys_base + block_b;
+    md.Mem().Put(kPingGpaB, open_b);
+    md.Dev().Write(kAsRegPing, media_handle_b);
+    ASSERT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+
+    std::atomic<bool> go{false};
+    std::atomic<bool> stop_render{false};
+    alignas(4096) uint8_t vk_host_buf[4096]{};
+
+    std::thread render_thread([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        while (!stop_render.load(std::memory_order_relaxed)) {
+            absl::MutexLock gpu_lock(&md.Gpu().gpu_mu);
+            ASSERT_TRUE(md.Gpu().map_user_memory_cb(vk_gpa, vk_host_buf, sizeof(vk_host_buf)));
+            ASSERT_TRUE(md.Gpu().unmap_user_memory_cb(vk_gpa, sizeof(vk_host_buf)));
+        }
+    });
+
+    std::thread vcpu_a([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        H264Guest guest(&md);
+        for (int iter = 0; iter < 5; ++iter) {
+            md.Bar1State().RunUnderBql([&] {
+                const std::vector<MediaFrame> frames = guest.DecodeClip(nalus, kMediaColorBuffer);
+                EXPECT_EQ(frames.size(), static_cast<size_t>(kMediaFrames));
+            });
+        }
+    });
+
+    std::thread vcpu_b([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        // Exercise concurrent pings while BQL transitions rapidly across threads.
+        for (int iter = 0; iter < 25; ++iter) {
+            md.Bar1State().RunUnderBql([&] {
+                AddressSpacePing p{};
+                p.metadata = (static_cast<uint64_t>(media::MediaCodecType::H264Codec) << 56) |
+                             (static_cast<uint64_t>(1U) << 8) |
+                             static_cast<uint64_t>(media::MediaOperation::Flush);
+                md.Mem().Put(kPingGpaB, p);
+                md.Dev().Write(kAsRegPing, media_handle_b);
+                EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+            });
+        }
+    });
+
+    go.store(true, std::memory_order_release);
+    vcpu_a.join();
+    vcpu_b.join();
+
+    // Also contend directly on the same MediaSubdevice handle (`ping_mu_`) from
+    // two vCPU threads while the render thread continues mapping under BQL.
+    std::atomic<bool> go_same{false};
+    auto ping_same_handle = [&](uint32_t slot_idx) {
+        while (!go_same.load(std::memory_order_acquire)) {
+        }
+        for (int iter = 0; iter < 25; ++iter) {
+            md.Bar1State().RunUnderBql([&] {
+                AddressSpacePing p{};
+                p.metadata = (static_cast<uint64_t>(media::MediaCodecType::H264Codec) << 56) |
+                             (static_cast<uint64_t>(slot_idx) << 8) |
+                             static_cast<uint64_t>(media::MediaOperation::Flush);
+                md.Mem().Put(MediaDevice::kPingGpa, p);
+                md.Dev().Write(kAsRegPing, md.Handle());
+                EXPECT_EQ(md.Dev().Read(kAsRegStatus), kAsStatusOk);
+            });
+        }
+    };
+    std::thread same_a([&] { ping_same_handle(2U); });
+    std::thread same_b([&] { ping_same_handle(3U); });
+    go_same.store(true, std::memory_order_release);
+    same_a.join();
+    same_b.join();
+
+    stop_render.store(true, std::memory_order_relaxed);
+    render_thread.join();
+    EXPECT_EQ(md.Gpu().yuv_uploads.size(), size_t{5} * static_cast<size_t>(kMediaFrames));
 }
 
 }  // namespace

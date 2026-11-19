@@ -78,6 +78,18 @@ struct GoldfishBar1Ops {
      */
     void (*run_locked)(void* opaque, void (*fn)(void*), void* fn_opaque);
 
+    /**
+     * @brief Executes `fn(fn_opaque)` synchronously without holding the QEMU BQL.
+     *
+     * Releases the BQL first if the calling thread currently holds it and re-acquires it before
+     * returning. Used when a vCPU MMIO handler (such as `goldfish_address_space`'s `kMedia`
+     * subdevice) calls into `gfxstream` paths that acquire `FrameBuffer::Impl::m_lock` (which
+     * ranks above the BQL).
+     *
+     * @warning Implementations MUST NOT dereference `opaque`.
+     */
+    void (*run_unlocked)(void* opaque, void (*fn)(void*), void* fn_opaque);
+
     uint64_t size; /**< Total BAR 1 window byte size (16 GiB on x86_64; 8 GiB on Apple Silicon). */
     uint64_t host_page_size; /**< Host OS page size (`GoldfishAddressSpaceHostPageSize()`); all
                                   `map` offsets, pointers, and sizes must be multiples of this

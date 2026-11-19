@@ -181,13 +181,6 @@ bool HalPlugToIPlugAdapter::SaveStateToSnapshot(archive::IWriter& writer) const 
     // (HalSocket::Send/Close only post to qemu_loop), so this cannot deadlock.
     const absl::MutexLock callback_lock(&callback_mutex_);
 
-    // Host -> guest bytes still sitting in the marshalling socket: its flush
-    // task cannot run while the QEMU thread is saving. Adapters with an
-    // identity are only created by WrapHalPlug()/RestoreFromSnapshot(), both
-    // of which attach a MarshallingHalSocket before constructing the adapter.
-    const std::string pending_send =
-            std::static_pointer_cast<MarshallingHalSocket>(hal_plug_->Socket())->PendingSendBytes();
-
     // Guest -> host bytes that have been coalesced but not delivered yet.
     std::string pending_receive;
     {
@@ -196,13 +189,23 @@ bool HalPlugToIPlugAdapter::SaveStateToSnapshot(archive::IWriter& writer) const 
     }
 
     // The HalPlug state goes into its own blob so a loader can skip or
-    // validate it without understanding the plug's layout.
+    // validate it without understanding the plug's layout. Capture plug state
+    // *before* reading PendingSendBytes() so any responses synchronously
+    // flushed to Socket()->Send() during SaveToSnapshot() (e.g. MediaDevice
+    // draining in-flight frames) are preserved in pending_send.
     archive::DequeArchive plug_archive;
     if (!hal_plug_->SaveToSnapshot(plug_archive)) {
         LOG(WARNING) << "HalPlug " << *hal_plug_ << " failed to save its snapshot state.";
         return false;
     }
     const std::string plug_state(plug_archive.storage.begin(), plug_archive.storage.end());
+
+    // Host -> guest bytes still sitting in the marshalling socket: its flush
+    // task cannot run while the QEMU thread is saving. Adapters with an
+    // identity are only created by WrapHalPlug()/RestoreFromSnapshot(), both
+    // of which attach a MarshallingHalSocket before constructing the adapter.
+    const std::string pending_send =
+            std::static_pointer_cast<MarshallingHalSocket>(hal_plug_->Socket())->PendingSendBytes();
 
     writer << kSnapshotVersion << std::string_view(identity_->device)
            << std::string_view(identity_->args) << std::string_view(pending_send)

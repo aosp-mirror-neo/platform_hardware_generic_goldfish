@@ -15,6 +15,7 @@
 #include "goldfish_address_space.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -46,6 +47,8 @@
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
 #include "goldfish/legacy/common/adapters.h"
+#include "goldfish/media/media_codec_core.h"
+#include "goldfish/media/media_frame_sink.h"
 
 namespace goldfish::legacy {
 namespace {
@@ -420,6 +423,13 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
     bool torn_down_ = false;
 };
 
+bool RangesOverlap(uint64_t a_start, uint64_t a_size, uint64_t b_start, uint64_t b_size) {
+    if (a_size == 0ULL || b_size == 0ULL) {
+        return false;
+    }
+    return a_start <= b_start ? (b_start - a_start) < a_size : (a_start - b_start) < b_size;
+}
+
 // ============================================================================
 // Subdevice 5: HostMemoryAllocatorSubdevice
 // ============================================================================
@@ -598,6 +608,222 @@ class HostMemoryAllocatorSubdevice final : public IAddressSpaceSubdevice {
     const PhysStartProvider phys_start_provider_;
     const uint64_t page_size_;
     absl::flat_hash_map<uint64_t, std::shared_ptr<AlignedHostBuffer>> regions_;
+};
+
+// ============================================================================
+// Subdevice 1: MediaSubdevice (host video decoding for the guest C2 decoders)
+// ============================================================================
+
+// Hands decoded frames to the legacy GPU: `handle` is a gfxstream ColorBuffer
+// handle (what gralloc.ranchu's cb_handle_t::hostHandle holds on API <= 36).
+class GoldfishGpuFrameSink final : public media::MediaFrameSink {
+  public:
+    explicit GoldfishGpuFrameSink(IGoldfishGpu& gpu) : gpu_(gpu) {}
+
+    absl::Status UploadI420(uint32_t handle, uint32_t width, uint32_t height, const uint8_t* i420,
+                            size_t size, const media::MediaColorMetadata& meta) override {
+        const YuvColorAspects aspects{
+            .primaries = meta.primaries, .range = meta.range, .transfer = meta.transfer};
+        return gpu_.UploadYuv420Frame(handle, width, height, i420, size, aspects);
+    }
+
+  private:
+    IGoldfishGpu& gpu_;
+};
+
+// 2: the decoders record their backend (see MediaH264Decoder.cc).
+constexpr uint32_t kMediaSubdeviceSnapshotVersion = 2U;
+// The guest allocates exactly MediaCodecCore::kRegionSize; the slack only tolerates a page
+// size larger than 4 KiB when the region is rounded up.
+constexpr uint64_t kMaxMediaRegionSize = media::MediaCodecCore::kRegionSize + (64ULL << 10);
+
+// The guest's GoldfishMediaTransport allocates one guest block of
+// MediaCodecCore::kRegionSize bytes and creates this subdevice with a ping whose `offset` is
+// the block's guest physical address. Unlike the other subdevices the region is therefore mapped
+// at creation (the creating ping is not forwarded to Ping()); every later ping carries the codec,
+// operation and slot in `metadata` and is answered through the shared region, never through the
+// ping block. ExecutePing() drops the QEMU BQL via IBar1Mapper::RunWithoutBql() before calling
+// Ping(), because IGoldfishGpu::UploadYuv420Frame acquires FrameBuffer::Impl::m_lock (which ranks
+// above the QEMU BQL).
+class MediaSubdevice final : public IAddressSpaceSubdevice {
+  public:
+    // INVALID_ARGUMENT when `guest_offset` is not a page-aligned address inside a guest block
+    // (the guest sends -EINVAL to its decoder), RESOURCE_EXHAUSTED / INTERNAL for host failures.
+    static absl::StatusOr<std::shared_ptr<MediaSubdevice>> Create(
+            Bar1Allocator* allocator, std::shared_ptr<IBar1Mapper> bar1, uint64_t page_size,
+            const PhysStartProvider& phys_start_provider, IGoldfishGpu& gpu,
+            uint64_t guest_offset) {
+        DCHECK(allocator != nullptr);
+        DCHECK(bar1 != nullptr);
+        DCHECK(phys_start_provider != nullptr);
+        const uint64_t eff_page_size = page_size == 0ULL ? 4096ULL : page_size;
+
+        const uint64_t phys_start = phys_start_provider();
+        const uint64_t bar_offset = (phys_start != 0ULL && guest_offset >= phys_start)
+                                            ? (guest_offset - phys_start)
+                                            : guest_offset;
+        if (bar_offset >= bar1->Size() || (bar_offset % eff_page_size) != 0ULL) {
+            return absl::InvalidArgumentError(absl::StrCat("media region offset 0x",
+                                                           absl::Hex(guest_offset),
+                                                           " is not a page-aligned BAR 1 offset"));
+        }
+        const auto size_opt = AlignUp(media::MediaCodecCore::kRegionSize, eff_page_size);
+        if (!size_opt.has_value() || !allocator->IsInsideGuestBlock(bar_offset, *size_opt)) {
+            return absl::InvalidArgumentError(absl::StrCat("media region at BAR 1 offset 0x",
+                                                           absl::Hex(bar_offset),
+                                                           " is not inside a guest block"));
+        }
+        const uint64_t size = *size_opt;
+        auto buf = AlignedHostBuffer::Allocate(size, eff_page_size);
+        if (buf == nullptr) {
+            return absl::ResourceExhaustedError(
+                    absl::StrCat("cannot allocate ", size, " bytes for the media region"));
+        }
+        if (!bar1->Map(bar_offset, buf->Data(), size)) {
+            return absl::InternalError(absl::StrCat("BAR 1 Map failed for media region (offset=",
+                                                    bar_offset, ", size=", size, ")"));
+        }
+        return std::shared_ptr<MediaSubdevice>(
+                new MediaSubdevice(std::move(bar1), gpu, bar_offset, std::move(buf)));
+    }
+
+    ~MediaSubdevice() override { TeardownNonVirtual(); }
+
+    AddressSpaceSubdeviceType Type() const override { return AddressSpaceSubdeviceType::kMedia; }
+
+    bool HasMappingInRange(uint64_t offset, uint64_t size) const override {
+        return !torn_down_bql_ && RangesOverlap(bar_offset_, region_size_, offset, size);
+    }
+
+    // Must be called without holding the QEMU BQL (`IBar1Mapper::RunWithoutBql`).
+    // The guest reads results from the shared region; `ping.metadata` is left untouched like
+    // the legacy AddressSpaceHostMediaContext::perform did.
+    void Ping(AddressSpacePing& ping) ABSL_LOCKS_EXCLUDED(ping_mu_) override {
+        absl::MutexLock lock(&ping_mu_);
+        if (torn_down_.load(std::memory_order_acquire) || ping_buffer_ == nullptr) {
+            return;
+        }
+        core_.HandlePing(ping.metadata, static_cast<uint8_t*>(ping_buffer_->Data()),
+                         static_cast<size_t>(ping_buffer_->Size()));
+    }
+
+    void Teardown() override { TeardownNonVirtual(); }
+
+    void Save(archive::IWriter& w) const ABSL_LOCKS_EXCLUDED(ping_mu_) {
+        bar1_->RunWithoutBql([this, &w]() { SaveUnlocked(w); });
+    }
+
+    // Rebuilds one media subdevice from the bytes written by `Save()`. Fails with DATA_LOSS on a
+    // truncated or inconsistent record, NOT_FOUND when the region is not inside a restored guest
+    // block, and INTERNAL / RESOURCE_EXHAUSTED for host-side failures.
+    static absl::StatusOr<std::shared_ptr<MediaSubdevice>> Restore(
+            Bar1Allocator* allocator, std::shared_ptr<IBar1Mapper> bar1, uint64_t page_size,
+            IGoldfishGpu& gpu, archive::IReader& r) {
+        uint32_t version = 0;
+        uint64_t bar_offset = 0;
+        uint64_t size = 0;
+        RETURN_IF_ERROR(ReadFields(r, "media subdevice header", version, bar_offset, size));
+        if (version != kMediaSubdeviceSnapshotVersion) {
+            return absl::DataLossError(absl::StrCat("media subdevice version ", version, " is not ",
+                                                    kMediaSubdeviceSnapshotVersion));
+        }
+        if (size < media::MediaCodecCore::kRegionSize || size > kMaxMediaRegionSize) {
+            return absl::DataLossError(absl::StrCat("media region size ", size, " is outside [",
+                                                    media::MediaCodecCore::kRegionSize, ", ",
+                                                    kMaxMediaRegionSize, "]"));
+        }
+        if (size > bar1->Size() || bar_offset > bar1->Size() - size) {
+            return absl::DataLossError(absl::StrCat("media region bar_offset ", bar_offset,
+                                                    " + size ", size, " exceeds BAR 1 size ",
+                                                    bar1->Size()));
+        }
+        if (!allocator->IsInsideGuestBlock(bar_offset, size)) {
+            return absl::NotFoundError(absl::StrCat("media region bar_offset ", bar_offset,
+                                                    " size ", size,
+                                                    " is not inside any restored guest block"));
+        }
+        auto buf = AlignedHostBuffer::Allocate(size, page_size == 0ULL ? 4096ULL : page_size);
+        if (buf == nullptr) {
+            return absl::ResourceExhaustedError(
+                    absl::StrCat("media region: failed to allocate ", size, " bytes"));
+        }
+        RETURN_IF_ERROR(ReadBytes(r, buf->Data(), static_cast<size_t>(size), "media region bytes"));
+        if (!bar1->Map(bar_offset, buf->Data(), size)) {
+            return absl::InternalError(
+                    absl::StrCat("BAR 1 Map failed for media region at bar_offset ", bar_offset,
+                                 " size ", size));
+        }
+        IBar1Mapper* const bar1_ptr = bar1.get();
+        auto subdev = std::shared_ptr<MediaSubdevice>(
+                new MediaSubdevice(std::move(bar1), gpu, bar_offset, std::move(buf)));
+        // The subdevice owns the mapping from here on: a failed decoder load tears it down
+        // through the destructor like any other half-restored handle. Drop the BQL before
+        // acquiring ping_mu_ / MediaCodecCore::mutex_ to preserve strict lock rank above the BQL.
+        absl::Status st;
+        bar1_ptr->RunWithoutBql([&subdev, &r, &st]() { st = subdev->LoadCoreUnlocked(r); });
+        if (!st.ok()) {
+            return absl::DataLossError(
+                    absl::StrCat("truncated or corrupt media decoder state: ", st.message()));
+        }
+        return subdev;
+    }
+
+  private:
+    MediaSubdevice(std::shared_ptr<IBar1Mapper> bar1, IGoldfishGpu& gpu, uint64_t bar_offset,
+                   std::shared_ptr<AlignedHostBuffer> buffer)
+            : bar1_(std::move(bar1))
+            , bar_offset_(bar_offset)
+            , region_size_(buffer->Size())
+            , bql_buffer_(buffer)
+            , ping_buffer_(std::move(buffer))
+            , sink_(gpu)
+            , core_(&sink_) {}
+
+    void SaveUnlocked(archive::IWriter& w) const ABSL_LOCKS_EXCLUDED(ping_mu_) {
+        absl::MutexLock lock(&ping_mu_);
+        const uint64_t size = ping_buffer_ != nullptr ? ping_buffer_->Size() : 0ULL;
+        w << kMediaSubdeviceSnapshotVersion << bar_offset_ << size;
+        if (ping_buffer_ != nullptr) {
+            WriteBytes(w, ping_buffer_->Data(), static_cast<size_t>(size));
+        }
+        core_.Save(w);
+    }
+
+    absl::Status LoadCoreUnlocked(archive::IReader& r) ABSL_LOCKS_EXCLUDED(ping_mu_) {
+        absl::MutexLock lock(&ping_mu_);
+        return core_.Load(r);
+    }
+
+    // Runs under the QEMU BQL. Never acquires `ping_mu_`: `ping_mu_` ranks above
+    // `FrameBuffer::Impl::m_lock`, which ranks above the BQL. Dropping `bql_buffer_` inside the
+    // RCU retirement callback (instead of calling `AlignedHostBuffer::Reset()`) keeps the host
+    // memory alive until both RCU readers and any in-flight `Ping()` holding a `shared_ptr` to
+    // this subdevice (`ping_buffer_`) have finished.
+    void TeardownNonVirtual() {
+        if (torn_down_bql_) {
+            return;
+        }
+        torn_down_bql_ = true;
+        torn_down_.store(true, std::memory_order_release);
+        std::shared_ptr<AlignedHostBuffer> retired_buf = std::move(bql_buffer_);
+        if (retired_buf != nullptr) {
+            bar1_->UnmapAndRetire(bar_offset_, [retired_buf = std::move(retired_buf)]() mutable {
+                retired_buf.reset();
+            });
+        }
+    }
+
+    const std::shared_ptr<IBar1Mapper> bar1_;
+    const uint64_t bar_offset_;
+    const uint64_t region_size_;
+    bool torn_down_bql_ = false;
+    std::shared_ptr<AlignedHostBuffer> bql_buffer_;
+    std::atomic<bool> torn_down_{false};
+    mutable absl::Mutex ping_mu_;
+    const std::shared_ptr<AlignedHostBuffer> ping_buffer_ ABSL_GUARDED_BY(ping_mu_);
+    // `core_` keeps a pointer to `sink_`: keep this declaration order.
+    GoldfishGpuFrameSink sink_;
+    media::MediaCodecCore core_ ABSL_GUARDED_BY(ping_mu_);
 };
 
 }  // namespace
@@ -1066,6 +1292,8 @@ class TrackingBar1Mapper final : public IBar1Mapper {
 
     void RunUnderBql(const BqlCallback& fn) override { inner_->RunUnderBql(fn); }
 
+    void RunWithoutBql(const BqlCallback& fn) override { inner_->RunWithoutBql(fn); }
+
   private:
     const std::unique_ptr<IBar1Mapper> inner_;
     const std::shared_ptr<TableT> table_;
@@ -1322,6 +1550,23 @@ void GoldfishAddressSpaceDevice::ExecuteCommand(uint32_t cmd) {
             status_ = kAsErrnoEinval;
             break;
         }
+        bool has_live_subdevice_mapping = false;
+        for (const auto& [h, slot] : handles_) {
+            if (slot.subdevice != nullptr &&
+                slot.subdevice->HasMappingInRange(block_offset_, *guest_size)) {
+                LOG(WARNING) << "goldfish_address_space: refusing to deallocate guest block ["
+                             << block_offset_ << ", " << (block_offset_ + *guest_size)
+                             << ") while handle " << h << " (subdevice type "
+                             << static_cast<uint32_t>(slot.subdevice->Type())
+                             << ") still maps inside it";
+                has_live_subdevice_mapping = true;
+                break;
+            }
+        }
+        if (has_live_subdevice_mapping) {
+            status_ = kAsErrnoEinval;
+            break;
+        }
         UnmapUserMappingsInRange(block_offset_, *guest_size);
         if (!allocator_.Free(block_offset_)) {
             status_ = kAsErrnoEinval;
@@ -1402,6 +1647,20 @@ void GoldfishAddressSpaceDevice::ExecutePing(uint32_t handle) {
                 return;
             }
             break;
+        case AddressSpaceSubdeviceType::kMedia: {
+            // The creating ping carries the guest region's address; the ping block itself is
+            // echoed back unchanged (metadata = type), as for the other subdevices.
+            absl::StatusOr<std::shared_ptr<MediaSubdevice>> media = MediaSubdevice::Create(
+                    &allocator_, bar1_, effective_page_size_,
+                    [this]() { return EffectivePhysStart(); }, gpu_, ping.offset);
+            if (!media.ok()) {
+                LOG(WARNING) << "goldfish_address_space: media subdevice: " << media.status();
+                status_ = absl::IsInvalidArgument(media.status()) ? kAsErrnoEinval : kAsErrnoEnomem;
+                return;
+            }
+            slot.subdevice = *std::move(media);
+            break;
+        }
         case AddressSpaceSubdeviceType::kHostMemoryAllocator:
             slot.subdevice = std::make_unique<HostMemoryAllocatorSubdevice>(
                     &allocator_, bar1_.get(), effective_page_size_,
@@ -1418,6 +1677,27 @@ void GoldfishAddressSpaceDevice::ExecutePing(uint32_t handle) {
             return;
         }
         ping.metadata = static_cast<uint64_t>(dev_type);
+    } else if (slot.subdevice->Type() == AddressSpaceSubdeviceType::kMedia) {
+        // Release the QEMU BQL across MediaSubdevice::Ping(): GPU uploads acquire
+        // FrameBuffer::Impl::m_lock, whereas gfxstream render threads acquire m_lock
+        // before the BQL. Keep a shared_ptr to the subdevice across the unlocked
+        // window so a concurrent DestroyHandle / Reset cannot destroy it mid-ping,
+        // and re-validate the handle table after re-acquiring the BQL.
+        std::shared_ptr<IAddressSpaceSubdevice> subdevice = slot.subdevice;
+        bar1_->RunWithoutBql([&subdevice, &ping]() { subdevice->Ping(ping); });
+        auto post_it = handles_.find(handle);
+        if (post_it == handles_.end() || post_it->second.subdevice != subdevice ||
+            post_it->second.ping_gpa == 0ULL) {
+            bar1_->RunWithoutBql([&subdevice]() { subdevice.reset(); });
+            status_ = kAsErrnoEinval;
+            return;
+        }
+        if (!memory_->Write(post_it->second.ping_gpa, &ping, sizeof(ping))) {
+            status_ = kAsErrnoEinval;
+            return;
+        }
+        status_ = kAsStatusOk;
+        return;
     } else {
         slot.subdevice->Ping(ping);
     }
@@ -1513,6 +1793,8 @@ void GoldfishAddressSpaceDevice::SaveState(archive::IWriter& w) const {
             static_cast<const GraphicsAsgSubdevice*>(slot->subdevice.get())->Save(w);
         } else if (type == AddressSpaceSubdeviceType::kHostMemoryAllocator) {
             static_cast<const HostMemoryAllocatorSubdevice*>(slot->subdevice.get())->Save(w);
+        } else if (type == AddressSpaceSubdeviceType::kMedia) {
+            static_cast<const MediaSubdevice*>(slot->subdevice.get())->Save(w);
         }
     }
 }
@@ -1651,6 +1933,12 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
             slot.subdevice = std::make_unique<SharedSlotsSubdevice>(
                     shared_slots_pool_.get(), h, [this]() { return EffectivePhysStart(); });
             break;
+        case AddressSpaceSubdeviceType::kMedia: {
+            ASSIGN_OR_RETURN(
+                    slot.subdevice,
+                    MediaSubdevice::Restore(&allocator_, bar1_, effective_page_size_, gpu_, r));
+            break;
+        }
         default:
             return absl::DataLossError(absl::StrCat(
                     "handle ", h, " has unsupported subdevice type ", static_cast<uint32_t>(type)));

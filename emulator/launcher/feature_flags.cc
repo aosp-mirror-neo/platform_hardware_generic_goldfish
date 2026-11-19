@@ -119,7 +119,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::HAS_SHARED_SLOTS_HOST_MEMORY_ALLOCATOR:
     case S::CAR_VHAL_REPLAY:
     case S::CAR_ASSIST_BUTTON:
-    case S::HARDWARE_DECODER:
     case S::NO_DELAY_CLOSE_COLOR_BUFFER:
     case S::NO_DEVICE_FRAME:
     case S::VIRTIO_GPU_NATIVE_SYNC:
