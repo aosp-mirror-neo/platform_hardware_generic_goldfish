@@ -43,29 +43,30 @@ bool hasImgOrValidQcow2(const fs::path& img_path) {
            ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
 }
 
-bool IsInvalidUserdataImg(const fs::path& userdata_img) {
-    return base::file::is_file(userdata_img) && !::goldfish::fsimage::IsExt4FileImage(userdata_img);
+bool IsValidUserdataImage(const fs::path& img_path) {
+    namespace fsi = ::goldfish::fsimage;
+    return fsi::IsExt4FileImage(img_path) ||
+           fsi::IsValidQcow2Image(img_path, /*allow_empty_backing_path=*/true);
 }
 
-bool HasValidUserdataImgOrQcow2(const fs::path& userdata_img) {
-    if (base::file::is_file(userdata_img)) {
-        return ::goldfish::fsimage::IsExt4FileImage(userdata_img);
+bool HasValidUserdataImgOrQcow2(const fs::path& img_path) {
+    if (base::file::is_file(img_path)) {
+        return IsValidUserdataImage(img_path);
     }
-    return ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(userdata_img));
+
+    return ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
 }
 
 absl::Status DeleteInvalidUserdataImg(const fs::path& userdata_path) {
-    if (!IsInvalidUserdataImg(userdata_path)) {
-        return absl::OkStatus();
-    }
-
     LOG(WARNING) << "Deleting invalid userdata image '" << userdata_path.string()
-                 << "' (missing ext4 superblock magic 0xef53 at offset 0x438).";
+                 << "' (neither a valid ext4 image with magic 0xef53 at offset 0x438 nor a "
+                    "valid qcow2 image).";
     if (const absl::Status status = base::file::rm(userdata_path); !status.ok()) {
         return absl::InternalError(absl::StrCat(
                 "Failed to delete invalid userdata image '", userdata_path.string(),
-                "' (missing ext4 superblock magic 0xef53 at offset 0x438): ", status.message(),
-                ". Check file permissions or remove the file manually."));
+                "' (neither a valid ext4 image with magic 0xef53 at offset 0x438 nor a valid "
+                "qcow2 image): ",
+                status.message(), ". Check file permissions or remove the file manually."));
     }
     base::file::rm(to_qcow2(userdata_path)).IgnoreError();
     return absl::OkStatus();
@@ -77,7 +78,10 @@ absl::Status DeleteInvalidUserdataImgs(const Avd& avd) {
         Avd::ImageType::USERDATA,
     };
     for (const Avd::ImageType image_type : kUserdataImageTypes) {
-        RETURN_IF_ERROR(DeleteInvalidUserdataImg(getWritableImgPath(avd, image_type)));
+        const fs::path img_path = getWritableImgPath(avd, image_type);
+        if (base::file::is_file(img_path) && !IsValidUserdataImage(img_path)) {
+            RETURN_IF_ERROR(DeleteInvalidUserdataImg(img_path));
+        }
     }
     return absl::OkStatus();
 }
@@ -310,13 +314,11 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
 
 namespace android::goldfish {
 
+// It runs before getDiskConfigs and it cannot mutate the AVD
 bool IsUserdataNew(const Avd& avd) {
     const fs::path userdata_path = internal::getUserdataImgPath(avd);
-    if (internal::IsInvalidUserdataImg(userdata_path)) {
-        return true;
-    }
-
-    return !::goldfish::fsimage::IsValidQcow2Image(internal::to_qcow2(userdata_path));
+    return !internal::HasValidUserdataImgOrQcow2(userdata_path) ||
+           !::goldfish::fsimage::IsValidQcow2Image(internal::to_qcow2(userdata_path));
 }
 
 }  // namespace android::goldfish
