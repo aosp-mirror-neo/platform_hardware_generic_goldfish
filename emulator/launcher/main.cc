@@ -361,13 +361,6 @@ MainResult RunMain(int argc, char** argv) {
         LOG(WARNING) << status;
     }
 
-    if (opts.read_only && opts.wipe_data) {
-        LOG(ERROR) << "-read-only and -wipe-data cannot be used together. Omit -read-only to "
-                      "reset persistent AVD data with -wipe-data, or omit -wipe-data to launch a "
-                      "temporary -read-only session.";
-        return {.exit_code = 1};
-    }
-
     if (!android::base::System::IsUtf8CodePage()) {
         LOG(ERROR) << "Active system code page is not UTF-8. The Android Emulator requires "
                       "Windows 11 or later with UTF-8 code page manifest support; non-ASCII "

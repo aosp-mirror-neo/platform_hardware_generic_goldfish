@@ -61,7 +61,8 @@ struct PrelaunchInputs {
 
 // Runs pre-launch GPU selection, AVD/host compatibility checks, cross-process
 // AVD session locking, and writable AVD state preparation in strict order:
-// 1. Short-circuits deprecated `-check-snapshot-loadable` with exit code 0.
+// 1. Rejects mutually exclusive `-read-only` + `-wipe-data` (exit code 1) and
+//    short-circuits deprecated `-check-snapshot-loadable` (exit code 0).
 // 2. Rejects AVDs last run with an incompatible QEMU version when `-wipe-data`
 //    is not set, before selecting a GPU, running compatibility checks, or
 //    mutating AVD files.

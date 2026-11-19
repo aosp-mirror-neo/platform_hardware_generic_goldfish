@@ -527,5 +527,38 @@ TEST_F(PrelaunchTest, ReadOnlySessionAllowsConcurrentLocksAndSkipsWritingQemuVer
     EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
 }
 
+TEST_F(PrelaunchTest, RejectsReadOnlyCombinedWithWipeDataBeforeProbingLockingOrMutating) {
+    EXPECT_CALL(avd_, GetLastRunQemuVersion()).Times(0);
+    EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
+    EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
+
+    int gpu_selector_calls = 0;
+    AndroidOptions opts{};
+    opts.read_only = true;
+    opts.wipe_data = true;
+
+    PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = [&gpu_selector_calls](const Avd&, const AndroidOptions&,
+                                               const FeatureFlags&,
+                                               std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                -> ::goldfish::gpu::GpuSelection {
+            ++gpu_selector_calls;
+            return {};
+        },
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+    const auto& exit_res = std::get<PrelaunchExit>(result);
+    EXPECT_EQ(exit_res.exit_code, 1);
+    EXPECT_TRUE(exit_res.studio_fatal_message.empty());
+    EXPECT_EQ(gpu_selector_calls, 0);
+    EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
+    EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
+}
+
 }  // namespace
 }  // namespace android::goldfish

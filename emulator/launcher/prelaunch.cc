@@ -27,6 +27,13 @@
 namespace android::goldfish {
 
 PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
+    if (inputs.opts.read_only && inputs.opts.wipe_data) {
+        LOG(ERROR) << "-read-only and -wipe-data cannot be used together. Omit -read-only to "
+                      "reset persistent AVD data with -wipe-data, or omit -wipe-data to launch a "
+                      "temporary -read-only session.";
+        return PrelaunchExit{.exit_code = 1};
+    }
+
     if (inputs.opts.check_snapshot_loadable != nullptr) {
         LOG(WARNING) << "-check-snapshot-loadable is deprecated and ignored; use "
                         "-force-snapshot-load or SnapshotService gRPC instead.";
