@@ -15,6 +15,7 @@
 #include "audio/audio_service_impl.h"
 
 #include <grpcpp/grpcpp.h>
+#include <grpcpp/support/server_interceptor.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -336,12 +337,34 @@ class AudioServiceTest : public ::testing::Test {
 
     void RecreateService(AudioServiceImpl::Options opts) {
         ShutdownServer();
+        active_server_context_.store(nullptr, std::memory_order_release);
         service_ = std::make_unique<AudioServiceImpl>(std::move(opts));
         ServerBuilder builder;
         builder.RegisterService(service_.get());
+        std::vector<std::unique_ptr<::grpc::experimental::ServerInterceptorFactoryInterface>>
+                interceptors;
+        interceptors.push_back(
+                std::make_unique<ActiveServerContextTrackerFactory>(&active_server_context_));
+        builder.experimental().SetInterceptorCreators(std::move(interceptors));
         server_ = builder.BuildAndStart();
         ASSERT_NE(server_, nullptr);
         stub_ = AudioService::NewStub(server_->InProcessChannel(::grpc::ChannelArguments()));
+    }
+
+    bool WaitForActiveServerCancellation(absl::Duration timeout) const {
+        constexpr absl::Duration kPollInterval = absl::Milliseconds(1);
+        const absl::Time deadline = absl::Now() + timeout;
+        while (absl::Now() < deadline) {
+            const ::grpc::ServerContextBase* server_ctx =
+                    active_server_context_.load(std::memory_order_acquire);
+            if (server_ctx != nullptr && server_ctx->IsCancelled()) {
+                return true;
+            }
+            absl::SleepFor(kPollInterval);
+        }
+        const ::grpc::ServerContextBase* server_ctx =
+                active_server_context_.load(std::memory_order_acquire);
+        return server_ctx != nullptr && server_ctx->IsCancelled();
     }
 
     void ShutdownServer() {
@@ -379,6 +402,46 @@ class AudioServiceTest : public ::testing::Test {
     std::shared_ptr<AudioInputMux> mux_;
     VmLockedMux guest_mux_{&mux_};
 
+    class ActiveServerContextInterceptor final : public ::grpc::experimental::Interceptor {
+      public:
+        ActiveServerContextInterceptor(::grpc::experimental::ServerRpcInfo* info,
+                                       std::atomic<const ::grpc::ServerContextBase*>* slot)
+                : info_(info), slot_(slot) {}
+
+        void Intercept(::grpc::experimental::InterceptorBatchMethods* methods) override {
+            if (methods->QueryInterceptionHookPoint(
+                        ::grpc::experimental::InterceptionHookPoints::POST_RECV_INITIAL_METADATA)) {
+                slot_->store(info_->server_context(), std::memory_order_release);
+            }
+            if (methods->QueryInterceptionHookPoint(
+                        ::grpc::experimental::InterceptionHookPoints::PRE_SEND_STATUS)) {
+                slot_->store(nullptr, std::memory_order_release);
+            }
+            methods->Proceed();
+        }
+
+      private:
+        ::grpc::experimental::ServerRpcInfo* const info_;
+        std::atomic<const ::grpc::ServerContextBase*>* const slot_;
+    };
+
+    class ActiveServerContextTrackerFactory final
+            : public ::grpc::experimental::ServerInterceptorFactoryInterface {
+      public:
+        explicit ActiveServerContextTrackerFactory(
+                std::atomic<const ::grpc::ServerContextBase*>* slot)
+                : slot_(slot) {}
+
+        ::grpc::experimental::Interceptor* CreateServerInterceptor(
+                ::grpc::experimental::ServerRpcInfo* info) override {
+            return new ActiveServerContextInterceptor(info, slot_);
+        }
+
+      private:
+        std::atomic<const ::grpc::ServerContextBase*>* const slot_;
+    };
+
+    std::atomic<const ::grpc::ServerContextBase*> active_server_context_{nullptr};
     std::unique_ptr<AudioServiceImpl> service_;
     std::unique_ptr<Server> server_;
     std::unique_ptr<AudioService::Stub> stub_;
@@ -924,14 +987,18 @@ TEST_F(AudioServiceTest, InjectAudioClipCancellationAbortsEarlyAndRestoresHostMi
         AdvanceClock(duration);
         host_input_.AdvanceVirtualTime(duration);
         guest_mux_.OnTimerTick();
-        // Cancel the RPC during the first 20 ms pacing slice of a 100 ms clip.
+        // Cancel the RPC during the first 50 ms pacing slice of a 100 ms clip and wait for
+        // InProcessChannel's asynchronous cancellation op to reach ServerContext::IsCancelled()
+        // before returning from the simulated sleep slice.
         if (sleep_slice_count == 1) {
+            constexpr absl::Duration kCancelTimeout = absl::Seconds(5);
             client_context.TryCancel();
+            EXPECT_TRUE(WaitForActiveServerCancellation(kCancelTimeout));
         }
     };
     RecreateService(std::move(opts));
 
-    // 1600 frames at 16000 Hz = 100 ms (5 slices of 20 ms).
+    // 1600 frames at 16000 Hz = 100 ms (two 50 ms pacing slices plus drain grace if uncancelled).
     AudioChunk clip;
     clip.set_sample_rate_hz(16000);
     clip.set_channel_count(1);
