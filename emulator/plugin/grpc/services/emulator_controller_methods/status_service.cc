@@ -66,6 +66,7 @@ grpc::Status StatusServiceImpl::getStatus(EmulatorStatus* reply) {
     reply->set_heartbeat(guest_status_.GetHeartbeatCounter());
     reply->set_version(absl::StrCat(::goldfish::version::GetEmulatorVersion(), " (",
                                     ::goldfish::version::GetEmulatorFullVersion(), ")"));
+    reply->set_variant(EmulatorStatus::QEMU);
 
     auto cnf = getQemuConfig(avd_properties_.avd_api, avd_properties_.hw_config);
 

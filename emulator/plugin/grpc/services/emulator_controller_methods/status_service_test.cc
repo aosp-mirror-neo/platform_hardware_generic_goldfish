@@ -100,6 +100,7 @@ TEST_F(StatusServiceTest, GetStatusInitialState) {
     EXPECT_GT(reply.uptime(), 0);
     EXPECT_EQ(reply.version(), absl::StrCat(::goldfish::version::GetEmulatorVersion(), " (",
                                             ::goldfish::version::GetEmulatorFullVersion(), ")"));
+    EXPECT_EQ(reply.variant(), EmulatorStatus::QEMU);
 
     // Check guestconfig
     auto guest_config = reply.guestconfig();
