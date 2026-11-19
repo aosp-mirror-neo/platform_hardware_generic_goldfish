@@ -404,7 +404,7 @@ int avd_info_post_save(void* opaque) {
 }
 
 const VMStateInfo avd_info_vmstate_impl = {
-    .name = "virtio_snd_device_remaining",
+    .name = "avd_info_vmstate_impl",
     .get = avd_info_vmstate_impl_get,
     .put = avd_info_vmstate_impl_put,
 };
