@@ -17,6 +17,8 @@ cc_library(
     name = "image_writer_test_utils",
     testonly = True,
     hdrs = ["image_writer_test_utils.h"],
+    includes = ["."],
+    visibility = ["//emulator/plugin:__subpackages__"],
     deps = [
         "@abseil-cpp//absl/time",
     ],

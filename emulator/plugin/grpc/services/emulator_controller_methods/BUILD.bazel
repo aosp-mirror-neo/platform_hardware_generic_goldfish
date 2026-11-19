@@ -126,10 +126,13 @@ cc_test(
 
 cc_binary_with_manifest(
     name = "display_service_perf",
+    testonly = True,
     srcs = ["display_service_perf.cc"],
     tags = ["benchmark"],
     deps = [
         "//emulator/libs/display_pipeline:cpu_pipeline",
+        "//emulator/plugin/display:image_writer_test_utils",
+        "//emulator/plugin/display:write_png",
         "@aemu//protos/services/emulator-controller:emulator_controller_cc_grpc",
         "@google_benchmark//:benchmark",
     ],
