@@ -481,7 +481,7 @@ bool MatchesGpuInfo(const HostGpuInfo& host_gpu,
 }
 
 bool MatchesHwConfig(const std::optional<HostInfo>& host_info,
-                     std::span<const HostGpuInfo> host_gpus,
+                     const std::optional<HostGpuInfo>& host_gpu,
                      const emulator_features::EmulatorHostHWConfig& config) {
     if (config.has_hostinfo()) {
         if (!host_info.has_value() || !MatchesHostInfo(*host_info, config.hostinfo())) {
@@ -490,18 +490,16 @@ bool MatchesHwConfig(const std::optional<HostInfo>& host_info,
     }
     return std::ranges::all_of(
             config.hostgpuinfo(), [&](const emulator_features::EmulatorGpuInfo& pattern_gpu) {
-                return std::ranges::any_of(host_gpus, [&](const HostGpuInfo& host_gpu) {
-                    return MatchesGpuInfo(host_gpu, pattern_gpu);
-                });
+                return host_gpu.has_value() && MatchesGpuInfo(*host_gpu, pattern_gpu);
             });
 }
 
 bool MatchFeaturePattern(const std::optional<HostInfo>& host_info,
-                         std::span<const HostGpuInfo> host_gpus,
+                         const std::optional<HostGpuInfo>& host_gpu,
                          const emulator_features::EmulatorFeaturePattern& pattern) {
     return std::ranges::any_of(pattern.hwconfig(),
                                [&](const emulator_features::EmulatorHostHWConfig& config) {
-                                   return MatchesHwConfig(host_info, host_gpus, config);
+                                   return MatchesHwConfig(host_info, host_gpu, config);
                                });
 }
 
@@ -793,7 +791,7 @@ void FeatureFlags::ApplyFeaturePatterns() {
             emulator_version_.empty() ? android::base::Version::invalid()
                                       : android::base::Version(emulator_version_);
     for (const auto& pattern : patterns_->pattern()) {
-        if (!MatchFeaturePattern(host_info_, host_gpus_, pattern)) {
+        if (!MatchFeaturePattern(host_info_, host_gpu_, pattern)) {
             continue;
         }
         for (const auto& action : pattern.featureaction()) {
@@ -813,8 +811,8 @@ void FeatureFlags::ApplyHostFeaturePatterns(const HostInfo& host_info) {
     ApplyFeaturePatterns();
 }
 
-void FeatureFlags::ApplyGpuFeaturePatterns(std::span<const HostGpuInfo> gpus) {
-    host_gpus_.assign(gpus.begin(), gpus.end());
+void FeatureFlags::ApplyGpuFeaturePatterns(const HostGpuInfo& gpu) {
+    host_gpu_ = gpu;
     ApplyFeaturePatterns();
 }
 

@@ -45,6 +45,7 @@
 #include "emulator/launcher/gpu_info.h"
 #include "emulator/launcher/gpu_selection.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/file_atomic.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
@@ -94,7 +95,8 @@ class PrelaunchTest : public ::testing::Test {
 
     static GpuSelectorFn FakeLavapipeGpuSelector(bool* called_out = nullptr) {
         return [called_out](const Avd&, const AndroidOptions&, const FeatureFlags&,
-                            std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                            std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
+                            std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
                        -> ::goldfish::gpu::GpuSelection {
             if (called_out != nullptr) {
                 *called_out = true;
@@ -439,7 +441,8 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
             .feature_flags = flags,
             .reporter = reporter_,
             .select_gpu_fn = [&c](const Avd&, const AndroidOptions&, const FeatureFlags&,
-                                  std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                                  std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
+                                  std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
                     -> ::goldfish::gpu::GpuSelection {
                 return {
                     .chosen_gpu_mode = std::string(c.renderer),
@@ -468,9 +471,10 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityC
         .opts = opts,
         .feature_flags = feature_flags_,
         .reporter = reporter_,
-        .select_gpu_fn = [&observed_guest_angle](const Avd&, const AndroidOptions&,
-                                                 const FeatureFlags& ff,
-                                                 std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+        .select_gpu_fn = [&observed_guest_angle](
+                                 const Avd&, const AndroidOptions&, const FeatureFlags& ff,
+                                 std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
+                                 std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
                 -> ::goldfish::gpu::GpuSelection {
             observed_guest_angle = ff.IsEnabled(S::GUEST_ANGLE);
             // Host renderer without active_host_gpu fails CheckHardwareGpu unless GUEST_ANGLE is
@@ -544,7 +548,8 @@ TEST_F(PrelaunchTest, RejectsReadOnlyCombinedWithWipeDataBeforeProbingLockingOrM
         .reporter = reporter_,
         .select_gpu_fn = [&gpu_selector_calls](const Avd&, const AndroidOptions&,
                                                const FeatureFlags&,
-                                               std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)
+                                               std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
+                                               std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
                 -> ::goldfish::gpu::GpuSelection {
             ++gpu_selector_calls;
             return {};
@@ -558,6 +563,143 @@ TEST_F(PrelaunchTest, RejectsReadOnlyCombinedWithWipeDataBeforeProbingLockingOrM
     EXPECT_EQ(gpu_selector_calls, 0);
     EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
     EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
+}
+
+TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillRepeatedly(Return(absl::OkStatus()));
+
+    constexpr std::string_view kGpuPatternsProto = R"pb(
+        pattern {
+          hwconfig { hostgpuinfo { make: "0x8086" device_id: "0x0412" } }
+          hwconfig { hostgpuinfo { make: "1414" device_id: "008c" } }
+          featureaction { feature: ForceSwiftshader enable: true }
+        })pb";
+    const std::filesystem::path patterns_file = temp_dir_.path / "gpu_patterns.protobuf";
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(patterns_file, kGpuPatternsProto));
+
+    const auto make_gpu = [](uint32_t vendor_id, uint32_t device_id, VkPhysicalDeviceType type,
+                             const char* name, uint32_t api_version, uint32_t driver_version,
+                             uint64_t device_local_bytes, bool has_graphics_queue) {
+        ::goldfish::gpu::VulkanGpuDeviceInfo gpu{};
+        gpu.properties.vendorID = vendor_id;
+        gpu.properties.deviceID = device_id;
+        gpu.properties.deviceType = type;
+        gpu.properties.apiVersion = api_version;
+        gpu.properties.driverVersion = driver_version;
+        gpu.properties.limits.maxMemoryAllocationCount = 8192U;
+        std::strncpy(gpu.properties.deviceName, name, sizeof(gpu.properties.deviceName) - 1);
+        gpu.device_local_memory_bytes = device_local_bytes;
+        gpu.has_graphics_queue_family = has_graphics_queue;
+        gpu.has_external_memory = true;
+        gpu.has_swapchain = true;
+        gpu.has_sampler_ycbcr_conversion = true;
+        return gpu;
+    };
+
+    const ::goldfish::gpu::VulkanGpuDeviceInfo basic_render =
+            make_gpu(0x1414U, 0x008cU, VK_PHYSICAL_DEVICE_TYPE_CPU,
+                     "Microsoft Direct3D12 (Microsoft Basic Render Driver)",
+                     VK_MAKE_API_VERSION(0, 1, 2, 0), 1U, 0ULL, true);
+    const ::goldfish::gpu::VulkanGpuDeviceInfo nvidia_gpu = make_gpu(
+            0x10deU, 0x2900U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "NVIDIA RTX Spark",
+            VK_MAKE_API_VERSION(0, 1, 3, 280), (560U << 22) | (94U << 14), (16_GiB).Bytes(), true);
+
+    sys_.SetOsType(android::base::OsType::kWindows);
+    char gpu_mode[] = "host";
+    AndroidOptions opts{.gpu = gpu_mode};
+    opts.read_only = true;
+
+    // 1. Unselected fallback adapters (Windows Microsoft Basic Render Driver, 1414:008c)
+    // enumerated alongside a preferred discrete GPU must not trigger ForceSwiftshader.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags dual_flags,
+                             FeatureFlags::Create({.default_patterns_path = patterns_file}));
+        dual_flags.SetEnabledOverride(S::GUEST_ANGLE, true);
+
+        PrelaunchResult dual_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = dual_flags,
+            .reporter = reporter_,
+            .host_gpus = {basic_render, nvidia_gpu},
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(dual_result));
+        const auto& dual_session = std::get<PrelaunchSession>(dual_result);
+        EXPECT_FALSE(dual_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+        EXPECT_EQ(dual_session.gpu_selection.chosen_gpu_mode, "host");
+        EXPECT_EQ(dual_session.gpu_selection.emu_renderer, "host");
+        ASSERT_TRUE(dual_session.gpu_selection.selected_gpu.has_value());
+        EXPECT_EQ(dual_session.gpu_selection.selected_gpu->DeviceName(), "NVIDIA RTX Spark");
+    }
+
+    // 2. Explicitly selecting the 1414:008c adapter via ANDROID_EMU_VK_SELECT_GPU applies its
+    // matching ForceSwiftshader pattern before SelectGpu runs, unless ForceGpuHost is enabled.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags forced_adapter_flags,
+                             FeatureFlags::Create({.default_patterns_path = patterns_file}));
+        forced_adapter_flags.SetEnabledOverride(S::GUEST_ANGLE, true);
+        sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "0");
+
+        PrelaunchResult forced_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = forced_adapter_flags,
+            .reporter = reporter_,
+            .host_gpus = {basic_render, nvidia_gpu},
+        });
+
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(forced_result));
+        const auto& forced_session = std::get<PrelaunchSession>(forced_result);
+        EXPECT_TRUE(forced_adapter_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+        EXPECT_EQ(forced_session.gpu_selection.chosen_gpu_mode, "lavapipe");
+        EXPECT_EQ(forced_session.gpu_selection.emu_renderer, "lavapipe");
+
+        forced_adapter_flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
+        PrelaunchResult forced_host_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = forced_adapter_flags,
+            .reporter = reporter_,
+            .host_gpus = {basic_render, nvidia_gpu},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(forced_host_result));
+        EXPECT_EQ(std::get<PrelaunchSession>(forced_host_result).gpu_selection.emu_renderer,
+                  "host");
+        sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "");
+    }
+
+    // 3. Compute-only or empty device lists do not match GPU-constrained patterns.
+    {
+        const ::goldfish::gpu::VulkanGpuDeviceInfo compute_only_basic_render = make_gpu(
+                0x1414U, 0x008cU, VK_PHYSICAL_DEVICE_TYPE_CPU, "Microsoft Basic Render Driver",
+                VK_MAKE_API_VERSION(0, 1, 2, 0), 1U, 0ULL, /*has_graphics_queue=*/false);
+        ASSERT_OK_AND_ASSIGN(FeatureFlags compute_only_flags,
+                             FeatureFlags::Create({.default_patterns_path = patterns_file}));
+        AndroidOptions auto_opts{};
+        auto_opts.read_only = true;
+
+        PrelaunchResult compute_only_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = auto_opts,
+            .feature_flags = compute_only_flags,
+            .reporter = reporter_,
+            .host_gpus = {compute_only_basic_render},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(compute_only_result));
+        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+
+        PrelaunchResult empty_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = auto_opts,
+            .feature_flags = compute_only_flags,
+            .reporter = reporter_,
+            .host_gpus = {},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(empty_result));
+        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+    }
 }
 
 }  // namespace

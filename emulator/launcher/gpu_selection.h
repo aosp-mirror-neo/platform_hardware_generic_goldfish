@@ -76,8 +76,6 @@ struct GpuSelection {
 // Converts probed Vulkan device properties into the HostGpuInfo representation
 // matched by server feature flag patterns.
 ::android::goldfish::HostGpuInfo ToHostGpuInfo(const VulkanGpuDeviceInfo& gpu);
-std::vector<::android::goldfish::HostGpuInfo> ToHostGpuInfos(
-        std::span<const VulkanGpuDeviceInfo> gpus);
 
 HostVulkanDriverEvalOptions MakeHostVulkanDriverEvalOptions(
         const AndroidOptions& opts, const ::android::goldfish::FeatureFlags& feature_flags);
@@ -100,10 +98,12 @@ inline constexpr bool DefaultIsAppleSilicon() noexcept {
 std::optional<VulkanGpuDeviceInfo> SelectVulkanGpuDevice(
         std::span<const VulkanGpuDeviceInfo> devices);
 
-// Selects the emulator GPU mode and Vulkan ICD from already-probed `host_gpus`.
+// Selects the emulator GPU mode and Vulkan ICD from already-probed `host_gpus`
+// and a pre-selected `probed_host_gpu` from `SelectVulkanGpuDevice(host_gpus)`.
 GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions& opts,
                        const ::android::goldfish::FeatureFlags& feature_flags,
-                       std::vector<VulkanGpuDeviceInfo> host_gpus);
+                       std::vector<VulkanGpuDeviceInfo> host_gpus,
+                       std::optional<VulkanGpuDeviceInfo> probed_host_gpu);
 
 // Applies the Vulkan memory feature flag workarounds, unless the user overrode the flags:
 // the vendor-specific ones for the selected physical host GPU when running in host rendering

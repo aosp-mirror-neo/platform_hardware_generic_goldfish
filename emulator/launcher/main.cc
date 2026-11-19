@@ -650,7 +650,6 @@ MainResult RunMain(int argc, char** argv) {
     const fs::path vulkan_libdir = emulator_paths->lib64_directory / "vulkan";
     std::vector<goldfish::gpu::VulkanGpuDeviceInfo> host_gpus =
             goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, goldfish::gpu::GetHostVulkanIcd());
-    feature_flags->ApplyGpuFeaturePatterns(goldfish::gpu::ToHostGpuInfos(host_gpus));
     android::goldfish::PrelaunchResult prelaunch = android::goldfish::PreparePrelaunchSession({
         .avd = **avd,
         .opts = opts,
