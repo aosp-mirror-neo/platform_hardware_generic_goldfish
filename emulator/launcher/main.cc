@@ -435,7 +435,7 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    const auto session_id = ::goldfish::metrics::Uuid::Generate();
     auto metrics_writer_config = GetMetricsWriterConfig(opts, user_paths->user_directory);
     const auto crash_consent = metrics_writer_config.user_upload_consent
                                        ? android::crashreport::Consent::ALWAYS
@@ -443,7 +443,7 @@ MainResult RunMain(int argc, char** argv) {
     if (auto status = android::crashreport::CrashSystem::Get().Initialize({
             .handler_path = emulator_paths->crashpad_handler_binary,
             .process_type = android::crashreport::ProcessType::kLauncher,
-            .session_id = reporter->session_id(),
+            .session_id = session_id.ToString(),
             .upload_consent = crash_consent,
         });
         !status.ok()) {
@@ -455,7 +455,11 @@ MainResult RunMain(int argc, char** argv) {
     options.call_previous_handler = true;
     absl::InstallFailureSignalHandler(options);
 
+    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter and
+    // PlaystoreMetricsWriter register repeating timers on `event_loop` and
+    // cancel them when `reporter` is destroyed (including on early returns).
     auto event_loop = goldfish::async::LibuvEventLoop::Create("LauncherLoop");
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
 
     std::vector<std::string> crashed_metrics_sessions;
     if (metrics_writer_config.type == goldfish::metrics::MetricsWriterType::kStudio) {

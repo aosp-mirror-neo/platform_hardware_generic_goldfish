@@ -1108,6 +1108,32 @@ cc_binary_with_manifest(
     deps = [":emulator_main"],
 )
 
+cc_binary_with_manifest(
+    name = "emulator_launcher_test_bin",
+    testonly = True,
+    linkopts = select({
+        "@platforms//os:macos": ["-undefined error"],
+        "//conditions:default": [],
+    }),
+    deps = [":emulator_main"],
+)
+
+py_test(
+    name = "emulator_cli_e2e_test",
+    size = "small",
+    srcs = ["emulator_cli_e2e_test.py"],
+    args = [
+        "--emulator_binary",
+        "$(rlocationpath :emulator_launcher_test_bin)",
+    ],
+    data = [
+        ":emulator_launcher_test_bin",
+    ],
+    deps = [
+        "@rules_python//python/runfiles",
+    ],
+)
+
 create_launch_emulator_test(
     name = "can_launch_kernel_with_minigbm",
     params = [
