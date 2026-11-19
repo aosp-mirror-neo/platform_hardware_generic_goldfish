@@ -129,6 +129,12 @@ R"(                           Welcome to goldfish
 }
 // clang-format on
 
+void ShowVersion() {
+    std::cout << absl::StrFormat("Android emulator version %s (build_id %s)\n",
+                                 goldfish::version::GetEmulatorVersion(),
+                                 goldfish::version::GetEmulatorBuildId());
+}
+
 void WarnAboutNoMetricsConsentInput() {
     printf("##############################################################################\n");
     printf("##                        WARNING - ACTION REQUIRED                         ##\n");
@@ -342,6 +348,18 @@ MainResult RunMain(int argc, char** argv) {
     const std::string unparsed_option_error =
             argc > 1 ? android_describe_unparsed_option(argv[1]) : std::string();
 
+    configureLogging(opts);
+    android_log_parse_warnings();
+
+    if (opts.version) {
+        if (!unparsed_option_error.empty()) {
+            LOG(ERROR) << unparsed_option_error;
+            return {.exit_code = 1};
+        }
+        ShowVersion();
+        return {.exit_code = 0};
+    }
+
 #ifdef _WIN32
     if (!opts.no_boot_anim && !opts.boot_anim) {
         opts.no_boot_anim = 1;
@@ -353,9 +371,6 @@ MainResult RunMain(int argc, char** argv) {
     if (opts.boot_anim) {
         opts.no_boot_anim = 0;
     }
-
-    configureLogging(opts);
-    android_log_parse_warnings();
 
     if (auto status = android::base::RaiseFileDescriptorLimit(); !status.ok()) {
         LOG(WARNING) << status;

@@ -23,6 +23,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,9 @@ ASCII_SUBDIR = "e2e_workdir"
 WINDOWS_UTF8_MANIFEST_MIN_BUILD = 18362
 WINDOWS_CP_UTF8 = 65001
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
+VERSION_OUTPUT_RE = re.compile(
+    r"\AAndroid emulator version \S+ \(build_id \S+\)\r?\n\Z"
+)
 
 
 def _supports_utf8_process_paths() -> bool:
@@ -209,6 +213,50 @@ class EmulatorCliE2eTest(unittest.TestCase):
             msg=(
                 f"Running '{invocation}' hit a fatal CHECK failure.\n"
                 f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            ),
+        )
+
+    def test_version_exits_zero_and_prints_version(self) -> None:
+        result, _ = self._run_emulator(["-version"], studio_metrics_opted_in=True)
+        self._assert_no_fatal_or_abort(result, "emulator -version")
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=(
+                f"'emulator -version' exited with {result.returncode} (expected 0).\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            ),
+        )
+        self.assertRegex(result.stdout, VERSION_OUTPUT_RE)
+        self.assertEqual(result.stderr, "")
+
+    def test_version_works_without_existing_avd_or_launcher_dirs(self) -> None:
+        result, _ = self._run_emulator(["-version"], create_layout=False)
+        self._assert_no_fatal_or_abort(result, "emulator -version (no dirs)")
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=(
+                f"'emulator -version' without existing dirs exited with "
+                f"{result.returncode} (expected 0).\nstdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
+            ),
+        )
+        self.assertRegex(result.stdout, VERSION_OUTPUT_RE)
+        self.assertEqual(result.stderr, "")
+
+    def test_version_rejects_unparsed_option(self) -> None:
+        result, _ = self._run_emulator(
+            ["-version", "-not-a-real-emulator-flag"], create_layout=False
+        )
+        self._assert_no_fatal_or_abort(result, "emulator -version -invalid")
+        self.assertEqual(
+            result.returncode,
+            1,
+            msg=(
+                f"'emulator -version -not-a-real-emulator-flag' exited with "
+                f"{result.returncode} (expected 1).\nstdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
             ),
         )
 
