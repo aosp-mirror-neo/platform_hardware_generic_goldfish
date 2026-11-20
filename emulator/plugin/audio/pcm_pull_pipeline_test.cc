@@ -834,6 +834,70 @@ TEST(PcmPullPipelineTest, DownmixesStereoAndAsymmetricMultiChannelAcrossOddFrame
     }
 }
 
+TEST(PcmPullPipelineTest, DecodesS32BoundaryAndTieBreakSamplesBitExactAcrossOddFrames) {
+    // 19 source samples + 2 underrun silence frames = 21 odd frames (exercises 8-wide SIMD + tail).
+    constexpr std::array<int32_t, 19> kSamples = {
+        std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int32_t>::min() + 1,
+        -1073741824,
+        -0x40000180,
+        -0x40000080,
+        -65536,
+        -1,
+        0,
+        1,
+        65536,
+        0x40000080,
+        0x40000180,
+        1073741824,
+        std::numeric_limits<int32_t>::max() - 128,
+        std::numeric_limits<int32_t>::max() - 1,
+        std::numeric_limits<int32_t>::max(),
+        0x12345678,
+        -0x12345678,
+        0x7FFFFF80,
+    };
+    constexpr size_t kTotalFrames = 21;
+
+    PcmPullPipeline mono_s32_pipeline(
+            AudioStreamConfig{.sample_rate_hz = 48000, .channels = 1, .format = SampleFormat::kS32},
+            GuestAudioConfig{
+                .sample_rate_hz = 48000, .channels = 1, .format = GuestPcmFormat::kS16});
+
+    std::vector<float> mix(kTotalFrames, 0.0F);
+    mono_s32_pipeline.MixInto(
+            kTotalFrames, mix.data(),
+            [&kSamples](void* dst, size_t max_frames) -> size_t {
+                EXPECT_EQ(max_frames, size_t{kTotalFrames});
+                std::memcpy(dst, kSamples.data(), kSamples.size() * sizeof(int32_t));
+                return kSamples.size();
+            },
+            /*input_muted=*/false, /*input_gain=*/1.0F);
+
+    for (size_t i = 0; i < kSamples.size(); ++i) {
+        const float expected =
+                static_cast<float>(static_cast<double>(kSamples[i]) * (1.0 / 2147483648.0));
+        EXPECT_EQ(std::bit_cast<uint32_t>(mix[i]), std::bit_cast<uint32_t>(expected))
+                << "at sample " << i << " (" << kSamples[i] << ")";
+    }
+    EXPECT_FLOAT_EQ(mix[19], 0.0F);
+    EXPECT_FLOAT_EQ(mix[20], 0.0F);
+
+    // End-to-end Pull() with S32 extremes clamps INT32_MIN -> -32768 and INT32_MAX -> 32767.
+    std::array<int16_t, 2> s16_extremes{};
+    mono_s32_pipeline.Pull(s16_extremes.size(), s16_extremes.data(),
+                           [](void* dst, size_t /*max_frames*/) -> size_t {
+                               const int32_t extremes[2] = {
+                                   std::numeric_limits<int32_t>::min(),
+                                   std::numeric_limits<int32_t>::max(),
+                               };
+                               std::memcpy(dst, extremes, sizeof(extremes));
+                               return 2;
+                           });
+    EXPECT_EQ(s16_extremes[0], -32768);
+    EXPECT_EQ(s16_extremes[1], 32767);
+}
+
 TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAllFormatsAndEndians) {
     const std::vector<float> samples = {
         -2.5F,

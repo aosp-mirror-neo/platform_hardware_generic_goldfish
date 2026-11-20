@@ -173,6 +173,16 @@ void BmMixIntoStereoS32ToStereo(benchmark::State& state) {
                                          .format = GuestPcmFormat::kS16});
 }
 
+void BmMixIntoMonoS32ToMono(benchmark::State& state) {
+    RunMixIntoBenchmark(state,
+                        AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
+                                          .channels = kMonoChannels,
+                                          .format = SampleFormat::kS32},
+                        GuestAudioConfig{.sample_rate_hz = kSampleRate48Khz,
+                                         .channels = kMonoChannels,
+                                         .format = GuestPcmFormat::kS16});
+}
+
 void BmMixIntoResample44k1To48kStereo(benchmark::State& state) {
     RunMixIntoBenchmark(state,
                         AudioStreamConfig{.sample_rate_hz = kSampleRate44k1Hz,
@@ -183,14 +193,10 @@ void BmMixIntoResample44k1To48kStereo(benchmark::State& state) {
                                          .format = GuestPcmFormat::kS16});
 }
 
-void BmPullMonoS16ToStereoS16(benchmark::State& state) {
+void RunPullBenchmark(benchmark::State& state, AudioStreamConfig src_config,
+                      GuestAudioConfig dst_config) {
     const size_t frames = static_cast<size_t>(state.range(0));
-    EncodedSourceRingFixture fixture(AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
-                                                       .channels = kMonoChannels,
-                                                       .format = SampleFormat::kS16},
-                                     GuestAudioConfig{.sample_rate_hz = kSampleRate48Khz,
-                                                      .channels = kStereoChannels,
-                                                      .format = GuestPcmFormat::kS16});
+    EncodedSourceRingFixture fixture(src_config, dst_config);
     const PcmPullPipeline::PullSourceFn pull_source = fixture.MakePullSourceFn();
     std::vector<uint8_t> dst_pcm(frames * fixture.Pipeline().target_bytes_per_frame());
 
@@ -201,8 +207,28 @@ void BmPullMonoS16ToStereoS16(benchmark::State& state) {
         benchmark::ClobberMemory();
     }
     state.SetItemsProcessed(state.iterations() *
-                            static_cast<int64_t>(frames * size_t{kStereoChannels}));
+                            static_cast<int64_t>(frames * size_t{dst_config.channels}));
     state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(dst_pcm.size()));
+}
+
+void BmPullMonoS16ToStereoS16(benchmark::State& state) {
+    RunPullBenchmark(state,
+                     AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
+                                       .channels = kMonoChannels,
+                                       .format = SampleFormat::kS16},
+                     GuestAudioConfig{.sample_rate_hz = kSampleRate48Khz,
+                                      .channels = kStereoChannels,
+                                      .format = GuestPcmFormat::kS16});
+}
+
+void BmPullStereoS32ToStereoS16(benchmark::State& state) {
+    RunPullBenchmark(state,
+                     AudioStreamConfig{.sample_rate_hz = kSampleRate48Khz,
+                                       .channels = kStereoChannels,
+                                       .format = SampleFormat::kS32},
+                     GuestAudioConfig{.sample_rate_hz = kSampleRate48Khz,
+                                      .channels = kStereoChannels,
+                                      .format = GuestPcmFormat::kS16});
 }
 
 BENCHMARK(BmMixIntoMonoS16ToStereo)->Arg(kTenMsFramesAt48Khz);
@@ -210,8 +236,10 @@ BENCHMARK(BmMixIntoStereoS16ToStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoMonoS16ToMono)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoStereoS16ToMono)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoStereoS32ToStereo)->Arg(kTenMsFramesAt48Khz);
+BENCHMARK(BmMixIntoMonoS32ToMono)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmMixIntoResample44k1To48kStereo)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmPullMonoS16ToStereoS16)->Arg(kTenMsFramesAt48Khz);
+BENCHMARK(BmPullStereoS32ToStereoS16)->Arg(kTenMsFramesAt48Khz);
 
 }  // namespace
 }  // namespace goldfish::audio

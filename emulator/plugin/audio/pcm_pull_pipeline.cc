@@ -52,7 +52,7 @@ void DecodeInterleavedToFloat(SampleFormat format, const uint8_t* src, size_t sa
         for (size_t i = 0; i < sample_count; ++i) {
             int32_t s = 0;
             std::memcpy(&s, src + i * sizeof(int32_t), sizeof(int32_t));
-            dst[i] = static_cast<float>(static_cast<double>(s) * (1.0 / 2147483648.0));
+            dst[i] = static_cast<float>(s) * (1.0F / 2147483648.0F);
         }
         return;
     case SampleFormat::kF32:
