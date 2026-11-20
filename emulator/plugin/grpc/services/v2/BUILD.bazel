@@ -15,6 +15,7 @@
 load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -95,6 +96,31 @@ cc_test(
         "@abseil-cpp//absl/time",
         "@aemu//protos/services_v2:audio_service_cc_grpc",
         "@googletest//:gtest",
+        "@grpc//:grpc++",
+    ],
+)
+
+cc_binary_with_manifest(
+    name = "audio_service_perf",
+    testonly = True,
+    srcs = ["audio/audio_service_perf.cc"],
+    includes = ["."],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    tags = ["benchmark"],
+    deps = [
+        ":audio_service",
+        "//emulator/libs/grpc_utils:async",
+        "//emulator/libs/system:steady_clock",
+        "//emulator/libs/system:test-headers",
+        "//emulator/plugin/audio:qemu_audio_capture",
+        "//emulator/plugin/audio:test_bql",
+        "//emulator/plugin/audio:test_qemu_audio_stub",
+        "@abseil-cpp//absl/time",
+        "@aemu//protos/services_v2:audio_service_cc_grpc",
+        "@google_benchmark//:benchmark",
         "@grpc//:grpc++",
     ],
 )
@@ -746,6 +772,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":audio_service",
+        ":audio_service_perf",
         ":audio_service_test",
         ":battery_service",
         ":battery_service_test",
