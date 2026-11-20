@@ -111,16 +111,35 @@ cc_test(
         "//emulator/plugin/avd:fake_avd_universe",
         "//emulator/plugin/display:test-display",
         "//emulator/plugin/grpc/keyboard:test_qemu_input_stub",
+        "//emulator/plugin/grpc/services/v2:grpc_v2_service_test",
         "//emulator/plugin/legacy/goldfish_gpu",
         "//emulator/plugin/legacy/goldfish_gpu/testing:mock_gfxstream",
         "//emulator/plugin/vminterface:test_vminterface",
         "//emulator/plugin/vminterface:vm_lock",
         "//emulator/plugin/vminterface:vminterface-test",
         "//emulator/tools:aemu_version",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/synchronization",
         "@glib//glib",
         "@glib//gmodule",
+    ],
+)
+
+cc_binary_with_manifest(
+    name = "audio_stream_writer_perf",
+    testonly = True,
+    srcs = ["audio_stream_writer_perf.cc"],
+    tags = ["benchmark"],
+    deps = [
+        ":emulator_controller_methods",
+        "//emulator/libs/grpc_utils:async",
+        "//emulator/plugin/audio:qemu_audio_capture",
+        "//emulator/plugin/audio:test_bql",
+        "//emulator/plugin/audio:test_qemu_audio_stub",
+        "@aemu//protos/services/emulator-controller:emulator_controller_cc_grpc",
+        "@google_benchmark//:benchmark",
+        "@grpc//:grpc++",
     ],
 )
 
@@ -138,6 +157,7 @@ cc_binary_with_manifest(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":audio_stream_writer_perf",
         ":emulator_controller_methods",
         ":emulator_controller_methods_test",
         ":display_service_perf",
