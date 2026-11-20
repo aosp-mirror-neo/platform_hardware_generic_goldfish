@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -40,16 +41,36 @@ struct ExitOutcome {
     absl::Status status;
 };
 
+struct LaunchOptions {
+    std::filesystem::path device_hub_binary;
+    int serial_number = 0;
+    // Exact directory containing QEMU's `pid_<PID>.ini` discovery file
+    // (`UserPaths::discovery_directory`). When non-empty, exported as
+    // `ANDROID_EMULATOR_DISCOVERY_DIR` so Android Device Hub discovers this
+    // emulator even when the launcher sets that variable to a parent directory
+    // for `netsimd` on Linux (b/454403989).
+    std::filesystem::path discovery_directory;
+    // Emulator library directories (such as `lib` and `lib64`) to remove from
+    // the inherited dynamic-linker search path (`LD_LIBRARY_PATH`,
+    // `DYLD_LIBRARY_PATH`, or `PATH` on Windows) so Electron loads its own
+    // bundled graphics libraries rather than the emulator's copies added via
+    // `System::AddLibrarySearchDir()`.
+    std::vector<std::filesystem::path> excluded_library_dirs;
+    // When true, inherit launcher stdio so Device Hub startup diagnostics are
+    // visible under `-verbose`.
+    bool verbose = false;
+};
+
 // Builds the subprocess configuration for launching Android Device Hub in
 // standalone windowed emulator mode.
 absl::StatusOr<::goldfish::async::LaunchConfig> BuildWindowedLaunchConfig(
-        const std::filesystem::path& device_hub_binary, int serial_number);
+        const LaunchOptions& options);
 
 // Builds the subprocess configuration for launching Android Device Hub as the
 // hidden Extended Controls helper for an embedded Android Studio emulator
 // (`-qt-hide-window`).
 absl::StatusOr<::goldfish::async::LaunchConfig> BuildEmbeddedLaunchConfig(
-        const std::filesystem::path& device_hub_binary, int serial_number);
+        const LaunchOptions& options);
 
 // Classifies and logs Android Device Hub process termination for a standalone
 // windowed session.

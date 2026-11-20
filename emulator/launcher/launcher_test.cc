@@ -41,6 +41,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+#include "android/base/system.h"
+#include "android/base/testing/test_system.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
@@ -555,9 +557,18 @@ TEST_F(LauncherTest, LaunchesDeviceHubWhenWindowIsEnabledAndStopsEmulatorOnWindo
                            testing::Field(&::goldfish::async::LaunchConfig::args,
                                           testing::ElementsAre("--emulator", "--protocol", "v1",
                                                                "--emulator-serial-port", "5554")),
-                           testing::Field(&::goldfish::async::LaunchConfig::environment,
-                                          testing::Contains(
-                                                  testing::Pair("AEMU_EXTENDED_CONTROLS", "1")))),
+                           testing::Field(&::goldfish::async::LaunchConfig::inherit_environment,
+                                          true),
+                           testing::Field(&::goldfish::async::LaunchConfig::stdio_mode,
+                                          ::goldfish::async::LaunchConfig::StdioMode::kNone),
+                           testing::Field(
+                                   &::goldfish::async::LaunchConfig::environment,
+                                   testing::AllOf(
+                                           testing::Contains(
+                                                   testing::Pair("AEMU_EXTENDED_CONTROLS", "1")),
+                                           testing::Contains(testing::Pair(
+                                                   "ANDROID_EMULATOR_DISCOVERY_DIR",
+                                                   user_paths.discovery_directory.string()))))),
                    _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
@@ -665,13 +676,21 @@ TEST_F(LauncherTest,
                            testing::Field(&::goldfish::async::LaunchConfig::exe_path,
                                           emulator_paths.android_device_hub_binary),
                            testing::Field(&::goldfish::async::LaunchConfig::args,
-                                          testing::ElementsAre("--emulator-serial-port", "5554",
-                                                               "--config",
-                                                               "android-studio-embedded",
-                                                               "--protocol", "v1")),
-                           testing::Field(&::goldfish::async::LaunchConfig::environment,
-                                          testing::Contains(
-                                                  testing::Pair("AEMU_EXTENDED_CONTROLS", "1")))),
+                                          testing::ElementsAre(
+                                                  "--emulator-serial-port", "5554", "--config",
+                                                  "android-studio-embedded", "--protocol", "v1")),
+                           testing::Field(&::goldfish::async::LaunchConfig::inherit_environment,
+                                          true),
+                           testing::Field(&::goldfish::async::LaunchConfig::stdio_mode,
+                                          ::goldfish::async::LaunchConfig::StdioMode::kNone),
+                           testing::Field(
+                                   &::goldfish::async::LaunchConfig::environment,
+                                   testing::AllOf(
+                                           testing::Contains(
+                                                   testing::Pair("AEMU_EXTENDED_CONTROLS", "1")),
+                                           testing::Contains(testing::Pair(
+                                                   "ANDROID_EMULATOR_DISCOVERY_DIR",
+                                                   user_paths.discovery_directory.string()))))),
                    _))
             .WillOnce([&](const ::goldfish::async::LaunchConfig&,
                           ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
@@ -711,6 +730,98 @@ TEST_F(LauncherTest,
     EXPECT_EQ(RunLauncher(std::move(avd)), 0);
     trigger.join();
     log.StopCapturingLogs();
+}
+
+TEST_F(LauncherTest, VerboseWindowedDeviceHubInheritsStdioAndStripsEmulatorLibraryDirs) {
+    const fs::path fake_home = temp_dir / "home";
+    fs::create_directories(fake_home);
+    android::base::TestSystem sys("", fake_home, fake_home);
+#if defined(_WIN32)
+    sys.SetOsType(android::base::OsType::kWindows);
+    constexpr char kPathSep[] = ";";
+#elif defined(__APPLE__)
+    sys.SetOsType(android::base::OsType::kMac);
+    constexpr char kPathSep[] = ":";
+#else
+    sys.SetOsType(android::base::OsType::kLinux);
+    constexpr char kPathSep[] = ":";
+#endif
+    const std::string lib_var = android::base::System::k_library_search_list_env_var_name;
+    const std::string caller_lib_dir = "/custom/caller/libs";
+    sys.EnvSet(lib_var,
+               absl::StrCat(emulator_paths.lib64_directory.string(), kPathSep,
+                            emulator_paths.library_directory.string(), kPathSep, caller_lib_dir));
+
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    opts.verbose = true;
+
+    absl::Notification device_hub_launched;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    EXPECT_CALL(*mock_launcher,
+                Launch(testing::AllOf(
+                               testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                              emulator_paths.android_device_hub_binary),
+                               testing::Field(&::goldfish::async::LaunchConfig::stdio_mode,
+                                              ::goldfish::async::LaunchConfig::StdioMode::kInherit),
+                               testing::Field(
+                                       &::goldfish::async::LaunchConfig::environment,
+                                       testing::Contains(testing::Pair(lib_var, caller_lib_dir)))),
+                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback) {
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process, Kill(SIGTERM)).Times(1);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb);
+
+    std::thread trigger = TriggerEmulatorExit(emulator_launched, emulator_exit_cb,
+                                              /*exit_code=*/0, &device_hub_launched);
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+}
+
+TEST_F(LauncherTest, VerboseEmbeddedDeviceHubInheritsStdio) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    opts.qt_hide_window = true;
+    opts.verbose = true;
+
+    absl::Notification device_hub_launched;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    EXPECT_CALL(
+            *mock_launcher,
+            Launch(testing::AllOf(
+                           testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                          emulator_paths.android_device_hub_binary),
+                           testing::Field(&::goldfish::async::LaunchConfig::stdio_mode,
+                                          ::goldfish::async::LaunchConfig::StdioMode::kInherit)),
+                   _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback) {
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process, Kill(SIGTERM)).Times(1);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb);
+
+    std::thread trigger = TriggerEmulatorExit(emulator_launched, emulator_exit_cb,
+                                              /*exit_code=*/0, &device_hub_launched);
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
 }
 
 TEST_F(LauncherTest, EmbeddedDeviceHubLaunchFailureLeavesEmulatorRunning) {

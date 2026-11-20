@@ -471,14 +471,23 @@ class Launcher {
         if (shutting_down_ || qemu_shutdown_requested_) {
             return;
         }
+        const ::goldfish::launcher::device_hub::LaunchOptions launch_options{
+            .device_hub_binary = config_.emulator_paths.android_device_hub_binary,
+            .serial_number = ports_.serial_number,
+            .discovery_directory = config_.user_paths.discovery_directory,
+            .excluded_library_dirs =
+                    {
+                        config_.emulator_paths.library_directory,
+                        config_.emulator_paths.lib64_directory,
+                    },
+            .verbose = config_.opts.verbose != 0,
+        };
         auto device_hub_config =
                 is_embedded_device_hub_
                         ? ::goldfish::launcher::device_hub::BuildEmbeddedLaunchConfig(
-                                  config_.emulator_paths.android_device_hub_binary,
-                                  ports_.serial_number)
+                                  launch_options)
                         : ::goldfish::launcher::device_hub::BuildWindowedLaunchConfig(
-                                  config_.emulator_paths.android_device_hub_binary,
-                                  ports_.serial_number);
+                                  launch_options);
         if (!device_hub_config.ok()) {
             if (is_embedded_device_hub_) {
                 LOG(WARNING) << "Failed to configure embedded Android Device Hub helper: "
