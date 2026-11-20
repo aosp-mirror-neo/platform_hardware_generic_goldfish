@@ -97,6 +97,9 @@ struct AsgConsumerEntry {
 
     void* GetConsumer() ABSL_LOCKS_EXCLUDED(mu);
     void SetConsumer(void* value) ABSL_LOCKS_EXCLUDED(mu);
+    // Marks the entry as exiting (waking OnUnavailableRead() with kExit) and
+    // returns true if it still holds a live consumer to destroy.
+    bool MarkExitingAndHasConsumer() ABSL_LOCKS_EXCLUDED(mu);
     // Marks the entry as exiting and returns the consumer (null if already
     // claimed), transferring the responsibility to destroy it to the caller.
     void* TakeConsumerForDestroy() ABSL_LOCKS_EXCLUDED(mu);
@@ -158,13 +161,14 @@ class AsgBlobTable {
 
     // --- Snapshot ------------------------------------------------------------
 
-    // Quiesce: asks every consumer to park (gfxstream + entry flag).
+    // Quiesce: asks every live and retired consumer to park (gfxstream + entry
+    // flag), including entries retired concurrently before PauseAll().
     void PauseAll(gfxstream::Renderer& renderer) ABSL_LOCKS_EXCLUDED(mu_);
     // Quiesce: drives addressSpaceGraphicsConsumerSave() into `sink` for every
-    // consumer, which blocks until its render thread has parked.
+    // live and retired consumer, blocking until its render thread has parked.
     void WaitAllPaused(gfxstream::Renderer& renderer, gfxstream::Stream* sink) const
             ABSL_LOCKS_EXCLUDED(mu_);
-    // PostSave / failed snapshot: un-parks every consumer.
+    // PostSave / failed snapshot: un-parks every live and retired consumer.
     void ResumeAll(gfxstream::Renderer& renderer) ABSL_LOCKS_EXCLUDED(mu_);
     // PostLoad: consumers re-read their ring configuration from the blob.
     void ReloadRingConfigs(gfxstream::Renderer& renderer) ABSL_LOCKS_EXCLUDED(mu_);
@@ -200,6 +204,10 @@ class AsgBlobTable {
   private:
     std::shared_ptr<AsgConsumerEntry> Find(uint32_t handle) const ABSL_LOCKS_EXCLUDED(mu_);
     std::vector<std::shared_ptr<AsgConsumerEntry>> Registered() const ABSL_LOCKS_EXCLUDED(mu_);
+    // Cold snapshot-only helper: snapshots live + retired entries so `mu_` is
+    // released before calling into `gfxstream::Renderer` or locking `entry->mu`.
+    std::vector<std::shared_ptr<AsgConsumerEntry>> RegisteredAndRetired() const
+            ABSL_LOCKS_EXCLUDED(mu_);
     std::vector<std::shared_ptr<AsgConsumerEntry>> TakeRetired() ABSL_LOCKS_EXCLUDED(mu_);
     gfxstream::AsgConsumerCreateInfo MakeCreateInfo(const std::shared_ptr<AsgConsumerEntry>& entry);
     static EntryView MakeView(const std::shared_ptr<AsgConsumerEntry>& entry);

@@ -118,7 +118,7 @@ TEST_F(GpuSelectionTest, MacOsMoltenVkSelection) {
     char gpu_mode[] = "host";
     AndroidOptions opts{.gpu = gpu_mode};
 
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {});
+    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
     EXPECT_EQ(selection.vulkan_icd, "moltenvk");
@@ -155,7 +155,9 @@ TEST_F(GpuSelectionTest, SelectsBestGpuInHostMode) {
 
     char gpu_mode[] = "host";
     AndroidOptions opts{.gpu = gpu_mode};
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus));
+    const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+    const GpuSelection selection =
+            SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus), probed_gpu);
 
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
@@ -191,14 +193,16 @@ TEST_F(GpuSelectionTest, SelectGpuRespectsEnvVarOverrideByIndexAndName) {
 
     sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "0");
     {
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, host_gpus);
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, feature_flags_, host_gpus, SelectVulkanGpuDevice(host_gpus));
         ASSERT_TRUE(selection.selected_gpu.has_value());
         EXPECT_EQ(selection.selected_gpu->DeviceName(), "Intel(R) UHD Graphics");
     }
 
     sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "uhd graphics");
     {
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, host_gpus);
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, feature_flags_, host_gpus, SelectVulkanGpuDevice(host_gpus));
         ASSERT_TRUE(selection.selected_gpu.has_value());
         EXPECT_EQ(selection.selected_gpu->DeviceName(), "Intel(R) UHD Graphics");
     }
@@ -212,7 +216,9 @@ TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInDefaultSoftwareM
     };
 
     AndroidOptions opts{};
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus));
+    const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+    const GpuSelection selection =
+            SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus), probed_gpu);
 
     EXPECT_EQ(selection.chosen_gpu_mode, "auto");
     EXPECT_EQ(selection.emu_renderer, "lavapipe");
@@ -233,7 +239,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
         AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {});
+        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
         EXPECT_EQ(selection.chosen_gpu_mode, "host");
         EXPECT_EQ(selection.emu_renderer, "host");
     }
@@ -246,7 +252,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
         FeatureFlags flags;
         flags.SetEnabledOverride(flag, true);
 
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {});
+        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
         EXPECT_EQ(selection.chosen_gpu_mode, "lavapipe");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
@@ -267,7 +273,7 @@ TEST_F(GpuSelectionTest, Api36HostGpuModeFallsBackToLavapipeWithWarning) {
                          AllOf(HasSubstr("Host GPU rendering is not available below API 37"),
                                HasSubstr("'host'"), HasSubstr("lavapipe"))));
     log.StartCapturingLogs();
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {});
+    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
     log.StopCapturingLogs();
 
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
@@ -284,7 +290,7 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
     {
         hw_.hw_gpu_mode = "host";
         AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {});
+        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         hw_.hw_gpu_mode.clear();
@@ -295,7 +301,7 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
         AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {});
+        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
@@ -304,8 +310,8 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
     {
         sys_.SetOsType(::android::base::OsType::kLinux);
         AndroidOptions opts{};
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice()});
+        const VulkanGpuDeviceInfo nvidia = MakeCapableNvidiaDevice();
+        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {nvidia}, nvidia);
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
@@ -320,7 +326,7 @@ TEST_F(GpuSelectionTest, Api36WithMinigbmFeatureAllowsHostGpu) {
 
     char gpu_mode[] = "host";
     AndroidOptions opts{.gpu = gpu_mode};
-    const GpuSelection selection = SelectGpu(avd_, opts, flags, {});
+    const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
     EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
@@ -345,8 +351,11 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
 
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
+        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(probed_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
@@ -367,8 +376,11 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::VULKAN_ALLOCATE_HOST_MEMORY, false);
 
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
+        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(probed_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
@@ -394,8 +406,9 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
             AndroidOptions opts{.gpu = gpu_mode};
             FeatureFlags flags;
 
-            flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-            const GpuSelection selection = SelectGpu(avd_, opts, flags, host_gpus);
+            flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(host_gpus[0]));
+            const GpuSelection selection =
+                    SelectGpu(avd_, opts, flags, host_gpus, SelectVulkanGpuDevice(host_gpus));
             ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -410,8 +423,9 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
             AndroidOptions opts{.gpu = gpu_mode};
             FeatureFlags flags;
 
-            flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-            const GpuSelection selection = SelectGpu(avd_, opts, flags, host_gpus);
+            flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(host_gpus[0]));
+            const GpuSelection selection =
+                    SelectGpu(avd_, opts, flags, host_gpus, SelectVulkanGpuDevice(host_gpus));
             ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -446,8 +460,11 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         char gpu_mode[] = "host";
         AndroidOptions opts{.gpu = gpu_mode};
 
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
+        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(probed_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_SWIFTSHADER));
@@ -471,8 +488,11 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         AndroidOptions opts{.gpu = gpu_mode};
         FeatureFlags flags;
 
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfos(host_gpus));
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, std::move(host_gpus));
+        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(probed_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
+        const GpuSelection selection =
+                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_EQ(selection.emu_renderer, "host");
@@ -574,8 +594,9 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
 
     AndroidOptions opts{};
     EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
+    const VulkanGpuDeviceInfo phone_gpu = MakeCapableNvidiaDevice(553U, 35U);
     const GpuSelection phone_selection =
-            SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice(553U, 35U)});
+            SelectGpu(avd_, opts, feature_flags_, {phone_gpu}, phone_gpu);
     EXPECT_EQ(phone_selection.emu_renderer, "lavapipe");
     EXPECT_EQ(phone_selection.vulkan_icd, "lavapipe");
     ASSERT_TRUE(phone_selection.probed_host_gpu.has_value());
@@ -583,8 +604,8 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
     EXPECT_FALSE(phone_selection.selected_gpu.has_value());
 
     EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kXr));
-    const GpuSelection xr_selection =
-            SelectGpu(avd_, opts, feature_flags_, {MakeCapableNvidiaDevice(553U, 34U)});
+    const VulkanGpuDeviceInfo xr_gpu = MakeCapableNvidiaDevice(553U, 34U);
+    const GpuSelection xr_selection = SelectGpu(avd_, opts, feature_flags_, {xr_gpu}, xr_gpu);
     EXPECT_EQ(xr_selection.emu_renderer, "host");
     ASSERT_TRUE(xr_selection.probed_host_gpu.has_value());
     EXPECT_EQ(xr_selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");

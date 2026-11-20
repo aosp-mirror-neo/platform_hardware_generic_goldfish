@@ -93,6 +93,8 @@ BENCHMARK(BmEncodeGuestSamples<GuestPcmFormat::kU8, false>)->Arg(kTenMsFramesAt4
 BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kS16, false>)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kS16, true>)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kS32, false>)->Arg(kTenMsFramesAt48Khz);
+BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kS32, true>)->Arg(kTenMsFramesAt48Khz);
+BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kU32, false>)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kF32, false>)->Arg(kTenMsFramesAt48Khz);
 BENCHMARK(BmScaleGuestPcmBuffer<GuestPcmFormat::kU8, false>)->Arg(kTenMsFramesAt48Khz);
 

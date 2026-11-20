@@ -23,6 +23,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
+#include "android/base/system.h"
 #include "android/status/status_macros.h"
 #include "goldfish/metrics/configure_metrics_writer.h"
 #include "goldfish/timezone/host_timezone.h"
@@ -77,6 +78,28 @@ void AppendMetricsConfigString(std::string* s, const MetricsConfig& config) {
         break;
     }
 }
+// A boolean developer override: `env_name`=0 / 1 wins over `flag_default`.
+bool EnvOverride(std::string_view env_name, bool flag_default) {
+    const std::string env = android::base::System::Get()->EnvGet(env_name);
+    if (env == "0") {
+        return false;
+    }
+    if (env == "1") {
+        return true;
+    }
+    if (!env.empty()) {
+        LOG(WARNING) << "Ignoring " << env_name << "=" << env << ": expected 0 or 1; using "
+                     << (flag_default ? "1" : "0");
+    }
+    return flag_default;
+}
+
+// Whether the host video decoders may use the GPU: on unless the user
+// passed -no-hw-video-decode; ANDROID_EMU_MEDIA_HW_DECODE=0 / 1 is the
+// developer override and wins over the flag.
+bool HwVideoDecodeEnabled(const EmulatorConfig& emulator) {
+    return EnvOverride(kHwVideoDecodeEnv, !emulator.opts().no_hw_video_decode);
+}
 }  // namespace
 
 absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
@@ -127,6 +150,13 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
     params.emplace_back("snapshots_enabled",
                         SnapshotDevice::are_snapshots_enabled(emulator) ? "true" : "false");
     params.emplace_back("snapshot_version", absl::StrCat(kSnapshotVersion));
+
+    params.emplace_back("hw_video_decode", HwVideoDecodeEnabled(emulator) ? "true" : "false");
+    // The VAAPI render node (Linux); empty lets FFmpeg pick /dev/dri/renderD128.
+    if (const std::string device = android::base::System::Get()->EnvGet(kVaapiDeviceEnv);
+        !device.empty()) {
+        params.emplace_back("vaapi_device", device);
+    }
 
     // QEMU splits -device options on single commas, so commas inside values (e.g. in the AVD
     // display name or a path) must be escaped to keep each value in its own property.

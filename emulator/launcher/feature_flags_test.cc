@@ -504,105 +504,45 @@ TEST(FeatureFlagsTest, ServerPatternHostGpuAndDisjunctionMatching) {
     WriteTextFile(patterns_file, R"pb(
         # 1. Matches AMD CPU on 64-bit OS (no GPU constraint).
         pattern {
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "AMD"
-                    os_bit_count: 64
-                }
-            }
-            featureaction {
-                feature: ForceSwiftshader
-                enable: true
-            }
+          hwconfig { hostinfo { cpu_manufacturer: "AMD" os_bit_count: 64 } }
+          featureaction { feature: ForceSwiftshader enable: true }
         }
         # 2. Does not match (requires no virt_support OR 32-bit OS).
         pattern {
-            hwconfig {
-                hostinfo {
-                    virt_support: false
-                }
-            }
-            hwconfig {
-                hostinfo {
-                    os_bit_count: 32
-                }
-            }
-            featureaction {
-                feature: ForceLavapipe
-                enable: true
-            }
+          hwconfig { hostinfo { virt_support: false } }
+          hwconfig { hostinfo { os_bit_count: 32 } }
+          featureaction { feature: ForceLavapipe enable: true }
         }
-        # 3. Requires BOTH Intel and NVIDIA GPUs on an AMD CPU.
+        # 3. Requires BOTH NVIDIA make and RTX model on an AMD CPU.
         pattern {
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "AMD"
-                }
-                hostgpuinfo {
-                    make: "Intel"
-                }
-                hostgpuinfo {
-                    make: "NVIDIA"
-                }
-            }
-            featureaction {
-                feature: ForceANGLE
-                enable: true
-            }
+          hwconfig {
+            hostinfo { cpu_manufacturer: "AMD" }
+            hostgpuinfo { make: "NVIDIA" }
+            hostgpuinfo { model: "RTX" }
+          }
+          featureaction { feature: ForceANGLE enable: true }
         }
-        # 4. Requires BOTH AMD and NVIDIA GPUs (does not match Intel + NVIDIA).
+        # 4. Requires BOTH AMD make and RTX model (does not match NVIDIA RTX).
         pattern {
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "AMD"
-                }
-                hostgpuinfo {
-                    make: "AMD"
-                }
-                hostgpuinfo {
-                    make: "NVIDIA"
-                }
-            }
-            featureaction {
-                feature: ForceGpuSoftware
-                enable: true
-            }
+          hwconfig {
+            hostinfo { cpu_manufacturer: "AMD" }
+            hostgpuinfo { make: "AMD" }
+            hostgpuinfo { model: "RTX" }
+          }
+          featureaction { feature: ForceGpuSoftware enable: true }
         }
         # 5. Disjunction: matches Intel OR AMD CPU.
         pattern {
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "Intel"
-                }
-            }
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "AMD"
-                }
-            }
-            featureaction {
-                feature: ForceGpuHost
-                enable: true
-            }
+          hwconfig { hostinfo { cpu_manufacturer: "Intel" } }
+          hwconfig { hostinfo { cpu_manufacturer: "AMD" } }
+          featureaction { feature: ForceGpuHost enable: true }
         }
         # 6. Empty pattern (no hwconfig) never matches.
-        pattern {
-            featureaction {
-                feature: ForceLavapipeForSoftwareRendering
-                enable: true
-            }
-        }
+        pattern { featureaction { feature: ForceLavapipeForSoftwareRendering enable: true } }
         # 7. Matches Apple CPU case-insensitively.
         pattern {
-            hwconfig {
-                hostinfo {
-                    cpu_manufacturer: "apple"
-                }
-            }
-            featureaction {
-                feature: ForceLavapipeForSoftwareRendering
-                enable: true
-            }
+          hwconfig { hostinfo { cpu_manufacturer: "apple" } }
+          featureaction { feature: ForceLavapipeForSoftwareRendering enable: true }
         })pb");
 
     ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
@@ -645,12 +585,11 @@ TEST(FeatureFlagsTest, ServerPatternHostGpuAndDisjunctionMatching) {
     EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_HOST));
     EXPECT_FALSE(flags.IsEnabled(S::FORCE_LAVAPIPE_FOR_SOFTWARE_RENDERING));
 
-    // After probing NVIDIA + Intel GPUs: pattern 3 matches, pattern 4 still does not.
-    const std::vector<HostGpuInfo> gpus = {
-        HostGpuInfo{.make = "NVIDIA"},
-        HostGpuInfo{.make = "Intel"},
-    };
-    flags.ApplyGpuFeaturePatterns(gpus);
+    // After probing NVIDIA RTX GPU: pattern 3 matches, pattern 4 still does not.
+    flags.ApplyGpuFeaturePatterns(HostGpuInfo{
+        .make = "NVIDIA",
+        .model = "NVIDIA GeForce RTX 4080",
+    });
     EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
     EXPECT_FALSE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
@@ -734,10 +673,7 @@ TEST(FeatureFlagsTest, OriginalFeatureFlagsProtobufLoadsAndAppliesPatterns) {
 
     // In emu-original-feature-flags.protobuf, AMD Radeon HD 5450 (make "1002", device_id "68f9")
     // enables ForceSwiftshader on version >= 36.1.
-    const std::vector<HostGpuInfo> amd_gpu = {
-        HostGpuInfo{.make = "0x1002", .device_id = "0x68f9"},
-    };
-    flags.ApplyGpuFeaturePatterns(amd_gpu);
+    flags.ApplyGpuFeaturePatterns(HostGpuInfo{.make = "0x1002", .device_id = "0x68f9"});
     EXPECT_TRUE(flags.IsEnabled(S::FORCE_SWIFTSHADER));
 }
 
@@ -927,19 +863,13 @@ TEST(FeatureFlagsTest, ServerPatternsRespectOverridesAndGuestSupport) {
     EXPECT_FALSE(flags.IsEnabled(S::FORCE_ANGLE));
 
     // Unprefixed substring of a hex ID ("67" inside "0x67df") must not false-match.
-    const std::vector<HostGpuInfo> mismatched_gpus = {
-        HostGpuInfo{.make = "0x8086", .device_id = "67"},
-    };
-    flags.ApplyGpuFeaturePatterns(mismatched_gpus);
+    flags.ApplyGpuFeaturePatterns(HostGpuInfo{.make = "0x8086", .device_id = "67"});
     EXPECT_FALSE(flags.IsEnabled(S::FORCE_ANGLE));
 
-    const std::vector<HostGpuInfo> probed_gpus = {
-        HostGpuInfo{
-            .make = "0x8086",
-            .device_id = "67df",
-        },
-    };
-    flags.ApplyGpuFeaturePatterns(probed_gpus);
+    flags.ApplyGpuFeaturePatterns(HostGpuInfo{
+        .make = "0x8086",
+        .device_id = "67df",
+    });
     EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
     EXPECT_THAT(flags.GetEnabledNonOverride(),
                 ElementsAre(S::FORCE_ANGLE, S::FORCE_SWIFTSHADER, S::MINIGBM));
@@ -985,15 +915,14 @@ TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsA
     // Unrelated or empty GPU strings do not match.
     {
         ASSERT_OK_AND_ASSIGN(FeatureFlags flags, make_flags());
-        const std::vector<HostGpuInfo> unrelated_gpus = {
-            HostGpuInfo{
-                .make = "0x8086",
-                .model = "Intel(R) UHD Graphics 770",
-                .renderer = "AMD Radeon RX 6600 (RADV NAVI23)",
-            },
-            HostGpuInfo{.make = "0x8086"},
-        };
-        flags.ApplyGpuFeaturePatterns(unrelated_gpus);
+        flags.ApplyGpuFeaturePatterns(HostGpuInfo{
+            .make = "0x8086",
+            .model = "Intel(R) UHD Graphics 770",
+            .renderer = "AMD Radeon RX 6600 (RADV NAVI23)",
+        });
+        EXPECT_FALSE(flags.IsEnabled(S::FORCE_ANGLE));
+        EXPECT_FALSE(flags.IsEnabled(S::FORCE_LAVAPIPE));
+        flags.ApplyGpuFeaturePatterns(HostGpuInfo{.make = "0x8086"});
         EXPECT_FALSE(flags.IsEnabled(S::FORCE_ANGLE));
         EXPECT_FALSE(flags.IsEnabled(S::FORCE_LAVAPIPE));
     }
@@ -1001,13 +930,10 @@ TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsA
     // ASCII trademark markers "(R)" / "(TM)" and model suffixes match pattern "Intel Iris Pro".
     {
         ASSERT_OK_AND_ASSIGN(FeatureFlags flags, make_flags());
-        const std::vector<HostGpuInfo> iris_gpus = {
-            HostGpuInfo{
-                .make = "0x8086",
-                .model = "Intel(R) Iris(TM) Pro Graphics 580",
-            },
-        };
-        flags.ApplyGpuFeaturePatterns(iris_gpus);
+        flags.ApplyGpuFeaturePatterns(HostGpuInfo{
+            .make = "0x8086",
+            .model = "Intel(R) Iris(TM) Pro Graphics 580",
+        });
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
         EXPECT_FALSE(flags.IsEnabled(S::FORCE_LAVAPIPE));
     }
@@ -1016,14 +942,11 @@ TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsA
     // suffixes match.
     {
         ASSERT_OK_AND_ASSIGN(FeatureFlags flags, make_flags());
-        const std::vector<HostGpuInfo> mixed_gpus = {
-            HostGpuInfo{
-                .make = "0x8086",
-                .model = "intel® (R) iris™ (TM) pro graphics",
-                .renderer = "amd radeon rx 6700 xt (RADV NAVI22)",
-            },
-        };
-        flags.ApplyGpuFeaturePatterns(mixed_gpus);
+        flags.ApplyGpuFeaturePatterns(HostGpuInfo{
+            .make = "0x8086",
+            .model = "intel® (R) iris™ (TM) pro graphics",
+            .renderer = "amd radeon rx 6700 xt (RADV NAVI22)",
+        });
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_LAVAPIPE));
     }

@@ -146,15 +146,20 @@ class EmulatorLocator:
             if platform.system() == "Windows"
             else "android-device-hub"
         )
-        device_hub_rlocation = (
-            f"goldfish+/emulator/launcher/android-device-hub/{binary_name}"
-        )
-        device_hub_path = self.r.Rlocation(device_hub_rlocation)
-        if not device_hub_path:
-            raise FileNotFoundError(
-                f"Couldn't find the android-device-hub binary in runfiles: {device_hub_rlocation}"
+        if self.use_zip:
+            self.device_hub_exec = (
+                self.goldfish_exec.parent / "android-device-hub" / binary_name
             )
-        self.device_hub_exec = Path(device_hub_path)
+        else:
+            device_hub_rlocation = (
+                f"goldfish+/emulator/launcher/android-device-hub/{binary_name}"
+            )
+            device_hub_path = self.r.Rlocation(device_hub_rlocation)
+            if not device_hub_path:
+                raise FileNotFoundError(
+                    f"Couldn't find the android-device-hub binary in runfiles: {device_hub_rlocation}"
+                )
+            self.device_hub_exec = Path(device_hub_path)
 
         if not self.device_hub_exec.exists():
             raise FileNotFoundError(
@@ -666,7 +671,10 @@ class EmulatorRunner:
             self.device_hub_protocol,
         ]
         if serial_port is not None:
-            device_hub_cmd.extend(["-s", f"emulator-{serial_port}"])
+            device_hub_cmd.extend(["--emulator-serial-port", str(serial_port)])
+
+        device_hub_env = self.env.copy()
+        device_hub_env["AEMU_EXTENDED_CONTROLS"] = "1"
 
         logging.info("Launching: %s", " ".join(device_hub_cmd))
         try:
@@ -674,7 +682,7 @@ class EmulatorRunner:
                 *device_hub_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=self.env,
+                env=device_hub_env,
             )
             self.register_process(self.device_hub, "android-device-hub")
             self.start_background_task(
@@ -839,9 +847,13 @@ async def launch_and_monitor_emulator(
             grpc_port = random.randint(10000, 20000)
             command_builder.set_ports(serial_port, grpc_port)
             if device_hub_protocol and (
-                not extra_qemu_args or "-qt-hide-window" not in extra_qemu_args
+                not extra_qemu_args
+                or (
+                    "-no-window" not in extra_qemu_args
+                    and "-qt-hide-window" not in extra_qemu_args
+                )
             ):
-                command_builder.add_arg("-qt-hide-window")
+                command_builder.add_arg("-no-window")
             command_builder.add_extra_args(extra_qemu_args)
 
             command = command_builder.get_command()

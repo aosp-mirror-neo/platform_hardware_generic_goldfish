@@ -3,28 +3,9 @@ load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
-load("//emulator/tools:fishtank.bzl", "subpath_link", "unzip")
 load("//emulator/tools:plugins.bzl", "collect_plugins")
+load("//emulator/tools:unzip.bzl", "unzip")
 load("tools/launcher_test.bzl", "create_launch_emulator_test")
-
-unzip(
-    name = "fishtank_unzip",
-    visibility = ["//visibility:public"],
-    zipfile = select({
-        "@platforms//os:windows": "@fishtank-windows//file",
-        "@platforms//os:macos": "@fishtank-mac//file",
-        "//emulator:use_linux_internal_fishtank": "@fishtank-linux_internal//file",
-        "//emulator:use_linux_fishtank": "@fishtank-linux//file",
-    }),
-)
-
-subpath_link(
-    name = "fishtank",
-    fishtank_dir = "//emulator:fishtank_path",
-    parent_dir = ":fishtank_unzip",
-    subpath = "fishtank",
-    subpath_is_dir = True,
-)
 
 unzip(
     name = "android-device-hub",
@@ -36,8 +17,11 @@ unzip(
     }),
     visibility = ["//visibility:public"],
     zipfile = select({
+        "@goldfish_build//platforms:is_linux_aarch64": "@goldfish_prebuilts_common//android-device-hub:android_device_hub_linux_aarch64",
         "@platforms//os:linux": "@goldfish_prebuilts_common//android-device-hub:android_device_hub_linux_x86_64",
         "@platforms//os:macos": "@goldfish_prebuilts_common//android-device-hub:android_device_hub_darwin_aarch64",
+        # Android Device Hub does not yet provide native Windows ARM64 prebuilts;
+        # Windows on ARM runs the x86_64 prebuilt in a separate process under emulation.
         "@platforms//os:windows": "@goldfish_prebuilts_common//android-device-hub:android_device_hub_windows_x86_64",
     }),
 )
@@ -82,6 +66,12 @@ cc_library(
     name = "feature_flags",
     srcs = ["feature_flags.cc"],
     hdrs = ["include/android/goldfish/feature_flags.h"],
+    implementation_deps = [
+        "//emulator/libs/cpu:version",
+        "//emulator/libs/file",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@protobuf",
+    ],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
@@ -92,12 +82,6 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
-    ],
-    implementation_deps = [
-        "//emulator/libs/cpu:version",
-        "//emulator/libs/file",
-        "@abseil-cpp//absl/base:no_destructor",
-        "@protobuf",
     ],
 )
 
@@ -130,11 +114,6 @@ cc_library(
     name = "feature_pattern_downloader",
     srcs = ["feature_pattern_downloader.cc"],
     hdrs = ["feature_pattern_downloader.h"],
-    deps = [
-        "//emulator/libs/network:http_client",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/time",
-    ],
     implementation_deps = [
         ":feature_flags",
         "//emulator/launcher/protos:emulator_feature_patterns_cc_proto",
@@ -144,6 +123,11 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@protobuf",
+    ],
+    deps = [
+        "//emulator/libs/network:http_client",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -590,41 +574,57 @@ cc_test(
 )
 
 cc_library(
-    name = "launch_fishtank",
-    srcs = ["launch_fishtank.cc"],
-    hdrs = ["launch_fishtank.h"],
+    name = "launch_device_hub",
+    srcs = ["launch_device_hub.cc"],
+    hdrs = ["launch_device_hub.h"],
+    implementation_deps = [
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ] + select({
+        "@platforms//os:windows": ["//emulator/libs/parsing:utf16"],
+        "//conditions:default": [],
+    }),
     deps = [
-        "//emulator/launcher/cmdline",
         "//emulator/libs/async:launch_config",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
     ],
-    implementation_deps = [
-        "@abseil-cpp//absl/log",
-        "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/strings:str_format",
-    ],
 )
 
 cc_test(
-    name = "launch_fishtank_test",
+    name = "launch_device_hub_test",
     size = "small",
-    srcs = ["launch_fishtank_test.cc"],
+    srcs = ["launch_device_hub_test.cc"],
     deps = [
-        ":launch_fishtank",
-        "//emulator/launcher/cmdline",
+        ":launch_device_hub",
         "//emulator/libs/async:launch_config",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
-    ],
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+    ] + select({
+        "@platforms//os:windows": ["//emulator/libs/parsing:utf16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(
     name = "launch_netsimd",
     srcs = ["launch_netsimd.cc"],
     hdrs = ["launch_netsimd.h"],
+    implementation_deps = [
+        "//emulator/libs/grpc_utils:absl_translate",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@protobuf",
+    ],
     local_defines = select({
         "@platforms//os:windows": ["NOGDI"],
         "//conditions:default": [],
@@ -645,11 +645,6 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@grpc//:grpc++",
-    ],
-    implementation_deps = [
-        "//emulator/libs/grpc_utils:absl_translate",
-        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
-        "@protobuf",
     ],
 )
 
@@ -969,7 +964,7 @@ cc_library(
         ":gpu_selection",
         ":host_info",
         ":input_paths",
-        ":launch_fishtank",
+        ":launch_device_hub",
         ":launch_netsimd",
         ":logging",
         "//emulator/launcher/launch_qemu",
@@ -1021,6 +1016,8 @@ cc_test(
         "//emulator/libs/metrics:studio_file_metrics_writer",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/storage",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/cleanup",
@@ -1083,8 +1080,8 @@ cc_binary_with_manifest(
     name = "emulator",
     data = [
         ":advanced_features",
+        ":android-device-hub",
         ":binaries",
-        ":fishtank",
         ":keymaps",
         ":plugins",
         ":roms",
@@ -1106,6 +1103,32 @@ cc_binary_with_manifest(
     }),
     visibility = ["//visibility:public"],
     deps = [":emulator_main"],
+)
+
+cc_binary_with_manifest(
+    name = "emulator_launcher_test_bin",
+    testonly = True,
+    linkopts = select({
+        "@platforms//os:macos": ["-undefined error"],
+        "//conditions:default": [],
+    }),
+    deps = [":emulator_main"],
+)
+
+py_test(
+    name = "emulator_cli_e2e_test",
+    size = "small",
+    srcs = ["emulator_cli_e2e_test.py"],
+    args = [
+        "--emulator_binary",
+        "$(rlocationpath :emulator_launcher_test_bin)",
+    ],
+    data = [
+        ":emulator_launcher_test_bin",
+    ],
+    deps = [
+        "@rules_python//python/runfiles",
+    ],
 )
 
 create_launch_emulator_test(
@@ -1323,7 +1346,7 @@ clang_tidy_test(
         ":gpu_selection",
         ":host_info",
         ":input_paths",
-        ":launch_fishtank",
+        ":launch_device_hub",
         ":prelaunch",
         ":scoped_temp_dir",
         ":trampoline",

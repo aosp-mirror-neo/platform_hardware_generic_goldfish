@@ -39,15 +39,20 @@
 
 #include "emulator_controller.pb.h"
 #include "goldfish/display/cpu_read_pipeline.h"
+#include "goldfish/display/write_png.h"
+#include "image_writer_test_utils.h"
 
 namespace android::emulation::control {
 namespace {
+
+using ::goldfish::display::test_utils::MakeSyntheticScreenshot;
 
 constexpr int64_t kMinFrameBytes = int64_t{64} << 10;
 constexpr int64_t kMaxFrameBytes = int64_t{8} << 20;
 constexpr int kRangeMultiplier = 4;
 constexpr size_t kFrameSizeToggleDelta = 64U;
 constexpr uint8_t kTestFillByte = 0xAB;
+constexpr unsigned int kRgbaChannels = 4U;
 constexpr int64_t kRgba360pBytes = int64_t{640} * 360 * 4;
 constexpr int64_t kRgba720pBytes = int64_t{1280} * 720 * 4;
 constexpr int64_t kRgba1080pBytes = int64_t{1920} * 1080 * 4;
@@ -147,6 +152,90 @@ void BM_PngRgbaScratch_PooledScratchBuffer(benchmark::State& state) {
                             static_cast<int64_t>(total_bytes));
 }
 
+// Baseline MMAP + PNG path: allocates and grows a fresh std::vector<uint8_t> on every
+// frame, copies the encoded PNG into SharedMemory, and frees the vector on return.
+void BmMmapPngVectorStagingBaseline(benchmark::State& state) {
+    const auto width = static_cast<unsigned int>(state.range(0));
+    const auto height = static_cast<unsigned int>(state.range(1));
+    const std::vector<uint8_t> rgba = MakeSyntheticScreenshot(width, height, kRgbaChannels);
+    std::vector<uint8_t> shared_memory(rgba.size());
+    Image reply;
+    uint64_t total_transient_alloc_bytes = 0U;
+    size_t encoded_bytes = 0U;
+
+    for (auto _ : state) {
+        std::vector<uint8_t> png_bytes;
+        if (!::goldfish::display::write_png(kRgbaChannels, width, height, rgba.data(), png_bytes)) {
+            state.SkipWithError("PNG encoding failed");
+            return;
+        }
+        std::memcpy(shared_memory.data(), png_bytes.data(), png_bytes.size());
+        total_transient_alloc_bytes += png_bytes.capacity();
+        encoded_bytes = png_bytes.size();
+        benchmark::DoNotOptimize(shared_memory.data());
+        benchmark::DoNotOptimize(reply);
+        benchmark::ClobberMemory();
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                            static_cast<int64_t>(rgba.size()));
+    state.counters["per_frame_alloc_bytes"] = static_cast<double>(total_transient_alloc_bytes) /
+                                              static_cast<double>(state.iterations());
+    state.counters["retained_reply_buf_bytes"] = static_cast<double>(reply.image().capacity());
+    state.counters["wire_image_bytes"] = static_cast<double>(reply.image().size());
+    state.counters["encoded_png_bytes"] = static_cast<double>(encoded_bytes);
+}
+
+// Optimized MMAP + PNG path: encodes into *reply.mutable_image(), copies into
+// SharedMemory, and clears reply.mutable_image() so wire size stays 0 while heap
+// capacity is reused across streamScreenshot frames with zero steady-state allocations.
+void BmMmapPngReplyStringReuse(benchmark::State& state) {
+    const auto width = static_cast<unsigned int>(state.range(0));
+    const auto height = static_cast<unsigned int>(state.range(1));
+    const std::vector<uint8_t> rgba = MakeSyntheticScreenshot(width, height, kRgbaChannels);
+    std::vector<uint8_t> shared_memory(rgba.size());
+    Image reply;
+    // Warm up frame 0 outside the timed steady-state loop.
+    {
+        std::string& warm_out = *reply.mutable_image();
+        if (!::goldfish::display::write_png(kRgbaChannels, width, height, rgba.data(), warm_out)) {
+            state.SkipWithError("PNG encoding failed");
+            return;
+        }
+        std::memcpy(shared_memory.data(), warm_out.data(), warm_out.size());
+        warm_out.clear();
+    }
+    const char* prev_data = reply.image().data();
+    size_t steady_state_reallocs = 0U;
+    size_t encoded_bytes = 0U;
+
+    for (auto _ : state) {
+        std::string& png_out = *reply.mutable_image();
+        if (!::goldfish::display::write_png(kRgbaChannels, width, height, rgba.data(), png_out)) {
+            state.SkipWithError("PNG encoding failed");
+            return;
+        }
+        if (png_out.data() != prev_data) {
+            ++steady_state_reallocs;
+            prev_data = png_out.data();
+        }
+        encoded_bytes = png_out.size();
+        std::memcpy(shared_memory.data(), png_out.data(), png_out.size());
+        png_out.clear();
+        benchmark::DoNotOptimize(shared_memory.data());
+        benchmark::DoNotOptimize(png_out.data());
+        benchmark::ClobberMemory();
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                            static_cast<int64_t>(rgba.size()));
+    state.counters["per_frame_alloc_bytes"] = 0.0;
+    state.counters["steady_state_reallocs"] = static_cast<double>(steady_state_reallocs);
+    state.counters["retained_reply_buf_bytes"] = static_cast<double>(reply.image().capacity());
+    state.counters["wire_image_bytes"] = static_cast<double>(reply.image().size());
+    state.counters["encoded_png_bytes"] = static_cast<double>(encoded_bytes);
+}
+
 BENCHMARK(BM_StandardAllocator_SetAllocatedBaseline)
         ->RangeMultiplier(kRangeMultiplier)
         ->Range(kMinFrameBytes, kMaxFrameBytes);
@@ -161,6 +250,16 @@ BENCHMARK(BM_PngRgbaScratch_PooledScratchBuffer)
         ->Arg(kRgba360pBytes)
         ->Arg(kRgba720pBytes)
         ->Arg(kRgba1080pBytes);
+BENCHMARK(BmMmapPngVectorStagingBaseline)
+        ->Args({640, 360})
+        ->Args({1280, 720})
+        ->Args({1920, 1080})
+        ->Args({3840, 2160});
+BENCHMARK(BmMmapPngReplyStringReuse)
+        ->Args({640, 360})
+        ->Args({1280, 720})
+        ->Args({1920, 1080})
+        ->Args({3840, 2160});
 
 }  // namespace
 }  // namespace android::emulation::control

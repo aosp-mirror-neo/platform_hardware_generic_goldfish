@@ -14,10 +14,18 @@
 
 #include "launch_netsimd.h"
 
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <chrono>
 #include <filesystem>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "absl/log/log.h"
 #include "absl/strings/numbers.h"
@@ -45,11 +53,13 @@ namespace {
 
 fs::path getEnvDir(std::string_view envvar, std::string_view subdir) {
     if (std::string env_p = android::base::System::Get()->EnvGet(envvar); !env_p.empty()) {
-        return fs::path(env_p) / subdir;
+        return subdir.empty() ? fs::path(env_p) : (fs::path(env_p) / subdir);
     }
     LOG(WARNING) << "No discovery env for " << envvar << ", using tmp/";
-    return fs::path("/tmp");
+    return subdir.empty() ? fs::path("/tmp") : (fs::path("/tmp") / subdir);
 }
+
+}  // namespace
 
 fs::path GetNetsimDiscoveryDir() {
     // $TMPDIR is the temp directory on buildbots (and Mac).
@@ -60,11 +70,93 @@ fs::path GetNetsimDiscoveryDir() {
 #if defined(_WIN32)
     return getEnvDir("LOCALAPPDATA", "Temp");
 #elif defined(__linux__)
-    return getEnvDir("ANDROID_EMULATOR_DISCOVERY_DIR", "");
+    return getEnvDir("XDG_RUNTIME_DIR", "");
 #elif defined(__APPLE__)
     return getEnvDir("HOME", "Library/Caches/TemporaryItems");
 #else
 #error This platform is not supported.
+#endif
+}
+
+namespace {
+
+bool IsValidPort(std::string_view port_str, int* port_out) {
+    int port = 0;
+    if (!absl::SimpleAtoi(port_str, &port) || port < 1 || port > 65535) {
+        return false;
+    }
+    *port_out = port;
+    return true;
+}
+
+std::string FormatIniEndpoint(const IniFile& ini, std::string_view key) {
+    std::string raw = ini.GetString(std::string(key), "");
+    if (raw.empty()) {
+        return {};
+    }
+    int port = 0;
+    if (raw.find(':') == std::string::npos) {
+        return IsValidPort(raw, &port) ? absl::StrCat("localhost:", port) : std::string{};
+    }
+    if (raw.front() == '[') {
+        const size_t close = raw.find(']');
+        if (close == std::string::npos || close + 2 >= raw.size() || raw[close + 1] != ':') {
+            return {};
+        }
+        const std::string_view host = std::string_view(raw).substr(1, close - 1);
+        const std::string_view port_str = std::string_view(raw).substr(close + 2);
+        if (host != "::1" || !IsValidPort(port_str, &port)) {
+            return {};
+        }
+        return absl::StrCat("[::1]:", port);
+    }
+    const size_t colon = raw.rfind(':');
+    if (raw.find(':') != colon) {
+        return {};
+    }
+    const std::string_view host = std::string_view(raw).substr(0, colon);
+    const std::string_view port_str = std::string_view(raw).substr(colon + 1);
+    if ((host != "localhost" && host != "127.0.0.1") || !IsValidPort(port_str, &port)) {
+        return {};
+    }
+    return absl::StrCat(host, ":", port);
+}
+
+bool ReadOwnedNetsimIni(const fs::path& ini_path, IniFile& netsim_ini) {
+#if !defined(_WIN32)
+    constexpr off_t kMaxIniBytes = 655360;
+    const int fd = ::open(ini_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st{};
+    const bool valid = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() &&
+                       st.st_size >= 0 && st.st_size <= kMaxIniBytes;
+    if (!valid) {
+        ::close(fd);
+        return false;
+    }
+    std::string content(static_cast<size_t>(st.st_size), '\0');
+    size_t offset = 0;
+    while (offset < content.size()) {
+        const ssize_t n = ::read(fd, content.data() + offset, content.size() - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        offset += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    content.resize(offset);
+    return netsim_ini.ReadFromMemory(content);
+#else
+    return netsim_ini.Read();
 #endif
 }
 
@@ -104,16 +196,17 @@ absl::Status VerifyNetsimdGrpcServer(
 
 }  // namespace
 
-int NetsimConnector::ReadNetsimPort() {
-    // TODO(whollins): Resolve this path with the others in launcher.cpp.
-    // IniFile netsim_ini(mResolvedPaths.discovery_directory.parent_path().parent_path() /
-    // "netsim.ini");
-    IniFile netsim_ini(GetNetsimDiscoveryDir() / "netsim.ini");
-    if (!netsim_ini.Read()) {
+NetsimIniEndpoints ReadNetsimIni() {
+    const fs::path ini_path = GetNetsimDiscoveryDir() / "netsim.ini";
+    IniFile netsim_ini(ini_path);
+    if (!ReadOwnedNetsimIni(ini_path, netsim_ini)) {
         VLOG(1) << "Failed to read netsim.ini";
-        return 0;
+        return {};
     }
-    return netsim_ini.GetInt("grpc.port", 0);
+    NetsimIniEndpoints endpoints;
+    endpoints.grpc_endpoint = FormatIniEndpoint(netsim_ini, "grpc.port");
+    endpoints.ws_endpoint = FormatIniEndpoint(netsim_ini, "ws.port");
+    return endpoints;
 }
 
 absl::StatusOr<NetsimConnection_ptr> NetsimConnector::ConnectToNetsim(
@@ -216,14 +309,14 @@ absl::StatusOr<::goldfish::async::LaunchConfig> netsimd_launch_config(
 NetsimConnector::NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop,
                                  const std::atomic<bool>& shutting_down,
                                  std::optional<std::string> force_existing_netsimd_endpoint,
-                                 ConnectFn connect_fn, PortReaderFn port_reader_fn)
+                                 ConnectFn connect_fn, IniReaderFn ini_reader_fn)
         : launch_netsimd_fn_(std::move(launch_netsimd_on_loop))
         , shutting_down_(shutting_down)
         , force_existing_netsimd_endpoint_(std::move(force_existing_netsimd_endpoint))
         , connect_fn_(std::move(connect_fn))
-        , get_netsimd_port_fn_(std::move(port_reader_fn)) {}
+        , read_netsimd_ini_fn_(std::move(ini_reader_fn)) {}
 
-absl::StatusOr<NetsimConnection_ptr> NetsimConnector::Run() {
+absl::StatusOr<NetsimConnectionResult> NetsimConnector::Run() {
     if (shutting_down_) {
         return absl::CancelledError(
                 "Cancelled netsimd connection sequence: emulator is shutting down");
@@ -231,20 +324,25 @@ absl::StatusOr<NetsimConnection_ptr> NetsimConnector::Run() {
     if (force_existing_netsimd_endpoint_ && !force_existing_netsimd_endpoint_->empty()) {
         VLOG(1) << "Trying to connect to existing netsimd at: "
                 << *force_existing_netsimd_endpoint_;
-        return connect_fn_(*force_existing_netsimd_endpoint_, absl::Seconds(5));
+        ASSIGN_OR_RETURN(auto conn,
+                         connect_fn_(*force_existing_netsimd_endpoint_, absl::Seconds(5)));
+        return NetsimConnectionResult{.grpc_client = std::move(conn)};
     }
 
-    int existing_port = get_netsimd_port_fn_();
-    if (existing_port != 0) {
+    NetsimIniEndpoints existing = read_netsimd_ini_fn_();
+    if (!existing.grpc_endpoint.empty()) {
         // Already running netsimd (or discovery file not cleaned up)
-        VLOG(1) << "Found existing netsim.ini with port: " << existing_port;
-        auto conn = connect_fn_(absl::StrCat("localhost:", existing_port), absl::Seconds(5));
+        VLOG(1) << "Found existing netsim.ini with gRPC endpoint: " << existing.grpc_endpoint;
+        auto conn = connect_fn_(existing.grpc_endpoint, absl::Seconds(5));
         if (conn.ok()) {
-            VLOG(1) << "Launcher connection to existing netsimd established at port: "
-                    << existing_port;
-            return conn;
+            VLOG(1) << "Launcher connection to existing netsimd established at: "
+                    << existing.grpc_endpoint;
+            return NetsimConnectionResult{
+                .grpc_client = *std::move(conn),
+                .ws_endpoint = std::move(existing.ws_endpoint),
+            };
         }
-        LOG(WARNING) << "Existing netsimd at port " << existing_port
+        LOG(WARNING) << "Existing netsimd at " << existing.grpc_endpoint
                      << " is unreachable or not a netsimd server (" << conn.status()
                      << "). Assuming stale discovery file; proceeding to launch a new instance.";
     }
@@ -255,31 +353,34 @@ absl::StatusOr<NetsimConnection_ptr> NetsimConnector::Run() {
 
     VLOG(1) << "No running netsimd found, launching netsimd...";
     RETURN_IF_ERROR(launch_netsimd_fn_());
-    if (auto port = WaitForNewPort(existing_port, absl::Seconds(15)); !port.ok()) {
-        LOG(WARNING) << "Failed to detect new netsimd port within 15s: " << port.status();
-        return port.status();
-    } else {
-        if (auto conn = connect_fn_(absl::StrCat("localhost:", *port), absl::Seconds(5));
-            conn.ok()) {
-            VLOG(1) << "Launcher connection to netsim established at port: " << *port;
-            return conn;
-        } else {
-            LOG(WARNING) << "Failed to connect to newly launched netsimd at port " << *port << ": "
-                         << conn.status();
-            return conn.status();
-        }
+    auto fresh = WaitForNewEndpoints(existing.grpc_endpoint, absl::Seconds(15));
+    if (!fresh.ok()) {
+        LOG(WARNING) << "Failed to detect new netsimd port within 15s: " << fresh.status();
+        return fresh.status();
     }
+    auto conn = connect_fn_(fresh->grpc_endpoint, absl::Seconds(5));
+    if (conn.ok()) {
+        VLOG(1) << "Launcher connection to netsim established at: " << fresh->grpc_endpoint;
+        return NetsimConnectionResult{
+            .grpc_client = *std::move(conn),
+            .ws_endpoint = std::move(fresh->ws_endpoint),
+        };
+    }
+    LOG(WARNING) << "Failed to connect to newly launched netsimd at " << fresh->grpc_endpoint
+                 << ": " << conn.status();
+    return conn.status();
 }
 
-absl::StatusOr<int> NetsimConnector::WaitForNewPort(int old_port, absl::Duration timeout) {
+absl::StatusOr<NetsimIniEndpoints> NetsimConnector::WaitForNewEndpoints(
+        std::string_view stale_grpc_endpoint, absl::Duration timeout) {
     const auto deadline = absl::Now() + timeout;
     constexpr auto kPollInterval = std::chrono::milliseconds(50);
 
     while (absl::Now() < deadline && !shutting_down_) {
-        int new_port = get_netsimd_port_fn_();
-        if (new_port != 0 && new_port != old_port) {
-            VLOG(1) << "netsim.ini updated with new grpc.port: " << new_port;
-            return new_port;
+        NetsimIniEndpoints fresh = read_netsimd_ini_fn_();
+        if (!fresh.grpc_endpoint.empty() && fresh.grpc_endpoint != stale_grpc_endpoint) {
+            VLOG(1) << "netsim.ini updated with new grpc.port: " << fresh.grpc_endpoint;
+            return fresh;
         }
         std::this_thread::sleep_for(kPollInterval);
     }

@@ -14,10 +14,14 @@
 
 #include "display_service.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -810,6 +814,144 @@ TEST_F(DisplayServiceTest, GetScreenshotPNGMmap) {
     EXPECT_EQ(pngData[1], 'P');
     EXPECT_EQ(pngData[2], 'N');
     EXPECT_EQ(pngData[3], 'G');
+}
+
+TEST_F(DisplayServiceTest, GetScreenshotPngMmapReusesReplyImageCapacityAndLeavesWireEmpty) {
+    static constexpr std::array<uint8_t, 8> kPngSignature = {0x89U, 'P',  'N',   'G',
+                                                             '\r',  '\n', 0x1AU, '\n'};
+    constexpr uint32_t kWidth = 640U;
+    constexpr uint32_t kHeight = 360U;
+    constexpr size_t kRgbaBytes = size_t{kWidth} * kHeight * 4U;
+    constexpr int kIterations = 20;
+
+    ASSERT_TRUE(mMultiDisplay->CreateDisplay(2, kWidth, kHeight, 320, 1).ok());
+
+    const std::string shm_name = GetTempSharedMemoryName("test_png_mmap_reuse");
+    SharedMemory mem(shm_name, kRgbaBytes);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+
+    ImageFormat mmap_request;
+    mmap_request.set_display(2);
+    mmap_request.set_format(ImageFormat::PNG);
+    mmap_request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    mmap_request.mutable_transport()->set_handle(shm_name);
+
+    Image reply;
+    const char* staged_ptr = nullptr;
+    size_t staged_capacity = 0U;
+
+    for (int i = 0; i < kIterations; ++i) {
+        std::memset(*mem, 0, kPngSignature.size());
+        ImageFormat iter_request = mmap_request;
+        if ((i % 2) == 1) {
+            iter_request.set_width(320);
+            iter_request.set_height(180);
+        }
+
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &iter_request, &reply));
+        EXPECT_TRUE(reply.image().empty()) << "at iteration " << i;
+        EXPECT_EQ(reply.format().format(), ImageFormat::PNG) << "at iteration " << i;
+        EXPECT_EQ(reply.format().transport().channel(), ImageTransport::MMAP)
+                << "at iteration " << i;
+        EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0)
+                << "at iteration " << i;
+
+        if (i == 0) {
+            staged_ptr = reply.image().data();
+            staged_capacity = reply.image().capacity();
+            ASSERT_GE(staged_capacity, kRgbaBytes / 8U);
+        } else {
+            EXPECT_EQ(reply.image().data(), staged_ptr) << "at iteration " << i;
+            EXPECT_EQ(reply.image().capacity(), staged_capacity) << "at iteration " << i;
+        }
+    }
+
+    // Reusing `reply` from a non-MMAP PNG call into an MMAP PNG call must reuse the
+    // existing buffer capacity and clear `reply.image()` so stale wire bytes are not sent.
+    ImageFormat wire_request;
+    wire_request.set_display(2);
+    wire_request.set_format(ImageFormat::PNG);
+    {
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &wire_request, &reply));
+    }
+    ASSERT_FALSE(reply.image().empty());
+    EXPECT_EQ(reply.image().data(), staged_ptr);
+
+    std::memset(*mem, 0, kPngSignature.size());
+    {
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &mmap_request, &reply));
+    }
+    EXPECT_TRUE(reply.image().empty());
+    EXPECT_EQ(reply.image().data(), staged_ptr);
+    EXPECT_EQ(reply.image().capacity(), staged_capacity);
+    EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0);
+}
+
+TEST_F(DisplayServiceTest, StreamScreenshotPngMmapWritesValidPngAndLeavesWireImageEmpty) {
+    static constexpr std::array<uint8_t, 8> kPngSignature = {0x89U, 'P',  'N',   'G',
+                                                             '\r',  '\n', 0x1AU, '\n'};
+    const std::string shm_name = GetTempSharedMemoryName("test_stream_png_mmap");
+    constexpr size_t kShmSize = size_t{100} * 50U * 4U;
+    SharedMemory mem(shm_name, kShmSize);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+    startFrames(1);
+
+    ImageFormat request;
+    request.set_display(1);
+    request.set_format(ImageFormat::PNG);
+    request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    request.mutable_transport()->set_handle(shm_name);
+
+    auto context = getContextWithTimeout(2s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    int count = 0;
+
+    while (reader->Read(&image) && count < 5) {
+        EXPECT_TRUE(image.image().empty()) << "at frame " << count;
+        EXPECT_EQ(image.format().format(), ImageFormat::PNG) << "at frame " << count;
+        EXPECT_EQ(image.format().transport().channel(), ImageTransport::MMAP)
+                << "at frame " << count;
+        EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0)
+                << "at frame " << count;
+        ++count;
+    }
+
+    ASSERT_EQ(count, 5);
+}
+
+TEST_F(DisplayServiceTest, GetScreenshotPngMmapClearsReplyImageWhenEncodedPngExceedsSharedMemory) {
+    // A 4x4 RGBA8888 display requires at least 64 bytes in createAllocator, whereas a valid
+    // 4x4 PNG stream (signature + IHDR + IDAT + IEND) exceeds 64 bytes and triggers the
+    // post-encode allocator bounds error.
+    constexpr uint32_t kTinyDim = 4U;
+    constexpr size_t kRawBytes = size_t{kTinyDim} * kTinyDim * 4U;
+    ASSERT_TRUE(mMultiDisplay->CreateDisplay(2, kTinyDim, kTinyDim, 320, 1).ok());
+
+    const std::string shm_name = GetTempSharedMemoryName("test_png_mmap_overflow");
+    SharedMemory mem(shm_name, kRawBytes);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+
+    ImageFormat request;
+    request.set_display(2);
+    request.set_format(ImageFormat::PNG);
+    request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    request.mutable_transport()->set_handle(shm_name);
+
+    Image reply;
+    reply.set_image("stale-wire-payload");
+    ServerContext server_ctx;
+    const Status status = mDisplayService->getScreenshot(&server_ctx, &request, &reply);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::OUT_OF_RANGE);
+    EXPECT_TRUE(reply.image().empty());
+    EXPECT_GT(reply.image().capacity(), 0U);
 }
 
 TEST_F(DisplayServiceTest, GetScreenshotMmapInvalidHandle) {

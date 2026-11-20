@@ -1426,6 +1426,18 @@ static void help_no_vulkan_composition(stralloc_t* out) {
     PRINTF(" Disables Vulkan host compositon.\n");
 }
 
+static void help_no_hw_video_decode(stralloc_t* out) {
+    PRINTF(" Decode and encode guest video (the\n"
+           " c2.goldfish.{h264,hevc,vp8,vp9,av1}.{decoder,encoder} components) on the host CPU\n"
+           " instead of the host GPU. By default the host codecs use the platform's video\n"
+           " engine when it is available (VideoToolbox on macOS, D3D11VA/Media Foundation or\n"
+           " NVDEC/NVENC on Windows, NVDEC/NVENC or VAAPI on Linux) and fall back to software\n"
+           " decoding/encoding otherwise. The environment variable\n"
+           " ANDROID_EMU_MEDIA_HW_DECODE=0 or =1 overrides this flag for both hardware video\n"
+           " decoders and encoders; ANDROID_EMU_VAAPI_DEVICE selects the VAAPI render node on\n"
+           " Linux.\n");
+}
+
 static void help_systemui_renderer(stralloc_t* out) {
     PRINTF(" Set guest side renderer backend. Available options: skiagl, skiavk, "
            "skiavkthreaded, graphite.\n");
@@ -1653,7 +1665,6 @@ static void help_vmodule(stralloc_t* out) {
 #define help_no_netsim_modem NULL         // NOLINT(readability-identifier-naming)
 #define help_netsim_stdout NULL           // NOLINT(readability-identifier-naming)
 #define help_netsim_startup_timeout NULL  // NOLINT(readability-identifier-naming)
-#define help_fishtank_stdout NULL         // NOLINT(readability-identifier-naming)
 #define help_verbose_grpc NULL            // NOLINT(readability-identifier-naming)
 #define help_strict_snapshot_load NULL    // NOLINT(readability-identifier-naming)
 #define help_V NULL                       // NOLINT(readability-identifier-naming)

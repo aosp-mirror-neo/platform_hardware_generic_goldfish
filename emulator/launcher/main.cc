@@ -129,6 +129,12 @@ R"(                           Welcome to goldfish
 }
 // clang-format on
 
+void ShowVersion() {
+    std::cout << absl::StrFormat("Android emulator version %s (build_id %s)\n",
+                                 goldfish::version::GetEmulatorVersion(),
+                                 goldfish::version::GetEmulatorBuildId());
+}
+
 void WarnAboutNoMetricsConsentInput() {
     printf("##############################################################################\n");
     printf("##                        WARNING - ACTION REQUIRED                         ##\n");
@@ -342,6 +348,18 @@ MainResult RunMain(int argc, char** argv) {
     const std::string unparsed_option_error =
             argc > 1 ? android_describe_unparsed_option(argv[1]) : std::string();
 
+    configureLogging(opts);
+    android_log_parse_warnings();
+
+    if (opts.version) {
+        if (!unparsed_option_error.empty()) {
+            LOG(ERROR) << unparsed_option_error;
+            return {.exit_code = 1};
+        }
+        ShowVersion();
+        return {.exit_code = 0};
+    }
+
 #ifdef _WIN32
     if (!opts.no_boot_anim && !opts.boot_anim) {
         opts.no_boot_anim = 1;
@@ -354,18 +372,8 @@ MainResult RunMain(int argc, char** argv) {
         opts.no_boot_anim = 0;
     }
 
-    configureLogging(opts);
-    android_log_parse_warnings();
-
     if (auto status = android::base::RaiseFileDescriptorLimit(); !status.ok()) {
         LOG(WARNING) << status;
-    }
-
-    if (opts.read_only && opts.wipe_data) {
-        LOG(ERROR) << "-read-only and -wipe-data cannot be used together. Omit -read-only to "
-                      "reset persistent AVD data with -wipe-data, or omit -wipe-data to launch a "
-                      "temporary -read-only session.";
-        return {.exit_code = 1};
     }
 
     if (!android::base::System::IsUtf8CodePage()) {
@@ -373,31 +381,6 @@ MainResult RunMain(int argc, char** argv) {
                       "Windows 11 or later with UTF-8 code page manifest support; non-ASCII "
                       "file paths and environment variables may not work correctly.";
     }
-
-#if defined(__linux__) || defined(__APPLE__)
-    constexpr std::string_view kXDG_RUNTIME_DIR_NAME = "XDG_RUNTIME_DIR";
-    auto* sys = android::base::System::Get();
-    std::string xdg_runtime_dir_val = sys->EnvGet(kXDG_RUNTIME_DIR_NAME);
-    if (xdg_runtime_dir_val.empty()) {
-        std::string default_runtime_dir = "/tmp";
-#if defined(__APPLE__)
-        if (std::string darwin_runtime_dir = sys->EnvGet("DARWIN_USER_TEMP_DIR");
-            !darwin_runtime_dir.empty()) {
-            default_runtime_dir = std::move(darwin_runtime_dir);
-        } else if (std::string darwin_temp_dir = sys->EnvGet("TMPDIR"); !darwin_temp_dir.empty()) {
-            default_runtime_dir = std::move(darwin_temp_dir);
-        }
-#endif
-        sys->SetEnvironmentVariable(std::string(kXDG_RUNTIME_DIR_NAME), default_runtime_dir);
-    } else {
-#if defined(__linux__)
-        // Bug: 454403989
-        // when systme has XDG_RUNTIME_DIR set, we need to pass it
-        // to ANDROID_EMULATOR_DISCOVERY_DIR; do nothing otherwise
-        sys->EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", xdg_runtime_dir_val);
-#endif
-    }
-#endif
 
     // Check that things exist so that we can error out early if necessary.
     auto emulator_paths = android::goldfish::ResolveEmulatorPaths(opts.verbose);
@@ -436,13 +419,38 @@ MainResult RunMain(int argc, char** argv) {
                   << "launched_by_android_cli=" << android::goldfish::IsAndroidCliDefined();
     }
 
-    if (android::goldfish::ShouldLaunchFishtank(opts) && !emulator_paths->HasFishtank()) {
-        LOG(ERROR) << "Fishtank (UI) is not available in the AOSP build. "
-                      "Please use the '-no-window' flag to run in headless mode.";
-        return {.exit_code = 1};
+    if (android::goldfish::ShouldLaunchDeviceHub(opts)) {
+        const bool is_embedded = opts.qt_hide_window != 0;
+        if (opts.no_grpc) {
+            if (is_embedded) {
+                LOG(WARNING) << "Skipping embedded Android Device Hub helper because '-no-grpc' is "
+                                "set; Extended Controls will be unavailable. Remove '-no-grpc' to "
+                                "enable Extended Controls.";
+            } else {
+                LOG(ERROR) << "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
+                              "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
+                              "'-no-window' to run in headless mode.";
+                return {.exit_code = 1};
+            }
+        } else if (!emulator_paths->HasAndroidDeviceHub()) {
+            const std::string expected_dir =
+                    (emulator_paths->launcher_directory / "android-device-hub").string();
+            if (is_embedded) {
+                LOG(WARNING) << "Skipping embedded Android Device Hub helper because the UI binary "
+                                "is missing under '"
+                             << expected_dir
+                             << "'; Extended Controls will be unavailable. Reinstall the Android "
+                                "Emulator package to restore Extended Controls.";
+            } else {
+                LOG(ERROR) << "Android Device Hub UI binary is missing under '" << expected_dir
+                           << "'. Reinstall the Android Emulator package, or pass '-no-window' to "
+                              "run in headless mode.";
+                return {.exit_code = 1};
+            }
+        }
     }
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    const auto session_id = ::goldfish::metrics::Uuid::Generate();
     auto metrics_writer_config = GetMetricsWriterConfig(opts, user_paths->user_directory);
     const auto crash_consent = metrics_writer_config.user_upload_consent
                                        ? android::crashreport::Consent::ALWAYS
@@ -450,7 +458,7 @@ MainResult RunMain(int argc, char** argv) {
     if (auto status = android::crashreport::CrashSystem::Get().Initialize({
             .handler_path = emulator_paths->crashpad_handler_binary,
             .process_type = android::crashreport::ProcessType::kLauncher,
-            .session_id = reporter->session_id(),
+            .session_id = session_id.ToString(),
             .upload_consent = crash_consent,
         });
         !status.ok()) {
@@ -462,7 +470,11 @@ MainResult RunMain(int argc, char** argv) {
     options.call_previous_handler = true;
     absl::InstallFailureSignalHandler(options);
 
+    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter and
+    // PlaystoreMetricsWriter register repeating timers on `event_loop` and
+    // cancel them when `reporter` is destroyed (including on early returns).
     auto event_loop = goldfish::async::LibuvEventLoop::Create("LauncherLoop");
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
 
     std::vector<std::string> crashed_metrics_sessions;
     if (metrics_writer_config.type == goldfish::metrics::MetricsWriterType::kStudio) {
@@ -613,7 +625,6 @@ MainResult RunMain(int argc, char** argv) {
     const fs::path vulkan_libdir = emulator_paths->lib64_directory / "vulkan";
     std::vector<goldfish::gpu::VulkanGpuDeviceInfo> host_gpus =
             goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, goldfish::gpu::GetHostVulkanIcd());
-    feature_flags->ApplyGpuFeaturePatterns(goldfish::gpu::ToHostGpuInfos(host_gpus));
     android::goldfish::PrelaunchResult prelaunch = android::goldfish::PreparePrelaunchSession({
         .avd = **avd,
         .opts = opts,

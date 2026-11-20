@@ -134,6 +134,18 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
             hasBootconfig ? "androidboot.qemu.hwcodec.hevcdec" : "qemu.hwcodec.hevcdec";
     std::string qemuHwcodecVpxdecProp =
             hasBootconfig ? "androidboot.qemu.hwcodec.vpxdec" : "qemu.hwcodec.vpxdec";
+    std::string qemuHwcodecAv1decProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.av1dec" : "qemu.hwcodec.av1dec";
+    std::string qemuHwcodecAvcencProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.avcenc" : "qemu.hwcodec.avcenc";
+    std::string qemuHwcodecHevcencProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.hevcenc" : "qemu.hwcodec.hevcenc";
+    std::string qemuHwcodecVp8encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.vp8enc" : "qemu.hwcodec.vp8enc";
+    std::string qemuHwcodecVp9encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.vp9enc" : "qemu.hwcodec.vp9enc";
+    std::string qemuHwcodecAv1encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.av1enc" : "qemu.hwcodec.av1enc";
     std::string androidbootLogcatProp = hasBootconfig ? "androidboot.logcat" : "qemu.logcat";
     std::string adbKeyProp = "androidboot.qemu.adb.pubkey";
     std::string avdNameProp = hasBootconfig ? "androidboot.qemu.avd_name" : "qemu.avd_name";
@@ -405,11 +417,30 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({qemuWifiProp, "1"});
     }
 
-    // Hardware decoder: disable for now
-    // TODO: make it work b/449741788
-    params.push_back({qemuHwcodecAvcdecProp, "0"});
-    params.push_back({qemuHwcodecHevcdecProp, "0"});
-    params.push_back({qemuHwcodecVpxdecProp, "0"});
+    // Host video decoding (c2.goldfish.{h264,hevc,vp8,vp9,av1}.decoder). The
+    // value tells the guest which transport reaches the host decoders: "2" is
+    // /dev/goldfish_address_space, whose frame sink renders through the
+    // legacy goldfish GPU, so it needs the legacy (non virtio-gpu) GPU path
+    // and not just the device (an API <= 36 AVD with MINIGBM runs virtio-gpu
+    // and the legacy renderer is not there); "3" is the vsock "media" pipe
+    // (HalPlug) on API >= 37. "0" keeps the guest on its software codecs.
+    // Shipped API 37 guest codecs that predate "3" compare against "2" and
+    // stay off. Guest codecs below API 37 do not know the pipe, so "3" is
+    // never advertised there.
+    const bool host_video_decoder = feature_flags.IsEnabled(S::HARDWARE_DECODER);
+    const char* hwcodec_value = !host_video_decoder                ? "0"
+                                : apiLevel >= kVirtioReadyApiLevel ? "3"
+                                : is_legacy                        ? "2"
+                                                                   : "0";
+    params.push_back({qemuHwcodecAvcdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecHevcdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecVpxdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecAv1decProp, hwcodec_value});
+    params.push_back({qemuHwcodecAvcencProp, hwcodec_value});
+    params.push_back({qemuHwcodecHevcencProp, hwcodec_value});
+    params.push_back({qemuHwcodecVp8encProp, hwcodec_value});
+    params.push_back({qemuHwcodecVp9encProp, hwcodec_value});
+    params.push_back({qemuHwcodecAv1encProp, hwcodec_value});
 
     if (hasShellConsole) {
         params.push_back({"androidboot.console", absl::StrFormat("%s0", kernelSerialPrefix)});

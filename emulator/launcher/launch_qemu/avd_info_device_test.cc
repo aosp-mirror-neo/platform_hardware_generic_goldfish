@@ -8,10 +8,13 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
+#include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
 #include "android/status/status_matcher_macros.h"
 #include "emulator_config.h"
@@ -63,6 +66,77 @@ TEST(AvdInfoDeviceTest, NoSnapshotUpdateTimeDisablesSnapshotUpdateTime) {
                         Eq("-device"),
                         ::testing::AllOf(::testing::HasSubstr("avdstart,"),
                                          ::testing::HasSubstr("snapshot_update_time=false"))));
+}
+
+// Hardware video decoding is on unless -no-hw-video-decode is passed; the
+// ANDROID_EMU_MEDIA_HW_DECODE environment variable overrides both, and
+// ANDROID_EMU_VAAPI_DEVICE is forwarded when set.
+TEST(AvdInfoDeviceTest, HwVideoDecodeDefaultsOn) {
+    base::TestSystem sys("");
+    FakeEmulator emu;
+    AvdInfoDevice dev(/*factory_boot=*/false);
+    EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ::testing::ElementsAre(Eq("-device"),
+                                       ::testing::AllOf(HasSubstr("hw_video_decode=true"),
+                                                        Not(HasSubstr("vaapi_device=")))));
+}
+
+TEST(AvdInfoDeviceTest, NoHwVideoDecodeFlagTurnsItOff) {
+    base::TestSystem sys("");
+    AndroidOptions opts{};
+    opts.no_hw_video_decode = true;
+    FakeEmulator emu(opts);
+    AvdInfoDevice dev(/*factory_boot=*/false);
+    EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ::testing::ElementsAre(Eq("-device"), HasSubstr("hw_video_decode=false")));
+}
+
+TEST(AvdInfoDeviceTest, HwVideoDecodeEnvOverridesFlag) {
+    base::TestSystem sys("");
+    sys.EnvSet(std::string(kHwVideoDecodeEnv), "1");
+    sys.EnvSet(std::string(kVaapiDeviceEnv), "/dev/dri/renderD129");
+    AndroidOptions opts{};
+    opts.no_hw_video_decode = true;
+    FakeEmulator emu(opts);
+    AvdInfoDevice dev(/*factory_boot=*/false);
+    EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ::testing::ElementsAre(
+                        Eq("-device"),
+                        ::testing::AllOf(HasSubstr("hw_video_decode=true"),
+                                         HasSubstr("vaapi_device=/dev/dri/renderD129"))));
+
+    sys.EnvSet(std::string(kHwVideoDecodeEnv), "0");
+    FakeEmulator emu_default;
+    AvdInfoDevice dev_default(/*factory_boot=*/false);
+    EXPECT_THAT(dev_default.initialize(emu_default.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev_default.getQemuParameters(emu_default.config()),
+                ::testing::ElementsAre(Eq("-device"), HasSubstr("hw_video_decode=false")));
+}
+
+TEST(AvdInfoDeviceTest, HwVideoDecodeInvalidEnvLogsFallbackAndVaapiEscapes) {
+    base::TestSystem sys("");
+    sys.EnvSet(std::string(kHwVideoDecodeEnv), "yes");
+    sys.EnvSet(std::string(kVaapiDeviceEnv), "/dev/dri/r\xc3\xa9nder,D129");
+    AndroidOptions opts{};
+    opts.no_hw_video_decode = true;
+    FakeEmulator emu(opts);
+    AvdInfoDevice dev(/*factory_boot=*/false);
+
+    absl::ScopedMockLog log;
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                         ::testing::AllOf(HasSubstr("Ignoring ANDROID_EMU_MEDIA_HW_DECODE=yes"),
+                                          HasSubstr("using 0"))));
+    log.StartCapturingLogs();
+    EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ::testing::ElementsAre(
+                        Eq("-device"),
+                        ::testing::AllOf(HasSubstr("hw_video_decode=false"),
+                                         HasSubstr("vaapi_device=/dev/dri/r\xc3\xa9nder,,D129"))));
+    log.StopCapturingLogs();
 }
 
 TEST(AvdInfoDeviceTest, SnapshotsEnabledByDefaultAndVersionPassedToPlugin) {

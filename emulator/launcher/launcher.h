@@ -60,13 +60,14 @@ struct LauncherConfig {
     ::goldfish::gpu::GpuSelection gpu_selection;
     ::goldfish::metrics::MetricsWriterConfig metrics_writer_config;
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
+    absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
 };
 
 // Runs the emulator launcher and enters the event loop.
 // Returns the exit status of the emulator, or an error status if startup failed.
 absl::StatusOr<int> RunLauncher(LauncherConfig config);
 
-inline bool ShouldLaunchFishtank(const AndroidOptions& opts) {
+inline bool ShouldLaunchDeviceHub(const AndroidOptions& opts) {
     return !opts.no_window;
 }
 

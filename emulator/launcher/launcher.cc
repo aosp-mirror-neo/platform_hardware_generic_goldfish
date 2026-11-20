@@ -33,6 +33,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/substitute.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
@@ -59,7 +61,7 @@
 #include "goldfish/network/endpoint.h"
 #include "goldfish/timezone/host_timezone.h"
 #include "host_info.h"
-#include "launch_fishtank.h"
+#include "launch_device_hub.h"
 #include "launch_netsimd.h"
 #include "launch_qemu/emulator_config.h"
 #include "launch_qemu/launch_qemu.h"
@@ -120,6 +122,7 @@ class Launcher {
     Launcher(LauncherConfig config)
             : config_(std::move(config))
             , use_netsim_(ShouldUseNetsim(config_))
+            , is_embedded_device_hub_(config_.opts.qt_hide_window != 0)
             , host_timezone_(::goldfish::timezone::GetHostTimezone()) {
         config_.signal_handlers->SetCallback(
                 [this](int signal) { forwarding_signal_handler(signal); });
@@ -129,10 +132,6 @@ class Launcher {
                         fail_startup(absl::Status(
                                 s.code(), absl::StrCat("Failed to set ports: ", s.message())));
                         return;
-                    }
-
-                    if (ShouldLaunchFishtank(config_.opts)) {
-                        config_.event_loop.Post([this] { launch_fishtank(); }).IgnoreError();
                     }
 
                     auto chardevs = std::make_shared<WhenAll<ChardevEndpoints>>(
@@ -162,15 +161,17 @@ class Launcher {
 
                             if (auto connection = connector.Run(); connection.ok()) {
                                 config_.event_loop
-                                        .Post([this, conn = *std::move(connection),
+                                        .Post([this, res = *std::move(connection),
                                                chardevs = std::move(chardevs)]() mutable {
                                             VLOG(1) << "Launcher connection to netsim established";
                                             if (netsimd_connector_thread_.joinable()) {
                                                 netsimd_connector_thread_.join();
                                             }
-                                            netsimd_connection_ = std::move(conn);
-                                            chardevs->MutableResults().netsim =
+                                            netsimd_connection_ = std::move(res.grpc_client);
+                                            chardevs->MutableResults().netsim_grpc =
                                                     netsimd_connection_->GetEndpoint().target();
+                                            chardevs->MutableResults().netsim_websocket =
+                                                    std::move(res.ws_endpoint);
                                         })
                                         .IgnoreError();
                             } else if (!shutting_down_) {
@@ -230,6 +231,7 @@ class Launcher {
             return;
         }
         qemu_shutdown_requested_ = true;
+        device_hub_discovery_timer_.reset();
         if (quickboot_save_enabled_ && !shutdown_snapshot_lock_.has_value()) {
             shutdown_snapshot_lock_ = config_.avd_session_lock.AcquireShutdownSnapshotLock();
         }
@@ -383,43 +385,149 @@ class Launcher {
         return absl::OkStatus();
     }
 
-    void fishtank_exit(int64_t exit_status, int term_signal) {
-        fishtank_process_.reset();
-        // `CheckAndLogFishtankExit` logs the exit and returns a non-OK status
-        // if Fishtank exited unexpectedly (outside launcher shutdown),
-        // indicating that the emulator session should fail or stop.
-        if (absl::Status status = ::goldfish::launcher::fishtank::CheckAndLogFishtankExit(
-                    exit_status, term_signal,
-                    /*shutdown_in_progress=*/shutting_down_ || qemu_shutdown_requested_);
-            !status.ok()) {
-            fail_or_stop_emulator(std::move(status));
+    static constexpr absl::Duration kDeviceHubDiscoveryPollInterval = absl::Milliseconds(50);
+
+    bool is_qemu_discovery_ready() const {
+        if (qemu_pid_ <= 0 || config_.user_paths.discovery_directory.empty()) {
+            return false;
+        }
+        const std::filesystem::path discovery_file =
+                config_.user_paths.discovery_directory / absl::StrCat("pid_", qemu_pid_, ".ini");
+        if (!android::base::file::exists(discovery_file)) {
+            return false;
+        }
+        auto size = android::base::file::file_size(discovery_file);
+        return size.ok() && size->Bytes() > 0;
+    }
+
+    void schedule_device_hub_launch() {
+        const absl::Time deadline = absl::Now() + config_.device_hub_discovery_timeout;
+        device_hub_discovery_timer_ = config_.event_loop.ScheduleRepeating(
+                [this, deadline]() -> bool {
+                    if (shutting_down_ || qemu_shutdown_requested_ || !emulator_process_) {
+                        return false;
+                    }
+                    if (is_qemu_discovery_ready()) {
+                        launch_device_hub();
+                        return false;
+                    }
+                    if (absl::Now() >= deadline) {
+                        const std::filesystem::path discovery_file =
+                                config_.user_paths.discovery_directory /
+                                absl::StrCat("pid_", qemu_pid_, ".ini");
+                        if (is_embedded_device_hub_) {
+                            LOG(WARNING)
+                                    << "Timed out after "
+                                    << absl::FormatDuration(config_.device_hub_discovery_timeout)
+                                    << " waiting for emulator discovery file '"
+                                    << discovery_file.string()
+                                    << "' before launching embedded Android Device Hub helper; "
+                                       "emulator continues running, and Extended Controls will be "
+                                       "unavailable. Re-run with '-verbose' to inspect QEMU gRPC "
+                                       "startup logs.";
+                            return false;
+                        }
+                        const std::string msg = absl::StrCat(
+                                "Timed out after ",
+                                absl::FormatDuration(config_.device_hub_discovery_timeout),
+                                " waiting for emulator discovery file '", discovery_file.string(),
+                                "' before launching Android Device Hub. Re-run with '-verbose' to "
+                                "inspect QEMU gRPC startup logs, or pass '-no-window' to run "
+                                "headless.");
+                        LOG(ERROR) << msg;
+                        fail_or_stop_emulator(absl::DeadlineExceededError(msg));
+                        return false;
+                    }
+                    return true;
+                },
+                absl::ZeroDuration(), kDeviceHubDiscoveryPollInterval);
+    }
+
+    void device_hub_exit(int64_t exit_status, int term_signal) {
+        device_hub_process_.reset();
+        const bool shutdown_in_progress = shutting_down_ || qemu_shutdown_requested_;
+        if (is_embedded_device_hub_) {
+            ::goldfish::launcher::device_hub::LogEmbeddedExit(exit_status, term_signal,
+                                                              shutdown_in_progress);
+            return;
+        }
+        const auto outcome = ::goldfish::launcher::device_hub::ClassifyWindowedExit(
+                exit_status, term_signal, shutdown_in_progress);
+        switch (outcome.disposition) {
+        case ::goldfish::launcher::device_hub::ExitDisposition::kIgnoredDuringShutdown:
+            return;
+        case ::goldfish::launcher::device_hub::ExitDisposition::kStopEmulatorCleanly:
+            if (auto* p = emulator_process_.get()) {
+                initiate_emulator_shutdown(*p, SIGTERM);
+            } else {
+                shutdown();
+            }
+            return;
+        case ::goldfish::launcher::device_hub::ExitDisposition::kUnexpectedFailure:
+            fail_or_stop_emulator(outcome.status);
+            return;
         }
     }
 
-    void launch_fishtank() {
-        if (shutting_down_) {
+    void launch_device_hub() {
+        if (shutting_down_ || qemu_shutdown_requested_) {
             return;
         }
-        if (auto fishtank_config = ::goldfish::launcher::fishtank::LaunchConfig(
-                    config_.emulator_paths.fishtank_binary, config_.avd->Name(),
-                    ports_.serial_number, config_.opts);
-            fishtank_config.ok()) {
-            if (auto s = config_.process_launcher->Launch(
-                        *std::move(fishtank_config),
-                        [this](int64_t status, int signal) { fishtank_exit(status, signal); });
-                s.ok()) {
-                fishtank_process_ = *std::move(s);
-                LOG(INFO) << "Running fishtank as pid: " << fishtank_process_->GetPid();
-            } else {
-                fail_startup(absl::Status(s.status().code(),
-                                          absl::StrCat("Fatal error whilst launching fishtank: ",
-                                                       s.status().message())));
+        const ::goldfish::launcher::device_hub::LaunchOptions launch_options{
+            .device_hub_binary = config_.emulator_paths.android_device_hub_binary,
+            .serial_number = ports_.serial_number,
+            .discovery_directory = config_.user_paths.discovery_directory,
+            .excluded_library_dirs =
+                    {
+                        config_.emulator_paths.library_directory,
+                        config_.emulator_paths.lib64_directory,
+                    },
+            .verbose = config_.opts.verbose != 0,
+        };
+        auto device_hub_config =
+                is_embedded_device_hub_
+                        ? ::goldfish::launcher::device_hub::BuildEmbeddedLaunchConfig(
+                                  launch_options)
+                        : ::goldfish::launcher::device_hub::BuildWindowedLaunchConfig(
+                                  launch_options);
+        if (!device_hub_config.ok()) {
+            if (is_embedded_device_hub_) {
+                LOG(WARNING) << "Failed to configure embedded Android Device Hub helper: "
+                             << device_hub_config.status().message()
+                             << " Emulator continues running without Extended Controls.";
+                return;
             }
-        } else {
-            fail_startup(absl::Status(fishtank_config.status().code(),
-                                      absl::StrCat("Fatal error whilst launching fishtank: ",
-                                                   fishtank_config.status().message())));
+            const std::string msg = absl::StrCat(
+                    "Failed to configure Android Device Hub launch: ",
+                    device_hub_config.status().message());
+            LOG(ERROR) << msg;
+            fail_or_stop_emulator(absl::Status(device_hub_config.status().code(), msg));
+            return;
         }
+        auto proc = config_.process_launcher->Launch(
+                *std::move(device_hub_config),
+                [this](int64_t status, int signal) { device_hub_exit(status, signal); });
+        if (!proc.ok()) {
+            if (is_embedded_device_hub_) {
+                LOG(WARNING) << "Failed to launch embedded Android Device Hub helper at '"
+                             << config_.emulator_paths.android_device_hub_binary.string()
+                             << "': " << proc.status().message()
+                             << "; emulator continues running, and Extended Controls will be "
+                                "unavailable. Verify executable permissions under "
+                                "'android-device-hub'.";
+                return;
+            }
+            const std::string msg = absl::StrCat(
+                    "Failed to launch Android Device Hub at '",
+                    config_.emulator_paths.android_device_hub_binary.string(),
+                    "': ", proc.status().message(),
+                    ". Verify executable permissions or pass '-no-window' to run headless.");
+            LOG(ERROR) << msg;
+            fail_or_stop_emulator(absl::Status(proc.status().code(), msg));
+            return;
+        }
+        device_hub_process_ = *std::move(proc);
+        LOG(INFO) << "Running Android Device Hub as pid: " << device_hub_process_->GetPid();
     }
 
     void netsimd_exit(int64_t exit_status, int term_signal) {
@@ -452,6 +560,7 @@ class Launcher {
         LOG(INFO) << "emulator exited with status " << exit_status << ", signal " << term_signal;
         qemu_shutdown_requested_ = false;
         qemu_shutdown_timeout_.reset();
+        device_hub_discovery_timer_.reset();
         emulator_exit_status_ = static_cast<int>(exit_status);
         emulator_process_.reset();
 
@@ -522,6 +631,14 @@ class Launcher {
                 LOG(INFO) << "Running emulator as pid: " << qemu_pid_;
                 report_host_info_metrics();
                 report_quickboot_metrics(emulator);
+                if (ShouldLaunchDeviceHub(config_.opts)) {
+                    if (is_embedded_device_hub_ &&
+                        (config_.opts.no_grpc || !config_.emulator_paths.HasAndroidDeviceHub())) {
+                        VLOG(1) << "Skipping embedded Android Device Hub helper launch";
+                    } else {
+                        schedule_device_hub_launch();
+                    }
+                }
             } else {
                 fail_startup(
                         absl::Status(s.status().code(),
@@ -557,8 +674,9 @@ class Launcher {
             return;
         }
 
-        // Shutdown fishtank if it's running.
-        if (auto* p = fishtank_process_.get()) {
+        device_hub_discovery_timer_.reset();
+        // Shut down Android Device Hub if it's running.
+        if (auto* p = device_hub_process_.get()) {
             p->Kill(SIGTERM);
         }
 
@@ -597,6 +715,7 @@ class Launcher {
     std::optional<android::base::file::ScopedFileLock> shutdown_snapshot_lock_;
     const LauncherConfig config_;
     const bool use_netsim_;
+    const bool is_embedded_device_hub_;
     // The zoneinfo name of the host timezone, or std::nullopt if it is unknown.
     const std::optional<std::string> host_timezone_;
 
@@ -609,9 +728,10 @@ class Launcher {
 
     std::thread netsimd_connector_thread_;
 
-    std::unique_ptr<::goldfish::async::ManagedProcess> fishtank_process_;
+    std::unique_ptr<::goldfish::async::ManagedProcess> device_hub_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> netsimd_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> emulator_process_;
+    ::goldfish::async::EventLoop::ScopedTimer device_hub_discovery_timer_;
     ::goldfish::async::EventLoop::ScopedTimer qemu_shutdown_timeout_;
     std::shared_ptr<ModemSimulatorService> modem_simulator_service_;
 

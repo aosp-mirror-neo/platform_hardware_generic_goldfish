@@ -40,11 +40,15 @@
 #include "goldfish/avd/global_event_loop.h"
 #include "goldfish/avd/gralloc_impl.h"
 #include "goldfish/avd/multidisplay_config.h"
+#include "goldfish/devices/media/media_device.h"
+#include "goldfish/devices/media/virtio_gpu_image_transfer.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
 #include "goldfish/devices/xr/xr_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/media/media_codec_core.h"
+#include "goldfish/media/media_codec_options.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
@@ -221,6 +225,18 @@ absl::Status AvdExtendedUniverse::Initialize() {
     DEVS::fingerprint::IFingerprintDevice::RegisterDevice(&avd_universe.GetFingerprintSensor(),
                                                           registry, client_loop, qemu_loop.get());
     DEVS::gps::IGpsDevice::RegisterDevice(&avd_universe.GetLocation(), registry, qemu_loop.get());
+    // Host video decoders: the API >= 37 guests reach them over the "media"
+    // pipe (older guests never open it), the API <= 36 ones through the
+    // goldfish_address_space media subdevice, which is created on a guest
+    // ping inside the device model and takes the process-wide defaults.
+    const ::goldfish::media::MediaCodecOptions media_options{
+        .allow_hw_decode = avd_props.hw_video_decode,
+        .hw_device = avd_props.vaapi_device,
+    };
+    ::goldfish::media::MediaCodecCore::SetDefaultOptions(media_options);
+    DEVS::media::IMediaDevice::RegisterDevice(registry, client_loop, qemu_loop.get(),
+                                              DEVS::media::MakeVirtioGpuImageTransfer(),
+                                              media_options);
 
     auto multi_display_device =
             std::make_shared<DEVS::multidisplay::MultiDisplayDevice>(client_loop, qemu_loop.get());
@@ -231,7 +247,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
     std::string emulatedCameraProp;
     DEVS::camera::RegisterDevice(&avd_universe.GetSensorsPhysicalModel(), registry,
                                  &emulatedCameraProp, avd_props.hw_config,
-                                 avd_props.avd_content_path, []() { return GetGrallocImpl(); });
+                                 avd_props.avd_content_path, avd_props.avd_api,
+                                 []() { return GetGrallocImpl(); });
 
     auto props = devices::boot::IBootPropertiesDevice::MakeProperties(
             BuildBootPropertiesMap(avd_props, emulatedCameraProp));

@@ -15,12 +15,16 @@
 
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
 #include "absl/time/time.h"
+
+#include "uv.h"
 
 using namespace std::chrono_literals;
 
@@ -29,13 +33,49 @@ ABSL_FLAG(int64_t, exit, 0, "The exit code to return");
 
 ABSL_FLAG(std::string, msg_std_out, "", "Message to output on stdout");
 ABSL_FLAG(std::string, msg_std_err, "", "Message to output on stderr");
+ABSL_FLAG(std::vector<std::string>, print_env, {},
+          "Comma-separated environment variable names to print to stdout as NAME=VALUE or "
+          "NAME=<unset>");
+
+namespace {
+
+std::optional<std::string> ReadEnvVar(const std::string& name) {
+    size_t size = 256;
+    std::string value(size, '\0');
+    int res = uv_os_getenv(name.c_str(), value.data(), &size);
+    if (res == UV_ENOBUFS) {
+        value.resize(size);
+        res = uv_os_getenv(name.c_str(), value.data(), &size);
+    }
+    if (res != 0) {
+        return std::nullopt;
+    }
+    value.resize(size);
+    return value;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     absl::ParseCommandLine(argc, argv);
     std::string msg = absl::GetFlag(FLAGS_msg_std_out);
     std::string err = absl::GetFlag(FLAGS_msg_std_err);
+    std::vector<std::string> env_names = absl::GetFlag(FLAGS_print_env);
 
     if (!msg.empty()) {
         std::cout << msg;
+        std::flush(std::cout);
+    }
+
+    for (const std::string& env_name : env_names) {
+        const std::optional<std::string> val = ReadEnvVar(env_name);
+        if (val.has_value()) {
+            std::cout << env_name << "=" << *val << "\n";
+        } else {
+            std::cout << env_name << "=<unset>\n";
+        }
+    }
+    if (!env_names.empty()) {
         std::flush(std::cout);
     }
 

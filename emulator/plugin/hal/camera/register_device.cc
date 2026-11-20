@@ -27,12 +27,13 @@
 #include "absl/log/log.h"
 
 #include "android/base/system.h"
-
 #include "goldfish/camera_image_providers/virtualscene/virtualscene.h"
-#include "goldfish/devices/cable/error_plug.h"
 #include "goldfish/devices/camera/camera_device.h"
 #include "goldfish/devices/camera/camera_device_enumerator.h"
 #include "goldfish/devices/camera/camera_image_provider_registry.h"
+#include "goldfish/devices/camera/camera_protocol_base.h"
+#include "goldfish/devices/camera/create_camera_device.h"
+#include "goldfish/devices/camera/gas_camera_client.h"
 #include "goldfish/devices/camera/get_guest_emulated_camera_property.h"
 #include "goldfish/parsing/from_chars.h"
 #include "goldfish/parsing/get_key_value_str.h"
@@ -42,7 +43,6 @@
 namespace goldfish::devices::camera {
 using namespace std::literals;
 
-using goldfish::devices::cable::ErrorPlug;
 using goldfish::devices::cable::PlugPtr;
 using goldfish::devices::cable::SocketPtr;
 
@@ -50,6 +50,28 @@ using goldfish::parsing::GetKeyValueStr;
 using goldfish::parsing::Split2;
 
 namespace {
+
+// Minimum Android API level whose camera HAL uses the GAS wire protocol
+// (`GasQemuCamera` / `EmulatedQemuCamera3`) instead of `SerialCameraClient`.
+constexpr int kGasCameraMinApiLevel = 30;
+
+// Replies with a `ko:<message>` response to every query instead of closing the
+// pipe with EOF, preventing an infinite busy-spin in shipped API <= 36 guests'
+// `libqemupipe.ranchu` `qemu_pipe_read_fully` (b/583831902).
+struct CameraErrorPlug final : public CameraProtocolBase {
+    CameraErrorPlug(SocketPtr socket, std::string errorMessage)
+            : CameraProtocolBase(std::move(socket)), mErrorMessage(std::move(errorMessage)) {}
+
+  protected:
+    bool processQuery(std::string_view /*query*/, std::string_view /*params*/) override {
+        sendResponse(/*okko=*/false, mErrorMessage);
+        return true;
+    }
+
+  private:
+    const std::string mErrorMessage;
+};
+
 bool addImageProviderInfo(CameraImageProviderRegistry& dst, const std::string_view id,
                           const std::string_view params, const bool isBackFacing,
                           const sensors::PhysicalModel* physicalModel) {
@@ -87,14 +109,27 @@ bool addImageProviderInfo(CameraImageProviderRegistry& dst, const std::string_vi
     return true;
 }
 
-PlugPtr createCameraDevice(SocketPtr socket, const std::string_view params,
-                           const CameraImageProviderRegistry& registry,
-                           const GrallocProvider& grallocProvider) {
-    GrallocDetailsPtr grallocDetails = grallocProvider();
-    if (!grallocDetails) {
-        VLOG(1) << "Can't instantiate gralloc details.";
-err:
-        return std::make_shared<ErrorPlug>(std::move(socket));
+}  // namespace
+
+PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
+                               const CameraImageProviderRegistry& registry, const int avdApi,
+                               const GrallocProvider& grallocProvider) {
+    auto makeErrorPlug = [&socket](std::string msg) -> PlugPtr {
+        return std::make_shared<CameraErrorPlug>(std::move(socket), std::move(msg));
+    };
+
+    GrallocDetailsPtr grallocDetails = grallocProvider ? grallocProvider() : nullptr;
+    if (!grallocDetails || grallocDetails->GetType() == GrallocType::kNone) {
+        LOG(WARNING) << "Can't instantiate gralloc details.";
+        return makeErrorPlug("Gralloc is not available");
+    }
+
+    const GrallocType grallocType = grallocDetails->GetType();
+    if (grallocType == GrallocType::kGoldfishAddressSpace && avdApi > 0 &&
+        avdApi < kGasCameraMinApiLevel) {
+        LOG(WARNING) << "Camera protocol for API " << avdApi
+                     << " (SerialCameraClient) is not implemented.";
+        return makeErrorPlug("Unsupported camera protocol");
     }
 
     constexpr std::string_view kParamName = "name"sv;
@@ -102,40 +137,53 @@ err:
     const std::optional<std::string_view> maybeIndexStr = GetKeyValueStr(params, kParamName);
     if (!maybeIndexStr) {
         VLOG(1) << "Can't find the '" << kParamName << "' in '" << params << "'.";
-        goto err;
+        return makeErrorPlug("Missing 'name' parameter");
     }
 
-    const std::string_view indexStr = std::move(maybeIndexStr.value());
+    const std::string_view indexStr = maybeIndexStr.value();
     const std::optional<size_t> maybeIndex = parsing::FromChars<size_t>(indexStr);
     if (!maybeIndex) {
         VLOG(1) << "Can't parse the camera index from '" << indexStr << "'.";
-        goto err;
+        return makeErrorPlug("Invalid 'name' parameter");
     }
 
     const size_t index = maybeIndex.value();
     const CameraImageProviderInfoCpp* infoCpp = registry[index];
     if (!infoCpp) {
         VLOG(1) << "Can't find the camera with index=" << index << " in the registry.";
-        goto err;
+        return makeErrorPlug("Camera not found");
     }
 
     const CameraImageProviderInfo& info = infoCpp->getInfo();
-    const CameraImageProviderVtbl* vtbl;
+    if (grallocType == GrallocType::kGoldfishAddressSpace &&
+        (info.supportedFrameSizes == nullptr || info.supportedFrameSizesNum == 0U)) {
+        VLOG(1) << "Camera with index=" << index << " has no supported frame dimensions.";
+        return makeErrorPlug("Camera has no supported frame dimensions");
+    }
+
+    const CameraImageProviderVtbl* vtbl = nullptr;
     void* imageProvider = (info.vtbl->create)(&info, &vtbl);
-    if (!imageProvider) {
+    if (!imageProvider || !vtbl) {
         VLOG(1) << "Can't create an image provider for camera with index=" << index << ".";
-        goto err;
+        return makeErrorPlug("Cannot create camera image provider");
+    }
+
+    if (grallocType == GrallocType::kGoldfishAddressSpace) {
+        std::vector<CameraImageProviderRect> supportedSizes(
+                info.supportedFrameSizes, info.supportedFrameSizes + info.supportedFrameSizesNum);
+        return std::make_shared<GasCameraClient>(std::move(socket), imageProvider, vtbl,
+                                                 std::move(grallocDetails),
+                                                 std::move(supportedSizes));
     }
 
     return std::make_shared<CameraDevice>(std::move(socket), imageProvider, vtbl,
                                           std::move(grallocDetails));
 }
 
-}  // namespace
-
 void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegistry* registry,
                     std::string* emulatedCameraProp, const android::goldfish::HardwareConfig& hw,
-                    const std::filesystem::path& avdContentPath, GrallocProvider grallocProvider) {
+                    const std::filesystem::path& avdContentPath, const int avdApi,
+                    GrallocProvider grallocProvider) {
     if (const std::string launcherDir =
                 android::base::System::Get()->EnvGet("ANDROID_EMULATOR_LAUNCHER_DIR");
         !launcherDir.empty()) {
@@ -175,16 +223,16 @@ void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegis
 
     registry->RegisterQemuDevice(std::string(CameraDeviceBase::kServiceName),
                                  [imageProvidersRegistry = std::move(imageProvidersRegistry),
-                                  grallocProvider = std::move(grallocProvider)](
+                                  avdApi, grallocProvider = std::move(grallocProvider)](
                                          SocketPtr socket, const std::shared_ptr<PingTopic>&,
                                          const std::string_view params) -> PlugPtr {
                                      if (params.empty()) {
                                          return std::make_shared<CameraDeviceEnumerator>(
                                                  std::move(socket), imageProvidersRegistry);
                                      } else {
-                                         return createCameraDevice(std::move(socket), params,
-                                                                   *imageProvidersRegistry,
-                                                                   grallocProvider);
+                                         return CreateCameraDevicePlug(std::move(socket), params,
+                                                                       *imageProvidersRegistry,
+                                                                       avdApi, grallocProvider);
                                      }
                                  });
 }

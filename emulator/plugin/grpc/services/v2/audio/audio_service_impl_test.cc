@@ -537,6 +537,109 @@ TEST_F(AudioServiceTest, SpeakerWriterBoundsQueueUnderClientBackpressure) {
     writer->OnDone();
 }
 
+TEST_F(AudioServiceTest, SpeakerWriterRecyclesChunkBuffersAcrossPcm16AndFloat32Writes) {
+    constexpr size_t kLargeSamples = 960U;  // 10 ms at 48 kHz stereo (exceeds std::string SSO).
+    constexpr size_t kSmallSamples = 480U;  // 5 ms at 48 kHz stereo.
+    constexpr int kIterations = 32;
+
+    for (SampleFormat format :
+         {SampleFormat::SAMPLE_FORMAT_PCM16_BIT, SampleFormat::SAMPLE_FORMAT_F32_BIT}) {
+        test_reset_audio_stubs();
+        clock_.Set(absl::Nanoseconds(1'000'000'000LL));
+
+        auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+                AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+                AudioServiceImpl::kDefaultSpeakerChannelCount, format);
+
+        const size_t bytes_per_sample =
+                (format == SampleFormat::SAMPLE_FORMAT_F32_BIT) ? sizeof(float) : sizeof(int16_t);
+        const size_t large_payload_bytes = kLargeSamples * bytes_per_sample;
+
+        // Seed a recycled message carrying a stale Unicode source_id and pre-sized pcm_data buffer
+        // to verify both buffer reuse and field sanitization on AcquireMessage().
+        AudioChunk seeded;
+        seeded.set_source_id("stale-source_测试_🚀_é");
+        seeded.mutable_pcm_data()->assign(large_payload_bytes, 'x');
+        const char* expected_buf_ptr = seeded.pcm_data().data();
+        const size_t expected_capacity = seeded.pcm_data().capacity();
+        writer->RecycleMessage(std::move(seeded));
+        ASSERT_EQ(writer->RecycleQueueSize(), 1U);
+
+        std::vector<int16_t> samples(kLargeSamples);
+        for (int iter = 0; iter < kIterations; ++iter) {
+            const size_t count = ((iter % 2) == 0) ? kLargeSamples : kSmallSamples;
+            const auto marker = static_cast<int16_t>(100 + iter);
+            std::fill_n(samples.begin(), count, marker);
+
+            test_simulate_qemu_audio_output(samples.data(),
+                                            static_cast<int>(count * sizeof(int16_t)));
+
+            ASSERT_NE(writer->last_write_msg, nullptr) << "at iter " << iter;
+            EXPECT_FALSE(writer->last_write_msg->has_source_id()) << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().size(), count * bytes_per_sample)
+                    << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().data(), expected_buf_ptr)
+                    << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().capacity(), expected_capacity)
+                    << "at iter " << iter;
+
+            if (format == SampleFormat::SAMPLE_FORMAT_PCM16_BIT) {
+                int16_t first_sample = 0;
+                std::memcpy(&first_sample, writer->last_write_msg->pcm_data().data(),
+                            sizeof(first_sample));
+                EXPECT_EQ(first_sample, marker) << "at iter " << iter;
+            } else {
+                float first_sample = 0.0F;
+                std::memcpy(&first_sample, writer->last_write_msg->pcm_data().data(),
+                            sizeof(first_sample));
+                EXPECT_FLOAT_EQ(first_sample, static_cast<float>(marker) / 32768.0F)
+                        << "at iter " << iter;
+            }
+
+            writer->OnWriteDone(true);
+            EXPECT_EQ(writer->RecycleQueueSize(), 1U) << "at iter " << iter;
+            AdvanceClock(absl::Milliseconds(10));
+        }
+
+        writer->OnDone();
+    }
+}
+
+TEST_F(AudioServiceTest, SpeakerWriterRecyclesEvictedChunksUnderClientBackpressure) {
+    constexpr size_t kSamplesPerChunk = 960U;  // 1,920 B PCM16 payload.
+    constexpr size_t kTotalBursts = AudioServiceImpl::kMaxPendingSpeakerChunks + 20U;
+
+    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
+
+    std::vector<int16_t> samples(kSamplesPerChunk);
+    for (size_t i = 0; i < kTotalBursts; ++i) {
+        std::fill(samples.begin(), samples.end(), static_cast<int16_t>(i));
+        test_simulate_qemu_audio_output(samples.data(),
+                                        static_cast<int>(samples.size() * sizeof(int16_t)));
+        EXPECT_LE(writer->QueueSize(), AudioServiceImpl::kMaxPendingSpeakerChunks + 1U);
+        EXPECT_LE(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+    }
+
+    // Under backpressure, evicted tail chunks populate the recycle pool (1 stays recycled after
+    // the final AcquireMessage() + eviction pair) and draining fills up to
+    // kMaxRecycledSpeakerChunks.
+    EXPECT_GE(writer->RecycleQueueSize(), 1U);
+    while (writer->QueueSize() > 0U) {
+        writer->OnWriteDone(true);
+        EXPECT_LE(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+    }
+    EXPECT_EQ(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+
+    int16_t tail_sample = 0;
+    std::memcpy(&tail_sample, writer->written_messages.back().pcm_data().data(),
+                sizeof(tail_sample));
+    EXPECT_EQ(tail_sample, static_cast<int16_t>(kTotalBursts - 1U));
+
+    writer->OnDone();
+}
+
 TEST_F(AudioServiceTest, SpeakerWriterFinishesWithErrorWhenQemuCaptureStartFails) {
     test_set_fail_add_capture(1);
     auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(

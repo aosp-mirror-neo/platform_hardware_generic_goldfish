@@ -14,7 +14,10 @@
 
 #pragma once
 
-#include "absl/status/status.h"
+#include <memory>
+#include <string>
+
+#include "absl/status/statusor.h"
 
 #include "android/emulation/control/emulator_grpc_client.h"
 
@@ -22,5 +25,7 @@ namespace goldfish::netsim {
 
 absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
 get_connected_netsim_grpc_client();
+
+absl::StatusOr<std::string> get_netsim_websocket_endpoint();
 
 }  // namespace goldfish::netsim

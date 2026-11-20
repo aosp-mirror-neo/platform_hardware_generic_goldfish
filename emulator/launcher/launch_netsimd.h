@@ -36,6 +36,19 @@ namespace android::goldfish::netsim {
 using NetsimConnection_ptr =
         std::unique_ptr<android::emulation::control::BlockingEmulatorGrpcClient>;
 
+struct NetsimIniEndpoints {
+    std::string grpc_endpoint;
+    std::string ws_endpoint;
+};
+
+struct NetsimConnectionResult {
+    NetsimConnection_ptr grpc_client;
+    std::string ws_endpoint;
+};
+
+std::filesystem::path GetNetsimDiscoveryDir();
+NetsimIniEndpoints ReadNetsimIni();
+
 absl::StatusOr<::goldfish::async::LaunchConfig> netsimd_launch_config(
         const std::filesystem::path& netsim_binary, const AndroidOptions& opts,
         const FeatureFlags& feature_flags);
@@ -45,28 +58,27 @@ class NetsimConnector {
     using LaunchNetsimdFn = std::function<absl::Status()>;
     using ConnectFn = std::function<absl::StatusOr<NetsimConnection_ptr>(
             const std::string& endpoint, absl::Duration deadline)>;
-    using PortReaderFn = std::function<int()>;
+    using IniReaderFn = std::function<NetsimIniEndpoints()>;
 
     NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop, const std::atomic<bool>& shutting_down,
                     std::optional<std::string> force_existing_netsimd_endpoint,
                     ConnectFn connect_fn = ConnectToNetsim,
-                    PortReaderFn port_reader_fn = ReadNetsimPort);
+                    IniReaderFn ini_reader_fn = ReadNetsimIni);
 
-    absl::StatusOr<NetsimConnection_ptr> Run();
+    absl::StatusOr<NetsimConnectionResult> Run();
 
     static absl::StatusOr<NetsimConnection_ptr> ConnectToNetsim(const std::string& endpoint,
                                                                 absl::Duration connection_deadline);
 
   private:
-    static int ReadNetsimPort();
-
-    absl::StatusOr<int> WaitForNewPort(int stale_port, absl::Duration timeout);
+    absl::StatusOr<NetsimIniEndpoints> WaitForNewEndpoints(std::string_view stale_grpc_endpoint,
+                                                           absl::Duration timeout);
 
     LaunchNetsimdFn launch_netsimd_fn_;
     const std::atomic<bool>& shutting_down_;
     std::optional<std::string> force_existing_netsimd_endpoint_;
     ConnectFn connect_fn_;
-    PortReaderFn get_netsimd_port_fn_;
+    IniReaderFn read_netsimd_ini_fn_;
 };
 
 }  // namespace android::goldfish::netsim

@@ -17,6 +17,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -71,7 +72,10 @@ class GoldfishGpuTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        GetGoldfishGpu().SetBar1AccessCallbacks(nullptr, nullptr);
         GetGoldfishGpu().Stop();
+        EXPECT_FALSE(renderer_->WasAnyAsgDestroyedAfterStop());
+        EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
         SetRenderLibFactoryForTesting(nullptr);
     }
 
@@ -855,6 +859,444 @@ TEST_F(GoldfishGpuTest, SameSessionReloadRetiresOldBlobAfterLoad) {
     ASSERT_OK(GetGoldfishGpu().PingAsg(new_blob));
 
     GetGoldfishGpu().CloseAsg(new_blob);
+    WaitForAsgDestroysForTesting();
+    EXPECT_EQ(renderer_->DestroyCount(restored_consumer), 1);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// Regression test for b/584581856: CloseAsg() runs on QEMU's call_rcu thread
+// with the BQL held even during normal runtime (SnapshotPhase::kRunning).
+// addressSpaceGraphicsConsumerDestroy() joins the consumer's RenderThread,
+// which may itself wait on the BQL (via BAR 1 unmap, guest vCPU ring drain, or
+// ProcessCleanupThread lock chains). CloseAsg() must therefore wake the
+// consumer with kExit and return immediately without blocking on
+// addressSpaceGraphicsConsumerDestroy(), and Quiesce()/PreLoad() must drain
+// any in-flight async consumer destroy before snapshotting/reloading.
+TEST_F(GoldfishGpuTest, CloseAsgWhileRunningDoesNotBlockCallerUnderBql) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const consumer = renderer_->asg_consumers[0].get();
+    auto on_unavailable_read = renderer_->asg_consumers[0]->info.callbacks.onUnavailableRead;
+
+    absl::Notification render_thread_exited;
+    std::thread render_thread([&]() {
+        EXPECT_EQ(on_unavailable_read(), gfxstream::AsgOnUnavailableReadStatus::kExit);
+        render_thread_exited.Notify();
+    });
+
+    absl::Notification destroy_started;
+    absl::Notification bql_released;
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = &destroy_started;
+        renderer_->allow_destroy_to_finish = &bql_released;
+    }
+
+    absl::Notification close_asg_returned;
+    std::thread call_rcu([&]() {
+        GetGoldfishGpu().CloseAsg(blob);
+        close_asg_returned.Notify();
+    });
+
+    // CloseAsg() must return while `bql_released` is still unnotified, and must
+    // wake the consumer's onUnavailableRead() with kExit immediately.
+    EXPECT_TRUE(close_asg_returned.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    EXPECT_TRUE(render_thread_exited.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    EXPECT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    // Release the simulated BQL while Quiesce() drains the in-flight destroy.
+    std::thread releaser([&]() {
+        absl::SleepFor(absl::Milliseconds(50));
+        bql_released.Notify();
+    });
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
+    EXPECT_TRUE(renderer_->asg_consumers.empty());
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+
+    call_rcu.join();
+    render_thread.join();
+    releaser.join();
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = nullptr;
+        renderer_->allow_destroy_to_finish = nullptr;
+    }
+}
+
+// Runtime CloseAsg() consumer teardown must finish before Stop() calls
+// renderer->stop(/*wait=*/true), never while/after the renderer is stopped.
+TEST_F(GoldfishGpuTest, StopDrainsRuntimeClosedAsgBeforeStoppingRenderer) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const consumer = renderer_->asg_consumers[0].get();
+
+    absl::Notification destroy_started;
+    absl::Notification allow_destroy;
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = &destroy_started;
+        renderer_->allow_destroy_to_finish = &allow_destroy;
+    }
+
+    GetGoldfishGpu().CloseAsg(blob);
+    ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    absl::Notification stop_finished;
+    std::thread stopper([&]() {
+        GetGoldfishGpu().Stop();
+        stop_finished.Notify();
+    });
+
+    // Stop() must block draining the runtime-closed ASG consumer BEFORE calling
+    // renderer->stop(true).
+    EXPECT_FALSE(stop_finished.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+    EXPECT_FALSE(renderer_->stopped.load(std::memory_order_acquire));
+
+    allow_destroy.Notify();
+    EXPECT_TRUE(stop_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    stopper.join();
+
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
+    EXPECT_TRUE(renderer_->stopped.load(std::memory_order_acquire));
+    EXPECT_FALSE(renderer_->WasAnyAsgDestroyedAfterStop());
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = nullptr;
+        renderer_->allow_destroy_to_finish = nullptr;
+    }
+}
+
+// Quiesce() must drain runtime-closed ASG consumer teardowns without blocking
+// on a pending GLProcessPipe cleanup (which waits for guest render threads that
+// cannot exit while vCPUs are halted for snapshot capture).
+TEST_F(GoldfishGpuTest, QuiesceDrainsRuntimeAsgDestroyWithoutBlockingOnProcessCleanup) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    absl::Notification proc_cleanup_started;
+    absl::Notification allow_proc_cleanup;
+    {
+        absl::MutexLock lock(&renderer_->proc_cleanup_mu);
+        renderer_->on_proc_cleanup_started = &proc_cleanup_started;
+        renderer_->allow_proc_cleanup_to_finish = &allow_proc_cleanup;
+    }
+
+    const uint64_t puid = GetGoldfishGpu().CreateProcessContext();
+    GetGoldfishGpu().DestroyProcessContext(puid);
+    ASSERT_TRUE(proc_cleanup_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const consumer = renderer_->asg_consumers[0].get();
+    GetGoldfishGpu().CloseAsg(blob);
+
+    // Quiesce() must complete promptly even while cleanupProcGLObjects(puid) is
+    // blocked, and must still drain the runtime-closed ASG consumer teardown.
+    absl::Notification quiesce_finished;
+    std::thread quiescer([&]() {
+        EXPECT_OK(GetGoldfishGpu().Quiesce("snap"));
+        quiesce_finished.Notify();
+    });
+    EXPECT_TRUE(quiesce_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    quiescer.join();
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
+
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    allow_proc_cleanup.Notify();
+    WaitForProcessCleanupsForTesting();
+    ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
+    EXPECT_EQ(renderer_->cleaned_puids[0], puid);
+    {
+        absl::MutexLock lock(&renderer_->proc_cleanup_mu);
+        renderer_->on_proc_cleanup_started = nullptr;
+        renderer_->allow_proc_cleanup_to_finish = nullptr;
+    }
+}
+
+// PreLoad() must drain in-flight runtime CloseAsg() consumer teardowns before
+// calling renderer->preLoad().
+TEST_F(GoldfishGpuTest, PreLoadDrainsRuntimeClosedAsgBeforePreLoadingRenderer) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const consumer = renderer_->asg_consumers[0].get();
+
+    absl::Notification destroy_started;
+    absl::Notification allow_destroy;
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = &destroy_started;
+        renderer_->allow_destroy_to_finish = &allow_destroy;
+    }
+
+    GetGoldfishGpu().CloseAsg(blob);
+    ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    absl::Notification pre_load_finished;
+    std::thread pre_loader([&]() {
+        EXPECT_OK(GetGoldfishGpu().PreLoad("snap"));
+        pre_load_finished.Notify();
+    });
+
+    EXPECT_FALSE(pre_load_finished.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+    EXPECT_FALSE(renderer_->pre_loaded.load(std::memory_order_acquire));
+
+    allow_destroy.Notify();
+    EXPECT_TRUE(pre_load_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    pre_loader.join();
+
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
+    EXPECT_TRUE(renderer_->pre_loaded.load(std::memory_order_acquire));
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = nullptr;
+        renderer_->allow_destroy_to_finish = nullptr;
+    }
+}
+
+// If a concurrent call_rcu CloseAsg() runs after Quiesce() entered kQuiesced
+// (for example, while Quiesce() is draining an earlier runtime ASG destroy)
+// and before PauseAll()/WaitAllPaused(), the newly retired consumer's render
+// thread is still live and must also be paused and waited-for before Quiesce()
+// returns, without saving the retired blob into the snapshot.
+TEST_F(GoldfishGpuTest, QuiescePausesAndWaitsForAsgClosedConcurrentlyWhileDraining) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob1,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob1));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob2,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob2));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 2U);
+    void* const consumer1 = renderer_->asg_consumers[0].get();
+    auto* const consumer2 = renderer_->asg_consumers[1].get();
+
+    absl::Notification destroy1_started;
+    absl::Notification allow_destroy1;
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = &destroy1_started;
+        renderer_->allow_destroy_to_finish = &allow_destroy1;
+    }
+
+    // Close blob1 while running so its destroy blocks on the worker loop.
+    GetGoldfishGpu().CloseAsg(blob1);
+    ASSERT_TRUE(destroy1_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    // Start Quiesce(): it transitions phase_ to kQuiesced and blocks waiting
+    // for blob1's in-flight destroy before PauseAll()/WaitAllPaused().
+    absl::Notification quiesce_finished;
+    std::thread quiescer([&]() {
+        EXPECT_OK(GetGoldfishGpu().Quiesce("snap"));
+        quiesce_finished.Notify();
+    });
+    // Wait deterministically until Quiesce() has entered SnapshotPhase::kQuiesced
+    // under mu_ (ReadColorBuffer flips from OK to UNAVAILABLE at the exact same
+    // `!phase_.IsRunning()` transition that CloseAsg() checks), while Quiesce()
+    // remains blocked in FlushAsgDestroyLoop() on blob1.
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    uint8_t probe_pixel[4] = {};
+    while (GetGoldfishGpu().ReadColorBuffer(1, 1, 1, probe_pixel, sizeof(probe_pixel)).ok()) {
+        ASSERT_LT(absl::Now(), deadline) << "Timed out waiting for Quiesce() to enter kQuiesced";
+        std::this_thread::yield();
+    }
+    ASSERT_THAT(GetGoldfishGpu().ReadColorBuffer(1, 1, 1, probe_pixel, sizeof(probe_pixel)),
+                StatusIs(absl::StatusCode::kUnavailable));
+    EXPECT_FALSE(quiesce_finished.HasBeenNotified());
+
+    // Concurrent call_rcu CloseAsg(blob2) sees !phase_.IsRunning() and retires
+    // blob2 before PauseAll() runs.
+    GetGoldfishGpu().CloseAsg(blob2);
+    EXPECT_EQ(renderer_->DestroyCount(consumer2), 0);
+
+    // Unblock blob1's destroy so Quiesce() proceeds through PauseAll/WaitAllPaused.
+    {
+        absl::MutexLock lock(&renderer_->destroy_mu);
+        renderer_->on_destroy_started = nullptr;
+        renderer_->allow_destroy_to_finish = nullptr;
+    }
+    allow_destroy1.Notify();
+    EXPECT_TRUE(quiesce_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    quiescer.join();
+
+    EXPECT_EQ(renderer_->DestroyCount(consumer1), 1);
+    // Retired blob2's consumer must have been paused AND waited-for in Quiesce().
+    ASSERT_TRUE(consumer2->pre_saved);
+    EXPECT_EQ(consumer2->save_calls, 1);
+    EXPECT_EQ(consumer2->info.callbacks.onUnavailableRead(),
+              gfxstream::AsgOnUnavailableReadStatus::kPauseForSnapshot);
+
+    // PreSave/Save must NOT write retired blob2 a second time into the snapshot,
+    // and PostSave must unpark and destroy consumer2 cleanly.
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap"));
+    EXPECT_EQ(consumer2->save_calls, 1);
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap"));
+    EXPECT_EQ(renderer_->DestroyCount(consumer2), 1);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap"));
+    ASSERT_OK(GetGoldfishGpu().Load("snap", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap"));
+    EXPECT_TRUE(renderer_->asg_consumers.empty());
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// Regression test for CloseAsg() racing PostSave() / ResumeAll(): QEMU drops
+// the BQL around PostSave(), so call_rcu can run CloseAsg() while ResumeAll()
+// is calling addressSpaceGraphicsConsumerPostSave(consumer). CloseAsg() must
+// stay in retire mode until ResumeAll() completes rather than destroying the
+// consumer concurrently on `asg_destroy_loop_`.
+TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostSaveRetiresUntilResumeFinishes) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(blob));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const consumer = renderer_->asg_consumers[0].get();
+
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap"));
+    (void)meta;
+
+    absl::Notification post_save_started;
+    absl::Notification allow_post_save;
+    {
+        absl::MutexLock lock(&renderer_->resume_hook_mu);
+        renderer_->on_post_save_started = &post_save_started;
+        renderer_->allow_post_save_to_finish = &allow_post_save;
+    }
+
+    std::thread post_saver([&]() { EXPECT_OK(GetGoldfishGpu().PostSave("snap")); });
+    ASSERT_TRUE(post_save_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    // PostSave() is currently inside addressSpaceGraphicsConsumerPostSave(consumer).
+    // A concurrent CloseAsg(blob) must retire `blob` instead of destroying
+    // `consumer` concurrently on `asg_destroy_loop_`.
+    GetGoldfishGpu().CloseAsg(blob);
+    WaitForAsgDestroysForTesting();
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 0);
+
+    allow_post_save.Notify();
+    post_saver.join();
+    {
+        absl::MutexLock lock(&renderer_->resume_hook_mu);
+        renderer_->on_post_save_started = nullptr;
+        renderer_->allow_post_save_to_finish = nullptr;
+    }
+
+    EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// Regression test for CloseAsg() racing PostLoad() / ReloadRingConfigs(): QEMU
+// drops the BQL around PostLoad(), so call_rcu can run CloseAsg() while
+// ReloadRingConfigs() is calling addressSpaceGraphicsConsumerReloadRingConfig().
+// CloseAsg() must stay in retire mode until ReloadRingConfigs() and resumeAll()
+// complete rather than destroying the consumer concurrently on `asg_destroy_loop_`.
+TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostLoadRetiresUntilReloadFinishes) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob old_blob,
+            GetGoldfishGpu().CreateAsgBlob(gfxstream::kAsgConsumerRingStorageSize + 65536));
+    ASSERT_OK(GetGoldfishGpu().StartAsg(old_blob));
+
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap"));
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap"));
+    ASSERT_OK_AND_ASSIGN(
+            const AsgBlob restored_blob,
+            GetGoldfishGpu().RestoreAsgBlob(old_blob.context_handle,
+                                            gfxstream::kAsgConsumerRingStorageSize + 65536));
+    GetGoldfishGpu().CloseAsg(old_blob);
+    ASSERT_OK(GetGoldfishGpu().Load("snap", meta.data(), meta.size()));
+    ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
+    void* const restored_consumer = renderer_->asg_consumers[0].get();
+
+    absl::Notification reload_started;
+    absl::Notification allow_reload;
+    {
+        absl::MutexLock lock(&renderer_->resume_hook_mu);
+        renderer_->on_reload_ring_started = &reload_started;
+        renderer_->allow_reload_ring_to_finish = &allow_reload;
+    }
+
+    std::thread post_loader([&]() { EXPECT_OK(GetGoldfishGpu().PostLoad("snap")); });
+    ASSERT_TRUE(reload_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+    // PostLoad() is currently inside addressSpaceGraphicsConsumerReloadRingConfig().
+    GetGoldfishGpu().CloseAsg(restored_blob);
+    WaitForAsgDestroysForTesting();
+    EXPECT_EQ(renderer_->DestroyCount(restored_consumer), 0);
+
+    allow_reload.Notify();
+    post_loader.join();
+    {
+        absl::MutexLock lock(&renderer_->resume_hook_mu);
+        renderer_->on_reload_ring_started = nullptr;
+        renderer_->allow_reload_ring_to_finish = nullptr;
+    }
+
+    EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
     EXPECT_EQ(renderer_->DestroyCount(restored_consumer), 1);
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
 }
@@ -1160,6 +1602,276 @@ TEST_F(GoldfishGpuTest, ReadColorBufferValidatesStateAndReadsLivePixels) {
     renderer_->virtio_gpu_ops_enabled = false;
     EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(GoldfishGpuTest, UploadYuv420FrameForwardsToVirtioGpuOpsWithColorAspects) {
+    constexpr uint32_t kW = 8;
+    constexpr uint32_t kH = 4;
+    std::vector<uint8_t> i420(kW * kH * 3 / 2);
+    for (size_t i = 0; i < i420.size(); ++i) {
+        i420[i] = static_cast<uint8_t>(i * 7);
+    }
+    const YuvColorAspects bt2020{.primaries = 6, .range = 2, .transfer = 3};
+
+    // Before Start(): no renderer.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("not started")));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    // A renderer without the ops table (e.g. a stripped-down backend).
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kUnimplemented));
+    renderer_->EnableVirtioGpuOps();
+
+    // Argument validation happens before touching the renderer.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(0, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("handle 0")));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size() - 1, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("bytes")));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, nullptr, i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, 0, kH, i420.data(), 0, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimensions")));
+    // Odd dimensions floor the chroma planes (7x3: 21 + 2 * 3 * 1 bytes), as
+    // gfxstream reads YUV_420_888; 7 * 3 * 3 / 2 = 31 bytes is wrong.
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, 7, 3, i420.data(), 31, bt2020),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("needs 27 bytes")));
+    EXPECT_TRUE(renderer_->YuvUpdates().empty());
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, 7, 3, i420.data(), 27, bt2020));
+    ASSERT_EQ(renderer_->YuvUpdates().size(), 1U);
+    EXPECT_EQ(renderer_->YuvUpdates()[0].width, 7);
+    renderer_->ClearYuvUpdates();
+
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020));
+    std::vector<MockRenderer::YuvUpdate> updates = renderer_->YuvUpdates();
+    ASSERT_EQ(updates.size(), 1U);
+    const MockRenderer::YuvUpdate& u = updates[0];
+    EXPECT_EQ(u.handle, 7U);
+    EXPECT_EQ(u.x, 0);
+    EXPECT_EQ(u.y, 0);
+    EXPECT_EQ(u.width, static_cast<int>(kW));
+    EXPECT_EQ(u.height, static_cast<int>(kH));
+    EXPECT_EQ(u.fwk_format, 2U);   // FRAMEWORK_FORMAT_YUV_420_888
+    EXPECT_EQ(u.format, 0x1908U);  // GL_RGBA
+    EXPECT_EQ(u.type, 0x1401U);    // GL_UNSIGNED_BYTE
+    // gfxstream ignores the aspects, so a BT.2020 frame arrives re-encoded as
+    // (and described as) limited-range BT.601.
+    EXPECT_EQ(u.pixels.size(), i420.size());
+    EXPECT_NE(u.pixels, i420);
+    EXPECT_EQ(u.meta_type, 1U);
+    EXPECT_EQ(u.meta_primaries, 4U);
+    EXPECT_EQ(u.meta_range, 2U);
+    EXPECT_EQ(u.meta_transfer, 3U);
+
+    // Defaults are BT.601 limited range.
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(8, kW, kH, i420.data(), i420.size(),
+                                                 YuvColorAspects{}));
+    updates = renderer_->YuvUpdates();
+    ASSERT_EQ(updates.size(), 2U);
+    EXPECT_EQ(updates[1].handle, 8U);
+    EXPECT_EQ(updates[1].pixels, i420);  // already BT.601 limited: passed through
+    EXPECT_EQ(updates[1].meta_primaries, 4U);
+    EXPECT_EQ(updates[1].meta_range, 2U);
+    EXPECT_EQ(updates[1].meta_transfer, 3U);
+
+    // While quiesced for a snapshot (render threads parked) the upload is
+    // refused rather than queued behind a parked thread; it works again once
+    // the snapshot operation is over.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("renderer")));
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020));
+
+    // Same during a pre-load: the ColorBuffers are being replaced.
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap"));
+    EXPECT_THAT(GetGoldfishGpu().UploadYuv420Frame(7, kW, kH, i420.data(), i420.size(), bt2020),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+    EXPECT_EQ(renderer_->YuvUpdates().size(), 3U);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// The renderer always converts uploads as limited-range BT.601, so frames in
+// another encoding are re-encoded first: decoding the uploaded bytes as
+// limited-range BT.601 must give the colors the source encoding meant.
+TEST_F(GoldfishGpuTest, UploadYuv420FrameReencodesToBt601Limited) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    renderer_->EnableVirtioGpuOps();
+
+    struct Rgb {
+        double r, g, b;
+    };
+    const auto decode = [](double y8, double u8, double v8, double kr, double kb, bool full) {
+        const double y = full ? y8 / 255.0 : (y8 - 16.0) / 219.0;
+        const double cb = (u8 - 128.0) / (full ? 255.0 : 224.0);
+        const double cr = (v8 - 128.0) / (full ? 255.0 : 224.0);
+        const double kg = 1.0 - kr - kb;
+        const double r = y + 2.0 * (1.0 - kr) * cr;
+        const double b = y + 2.0 * (1.0 - kb) * cb;
+        return Rgb{r, (y - kr * r - kb * b) / kg, b};
+    };
+    struct Case {
+        YuvColorAspects aspects;
+        double kr, kb;
+        bool full;
+    };
+    const Case cases[] = {
+        {{.primaries = 4, .range = 1, .transfer = 3}, 0.299, 0.114, true},     // BT.601 full
+        {{.primaries = 1, .range = 2, .transfer = 3}, 0.2126, 0.0722, false},  // BT.709 limited
+        {{.primaries = 1, .range = 1, .transfer = 3}, 0.2126, 0.0722, true},   // BT.709 full
+        {{.primaries = 6, .range = 2, .transfer = 3}, 0.2627, 0.0593, false},  // BT.2020 limited
+    };
+    // 4x2 luma with one chroma sample per 2x2 block; the odd 3x3 frame checks
+    // that the last row and column reuse the nearest chroma sample.
+    const std::vector<uint8_t> frame = {40, 90, 160, 220, 60, 120, 180, 235, 100, 170, 150, 90};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(absl::StrCat("primaries ", c.aspects.primaries, " range ", c.aspects.range));
+        renderer_->ClearYuvUpdates();
+        ASSERT_OK(
+                GetGoldfishGpu().UploadYuv420Frame(7, 4, 2, frame.data(), frame.size(), c.aspects));
+        const std::vector<MockRenderer::YuvUpdate> updates = renderer_->YuvUpdates();
+        ASSERT_EQ(updates.size(), 1U);
+        const std::vector<uint8_t>& out = updates[0].pixels;
+        ASSERT_EQ(out.size(), frame.size());
+        EXPECT_EQ(updates[0].meta_primaries, 4U);
+        EXPECT_EQ(updates[0].meta_range, 2U);
+        for (int i = 0; i < 8; ++i) {
+            const int chroma = (i % 4) / 2;
+            const Rgb want =
+                    decode(frame[i], frame[8 + chroma], frame[10 + chroma], c.kr, c.kb, c.full);
+            const Rgb got = decode(out[i], out[8 + chroma], out[10 + chroma], 0.299, 0.114, false);
+            // 8-bit rounding of three samples; values outside [0, 1] cannot be
+            // represented and are not compared.
+            if (want.r < 0.0 || want.r > 1.0 || want.g < 0.0 || want.g > 1.0 || want.b < 0.0 ||
+                want.b > 1.0) {
+                continue;
+            }
+            EXPECT_NEAR(got.r, want.r, 2.5 / 255.0) << "pixel " << i;
+            EXPECT_NEAR(got.g, want.g, 2.5 / 255.0) << "pixel " << i;
+            EXPECT_NEAR(got.b, want.b, 2.5 / 255.0) << "pixel " << i;
+        }
+    }
+
+    // 3x3: 9 luma bytes and one chroma sample per plane.
+    const std::vector<uint8_t> odd = {16, 50, 90, 120, 150, 180, 200, 220, 235, 128, 128};
+    renderer_->ClearYuvUpdates();
+    ASSERT_OK(GetGoldfishGpu().UploadYuv420Frame(7, 3, 3, odd.data(), odd.size(),
+                                                 YuvColorAspects{.primaries = 1}));
+    ASSERT_EQ(renderer_->YuvUpdates().size(), 1U);
+    // Neutral chroma: grey stays grey, so the bytes are unchanged.
+    EXPECT_EQ(renderer_->YuvUpdates()[0].pixels, odd);
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+// Several vCPU threads upload at once while the QEMU main thread quiesces and
+// resumes the GPU: the facade lock is only held for the renderer pointer copy,
+// and each call sees either RUNNING (upload recorded) or a FAILED_PRECONDITION,
+// never a torn state. Run under --config=tsan.
+TEST_F(GoldfishGpuTest, UploadYuv420FrameConcurrentWithQuiesce) {
+    constexpr uint32_t kW = 4;
+    constexpr uint32_t kH = 2;
+    const std::vector<uint8_t> i420(kW * kH * 3 / 2, 0x55);
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+    renderer_->EnableVirtioGpuOps();
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 200;
+    std::atomic<bool> go{false};
+    std::atomic<int> ok_count{0};
+    std::atomic<int> refused{0};
+    std::atomic<int> other{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < kPerThread; ++i) {
+                const absl::Status st = GetGoldfishGpu().UploadYuv420Frame(
+                        static_cast<uint32_t>(100 + t), kW, kH, i420.data(), i420.size(),
+                        YuvColorAspects{});
+                if (st.ok()) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (absl::IsFailedPrecondition(st)) {
+                    refused.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    other.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
+        GetGoldfishGpu().OnSnapshotOperationFinished();
+    }
+    for (std::thread& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(other.load(), 0);
+    EXPECT_EQ(ok_count.load() + refused.load(), kThreads * kPerThread);
+    EXPECT_EQ(renderer_->YuvUpdates().size(), static_cast<size_t>(ok_count.load()));
+    ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+TEST_F(GoldfishGpuTest, Bar1AccessCallbacksForwardAndResetCleanly) {
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(0, 4));
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    EXPECT_FALSE(GetGoldfishGpu().WriteBar1Mapping(0, payload, sizeof(payload)));
+
+    std::vector<uint8_t> backing(16, 0);
+    constexpr uint64_t kMappedOffset = 0x10000;
+    GetGoldfishGpu().SetBar1AccessCallbacks(
+            [&](uint64_t bar_offset, uint64_t size) {
+                return bar_offset >= kMappedOffset && size <= backing.size() &&
+                       (bar_offset - kMappedOffset) <= backing.size() - size;
+            },
+            [&](uint64_t bar_offset, const void* src, size_t size) {
+                if (bar_offset < kMappedOffset || size > backing.size() ||
+                    (bar_offset - kMappedOffset) > backing.size() - size) {
+                    return false;
+                }
+                if (size > 0) {
+                    std::memcpy(backing.data() + (bar_offset - kMappedOffset), src, size);
+                }
+                return true;
+            });
+
+    EXPECT_TRUE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_TRUE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset + 4, sizeof(payload)));
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset + 14, sizeof(payload)));
+    EXPECT_TRUE(GetGoldfishGpu().WriteBar1Mapping(kMappedOffset + 4, payload, sizeof(payload)));
+    EXPECT_EQ(backing[4], 1);
+    EXPECT_EQ(backing[5], 2);
+    EXPECT_EQ(backing[6], 3);
+    EXPECT_EQ(backing[7], 4);
+
+    // Partial callback registration must report HasBar1Access() == false.
+    GetGoldfishGpu().SetBar1AccessCallbacks([](uint64_t, uint64_t) { return true; }, nullptr);
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+
+    GetGoldfishGpu().SetBar1AccessCallbacks(nullptr, nullptr);
+    EXPECT_FALSE(GetGoldfishGpu().HasBar1Access());
+    EXPECT_FALSE(GetGoldfishGpu().IsBar1MappingValid(kMappedOffset, 4));
+    EXPECT_FALSE(GetGoldfishGpu().WriteBar1Mapping(kMappedOffset, payload, sizeof(payload)));
 }
 
 }  // namespace

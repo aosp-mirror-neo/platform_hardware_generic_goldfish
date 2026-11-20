@@ -315,6 +315,57 @@ TEST(AsgBlobTableTest, OnUnavailableReadBlocksUntilWork) {
     render_thread.join();
 }
 
+TEST(AsgBlobTableTest, MarkExitingAndHasConsumerWakesBlockedReader) {
+    auto entry = std::make_shared<AsgConsumerEntry>();
+    EXPECT_FALSE(entry->MarkExitingAndHasConsumer());
+
+    auto live = std::make_shared<AsgConsumerEntry>();
+    {
+        absl::MutexLock lock(&live->mu);
+        live->consumer = reinterpret_cast<void*>(0x1);
+    }
+    absl::Notification returned;
+    std::thread render_thread([&] {
+        EXPECT_EQ(live->OnUnavailableRead(), gfxstream::AsgOnUnavailableReadStatus::kExit);
+        returned.Notify();
+    });
+    EXPECT_FALSE(returned.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+    EXPECT_TRUE(live->MarkExitingAndHasConsumer());
+    EXPECT_TRUE(returned.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    render_thread.join();
+}
+
+TEST(AsgBlobTableTest, PauseWaitAndResumeIncludeRetiredEntries) {
+    MockRenderer renderer;
+    AsgBlobTable table = MakeTable();
+    ASSERT_OK_AND_ASSIGN(const AsgBlob blob, table.Create(kBlobSize));
+    ASSERT_OK(table.Start(&renderer, blob));
+    auto* const consumer = renderer.asg_consumers[0].get();
+
+    // Retiring before PauseAll() keeps the consumer live in retired_; PauseAll,
+    // WaitAllPaused, and ResumeAll must still drive it while SortedIds omits it.
+    EXPECT_EQ(table.Close(blob, /*retire=*/true), nullptr);
+    EXPECT_TRUE(table.SortedIds().empty());
+
+    table.PauseAll(renderer);
+    EXPECT_TRUE(consumer->pre_saved);
+    EXPECT_EQ(consumer->info.callbacks.onUnavailableRead(),
+              gfxstream::AsgOnUnavailableReadStatus::kPauseForSnapshot);
+
+    std::vector<uint8_t> sink_bytes;
+    BufferStream sink(&sink_bytes);
+    table.WaitAllPaused(renderer, &sink);
+    EXPECT_EQ(consumer->save_calls, 1);
+
+    table.ResumeAll(renderer);
+    EXPECT_TRUE(consumer->post_saved);
+    EXPECT_EQ(consumer->info.callbacks.onUnavailableRead(),
+              gfxstream::AsgOnUnavailableReadStatus::kResumeAfterSnapshot);
+
+    table.DrainRetired(&renderer);
+    EXPECT_EQ(renderer.DestroyCount(consumer), 1);
+}
+
 // An RCU-deferred Close() (BQL held) racing a PreLoad that dropped the BQL
 // must destroy the consumer exactly once. Interleaving forced: the pre-load
 // path is inside addressSpaceGraphicsConsumerDestroy() (held open by

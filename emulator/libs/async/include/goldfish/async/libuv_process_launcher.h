@@ -51,6 +51,10 @@ class UvProcessLauncher : public ProcessLauncher {
 
     void ForgetProcess(const ManagedProcess& process) override;
 
+    // Must be called on the event loop thread. Returns true while any piped
+    // stdout/stderr stream has not yet reached EOF and been released.
+    bool HasActivePipesForTesting() const { return !pipes_.empty(); }
+
   private:
     class UvPipe;
     friend class UvPipe;

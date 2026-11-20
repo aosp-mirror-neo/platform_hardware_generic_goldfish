@@ -53,6 +53,15 @@ class FakeGoldfishGpu : public IGoldfishGpu {
     void SetMemoryMappingCallbacks(MapUserMemoryCallback /*map_cb*/,
                                    UnmapUserMemoryCallback /*unmap_cb*/,
                                    ResolveDmaHostAddrCallback /*resolve_dma_cb*/) override {}
+    void SetBar1AccessCallbacks(IsBar1MappingValidCallback /*is_valid_cb*/,
+                                WriteBar1MappingCallback /*write_cb*/) override {}
+    bool HasBar1Access() const override { return false; }
+    bool IsBar1MappingValid(uint64_t /*bar_offset*/, uint64_t /*size*/) const override {
+        return false;
+    }
+    bool WriteBar1Mapping(uint64_t /*bar_offset*/, const void* /*src*/, size_t /*size*/) override {
+        return false;
+    }
     absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t /*size*/) override {
         return absl::UnimplementedError("unused");
     }
@@ -85,6 +94,23 @@ class FakeGoldfishGpu : public IGoldfishGpu {
         return false;
     }
     int GetDisplayActiveConfig() const override { return -1; }
+    absl::Status UploadYuv420Frame(uint32_t handle, uint32_t width, uint32_t height,
+                                   const uint8_t* i420, size_t size,
+                                   const YuvColorAspects& aspects) override {
+        const size_t expected = static_cast<size_t>(width) * height +
+                                2 * static_cast<size_t>(width / 2) * (height / 2);
+        if (i420 == nullptr || size != expected) {
+            return absl::InvalidArgumentError("UploadYuv420Frame: size does not match I420 frame");
+        }
+        // FNV-1a over the frame so tests can compare it with the CPU path.
+        uint64_t hash = 0xcbf29ce484222325ULL;
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= i420[i];
+            hash *= 0x100000001b3ULL;
+        }
+        yuv_uploads.push_back(YuvUpload{handle, width, height, aspects, hash});
+        return yuv_upload_status;
+    }
     absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback /*on_host_data*/,
                                                 OpenglesWritableCallback /*on_writable*/) override {
         return absl::UnimplementedError("unused");
@@ -98,6 +124,18 @@ class FakeGoldfishGpu : public IGoldfishGpu {
         return absl::UnimplementedError("unused");
     }
     void CloseOpenglesPipe(uint32_t /*id*/) override {}
+
+    // Every UploadYuv420Frame() call with a well-formed frame, in order.
+    struct YuvUpload {
+        uint32_t handle = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        YuvColorAspects aspects;
+        uint64_t checksum = 0;  // FNV-1a of the I420 bytes
+    };
+    std::vector<YuvUpload> yuv_uploads;
+    // What UploadYuv420Frame() returns after recording (tests simulate -gpu off).
+    absl::Status yuv_upload_status = absl::OkStatus();
 };
 
 }  // namespace goldfish::legacy

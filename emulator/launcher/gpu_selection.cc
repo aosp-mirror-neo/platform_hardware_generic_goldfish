@@ -181,16 +181,6 @@ bool UsesVirtioGpu(const ::android::goldfish::Avd& avd,
     };
 }
 
-std::vector<::android::goldfish::HostGpuInfo> ToHostGpuInfos(
-        std::span<const VulkanGpuDeviceInfo> gpus) {
-    std::vector<::android::goldfish::HostGpuInfo> infos;
-    infos.reserve(gpus.size());
-    for (const auto& gpu : gpus) {
-        infos.push_back(ToHostGpuInfo(gpu));
-    }
-    return infos;
-}
-
 HostVulkanDriverEvalOptions MakeHostVulkanDriverEvalOptions(
         const AndroidOptions& opts, const ::android::goldfish::FeatureFlags& feature_flags) {
     using S = android_studio::EmulatorFeatureFlagState;
@@ -350,9 +340,8 @@ std::optional<VulkanGpuDeviceInfo> SelectVulkanGpuDevice(
 
 GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions& opts,
                        const ::android::goldfish::FeatureFlags& feature_flags,
-                       std::vector<VulkanGpuDeviceInfo> host_gpus) {
-    std::optional<VulkanGpuDeviceInfo> probed_host_gpu = SelectVulkanGpuDevice(host_gpus);
-
+                       std::vector<VulkanGpuDeviceInfo> host_gpus,
+                       std::optional<VulkanGpuDeviceInfo> probed_host_gpu) {
     // Check command line and AVD options, use auto by default.
     const std::string user_gpu_mode = opts.gpu ? std::string(opts.gpu) : "";
     const std::string avd_gpu_mode = avd.Hw().hw_gpu_mode;

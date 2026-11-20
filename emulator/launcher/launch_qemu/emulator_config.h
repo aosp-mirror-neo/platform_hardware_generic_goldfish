@@ -33,7 +33,8 @@ struct EmulatorPorts {
 };
 
 struct ChardevEndpoints {
-    std::string netsim;
+    std::string netsim_grpc;
+    std::string netsim_websocket;
     std::string modem_simulator;
     int modem_simulator_host_id = 0;
 };

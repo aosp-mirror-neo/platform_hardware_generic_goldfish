@@ -20,6 +20,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -557,13 +558,12 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
             return AbslStatusToGrpcStatus(dims.status());
         }
         out_dims = *dims;
-        std::vector<uint8_t> png_bytes;
-        const bool png_ok =
-                needs_side_channel
-                        ? ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
-                                                         rgba->data(), png_bytes)
-                        : ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
-                                                         rgba->data(), *reply->mutable_image());
+        // Stage into *reply->mutable_image() even for MMAP: streamScreenshot
+        // reuses a single Image reply across frames, so clearing png_out after
+        // copying to SharedMemory keeps wire size 0 while retaining capacity.
+        std::string& png_out = *reply->mutable_image();
+        const bool png_ok = ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                           rgba->data(), png_out);
         rgba.reset();
         if (!png_ok) {
             return Status(grpc::StatusCode::INTERNAL,
@@ -573,11 +573,13 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
                                           display->Id(), out_dims.width, out_dims.height));
         }
         if (needs_side_channel) {
-            auto allocated_pixels = allocator(reply, png_bytes.size());
+            absl::StatusOr<uint8_t*> allocated_pixels = allocator(reply, png_out.size());
             if (!allocated_pixels.ok()) {
+                png_out.clear();
                 return AbslStatusToGrpcStatus(allocated_pixels.status());
             }
-            std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
+            std::memcpy(*allocated_pixels, png_out.data(), png_out.size());
+            png_out.clear();
         }
     } else {
         const ReadFormat read_fmt =

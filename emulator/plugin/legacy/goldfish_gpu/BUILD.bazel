@@ -27,6 +27,9 @@ cc_library(
     name = "facade",
     srcs = ["goldfish_gpu.cc"],
     deps = [
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
         "//emulator/libs/os",
         "//emulator/libs/status_macros",
         "//emulator/libs/system",

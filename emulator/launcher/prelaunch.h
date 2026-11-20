@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -46,7 +47,8 @@ using PrelaunchResult = std::variant<PrelaunchSession, PrelaunchExit>;
 
 using GpuSelectorFn = std::function<::goldfish::gpu::GpuSelection(
         const Avd&, const AndroidOptions&, const FeatureFlags&,
-        std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>)>;
+        std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
+        std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)>;
 
 struct PrelaunchInputs {
     Avd& avd;
@@ -56,16 +58,19 @@ struct PrelaunchInputs {
     HostEnvironmentProbes host_probes = HostEnvironmentProbes::Default();
     AvdLockOptions lock_options{};
     std::vector<::goldfish::gpu::VulkanGpuDeviceInfo> host_gpus{};
-    GpuSelectorFn select_gpu_fn = nullptr;
+    GpuSelectorFn select_gpu_fn = &::goldfish::gpu::SelectGpu;
 };
 
 // Runs pre-launch GPU selection, AVD/host compatibility checks, cross-process
 // AVD session locking, and writable AVD state preparation in strict order:
-// 1. Short-circuits deprecated `-check-snapshot-loadable` with exit code 0.
+// 1. Rejects mutually exclusive `-read-only` + `-wipe-data` (exit code 1) and
+//    short-circuits deprecated `-check-snapshot-loadable` (exit code 0).
 // 2. Rejects AVDs last run with an incompatible QEMU version when `-wipe-data`
 //    is not set, before selecting a GPU, running compatibility checks, or
 //    mutating AVD files.
-// 3. Selects GPU, applies the Vulkan memory workarounds
+// 3. Applies host GPU feature patterns (`FeatureFlags::ApplyGpuFeaturePatterns`)
+//    for the preferred device from `SelectVulkanGpuDevice`, selects the
+//    emulator GPU mode, applies the Vulkan memory workarounds
 //    (`ApplyVulkanMemoryWorkarounds`: vendor rules and the Windows host memory
 //    alignment rule), and runs
 //    `EvaluateAvdCompatibility` + `ReportCompatibilityIssues` BEFORE acquiring

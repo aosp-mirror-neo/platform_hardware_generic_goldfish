@@ -113,6 +113,9 @@ class FakeSnapshotPlug : public HalPlug {
 
     bool SupportsSnapshot() const override { return supports_snapshot_; }
     bool SaveToSnapshot(archive::IWriter& writer) const override {
+        if (!on_save_send.empty()) {
+            Socket()->Send(on_save_send);
+        }
         writer << std::string_view(state);
         return true;
     }
@@ -131,6 +134,7 @@ class FakeSnapshotPlug : public HalPlug {
     std::string received;
     std::string on_restore_send = "restored";
     std::string on_receive_send;
+    std::string on_save_send;
     int on_connect_calls = 0;
     int on_close_calls = 0;
     int on_restore_calls = 0;
@@ -275,6 +279,32 @@ TEST_F(HalPlugSnapshotTest, RoundTripRestoresStateUndeliveredBytesAndPendingSend
     qemu_loop_->RunAll();
     EXPECT_EQ(restored_plug_->on_close_calls, 1);
     EXPECT_TRUE(record2->unplugged);
+}
+
+TEST_F(HalPlugSnapshotTest, SaveCapturesResponsesFlushedDuringSaveToSnapshot) {
+    auto plug = std::make_shared<FakeSnapshotPlug>();
+    auto record = std::make_shared<SocketRecord>();
+    cable::PlugPtr adapter = Wrap(plug, record, Identity("arg=drain"));
+    client_loop_->RunAll();
+
+    // Bytes already queued before save plus bytes synchronously flushed by
+    // SaveToSnapshot() itself must both survive in pending_send in order.
+    plug->socket()->Send("earlier:");
+    plug->on_save_send = "drained:";
+
+    archive::DequeArchive archive;
+    ASSERT_TRUE(cable::SavePlugToSnapshot(*adapter, archive));
+
+    auto record2 = std::make_shared<SocketRecord>();
+    cable::PlugOrSocket loaded = cable::LoadPlugFromSnapshot(MakeSocket(record2), archive);
+    ASSERT_TRUE(std::holds_alternative<cable::PlugPtr>(loaded));
+    client_loop_->RunAll();
+    qemu_loop_->RunAll();
+    EXPECT_EQ(record2->sent, "earlier:drained:restored");
+
+    std::get<cable::PlugPtr>(loaded)->OnUnplug();
+    client_loop_->RunAll();
+    qemu_loop_->RunAll();
 }
 
 TEST_F(HalPlugSnapshotTest, EmptyBuffersRoundTrip) {
