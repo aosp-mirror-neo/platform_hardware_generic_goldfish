@@ -21,16 +21,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace goldfish::audio {
 namespace {
 
-int32_t RoundToInt32(float scaled) {
-    return static_cast<int32_t>(scaled + std::copysign(0.5F, scaled));
+template <typename Float>
+int32_t RoundToInt32(Float scaled) {
+    return static_cast<int32_t>(scaled + std::copysign(Float{0.5}, scaled));
 }
 
-float ClampFloat(float val, float lo, float hi) {
-    return std::max(std::min(val, hi), lo);
+template <typename Float>
+Float ClampFloat(Float value, Float lo, Float hi) {
+    return std::max(std::min(value, hi), lo);
 }
 
 uint8_t EncodeS8(float sample) {
@@ -88,10 +91,18 @@ uint16_t ScaleU16(uint16_t raw, float gain) {
 }
 
 uint32_t ScaleS32(uint32_t raw, float gain) {
-    const auto scaled = std::llround(static_cast<double>(std::bit_cast<int32_t>(raw)) *
-                                     static_cast<double>(gain));
-    const auto s = static_cast<int32_t>(std::clamp(scaled, -2147483648LL, 2147483647LL));
-    return std::bit_cast<uint32_t>(s);
+    // Keep double precision so 32-bit integer samples do not lose their low 8
+    // bits to a 24-bit float mantissa, while clamping before inline rounding
+    // avoids out-of-line std::llround calls and long long overflow on large
+    // finite gains.
+    constexpr double kMinScaledBeforeRound =
+            static_cast<double>(std::numeric_limits<int32_t>::min()) + 0.5;
+    constexpr double kMaxScaledBeforeRound =
+            static_cast<double>(std::numeric_limits<int32_t>::max()) - 0.5;
+    const double scaled =
+            static_cast<double>(std::bit_cast<int32_t>(raw)) * static_cast<double>(gain);
+    const double clamped = ClampFloat(scaled, kMinScaledBeforeRound, kMaxScaledBeforeRound);
+    return std::bit_cast<uint32_t>(RoundToInt32(clamped));
 }
 
 uint32_t ScaleU32(uint32_t raw, float gain) {

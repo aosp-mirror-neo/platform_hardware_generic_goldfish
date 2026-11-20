@@ -948,5 +948,79 @@ TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAll
     }
 }
 
+TEST(PcmPullPipelineTest, ScaleGuestPcmBufferSaturatesAndRounds32BitSamplesAcrossOddLengths) {
+    // 19 samples (4 * 4 + 3) exercises both 4-wide SIMD loops and scalar tails.
+    constexpr std::array<int32_t, 19> kSamples = {
+        std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int32_t>::min() + 1,
+        -1500000000,
+        -0x40000124,
+        -0x40000123,
+        -65535,
+        -3,
+        -1,
+        0,
+        1,
+        3,
+        65535,
+        0x40000123,
+        0x40000124,
+        1500000000,
+        std::numeric_limits<int32_t>::max() - 1,
+        std::numeric_limits<int32_t>::max(),
+        0x12345679,
+        -0x12345679,
+    };
+    constexpr uint32_t kUnsignedSignBit = 0x80000000U;
+    constexpr std::array<float, 4> kGains = {0.5F, 0.75F, 1.5F, 1.0e12F};
+
+    auto reference_scale_s32 = [](int32_t sample, float gain) -> int32_t {
+        const double scaled = static_cast<double>(sample) * static_cast<double>(gain);
+        if (scaled <= static_cast<double>(std::numeric_limits<int32_t>::min())) {
+            return std::numeric_limits<int32_t>::min();
+        }
+        if (scaled >= static_cast<double>(std::numeric_limits<int32_t>::max())) {
+            return std::numeric_limits<int32_t>::max();
+        }
+        return static_cast<int32_t>(std::llround(scaled));
+    };
+
+    for (const float gain : kGains) {
+        for (const bool big_endian : {false, true}) {
+            const bool swap_endian = big_endian != (std::endian::native == std::endian::big);
+
+            std::array<uint32_t, kSamples.size()> s32_words{};
+            std::array<uint32_t, kSamples.size()> u32_words{};
+            for (size_t i = 0; i < kSamples.size(); ++i) {
+                const uint32_t raw_s32 = std::bit_cast<uint32_t>(kSamples[i]);
+                const uint32_t raw_u32 = raw_s32 ^ kUnsignedSignBit;
+                s32_words[i] = swap_endian ? std::byteswap(raw_s32) : raw_s32;
+                u32_words[i] = swap_endian ? std::byteswap(raw_u32) : raw_u32;
+            }
+
+            ScaleGuestPcmBuffer(GuestPcmFormat::kS32, big_endian, gain, s32_words.data(),
+                                s32_words.size() * sizeof(uint32_t));
+            ScaleGuestPcmBuffer(GuestPcmFormat::kU32, big_endian, gain, u32_words.data(),
+                                u32_words.size() * sizeof(uint32_t));
+
+            for (size_t i = 0; i < kSamples.size(); ++i) {
+                const uint32_t expected_s32 =
+                        std::bit_cast<uint32_t>(reference_scale_s32(kSamples[i], gain));
+                const uint32_t expected_u32 = expected_s32 ^ kUnsignedSignBit;
+                const uint32_t actual_s32 =
+                        swap_endian ? std::byteswap(s32_words[i]) : s32_words[i];
+                const uint32_t actual_u32 =
+                        swap_endian ? std::byteswap(u32_words[i]) : u32_words[i];
+                EXPECT_EQ(actual_s32, expected_s32)
+                        << "S32 mismatch at sample " << i << ", gain=" << gain
+                        << ", big_endian=" << big_endian;
+                EXPECT_EQ(actual_u32, expected_u32)
+                        << "U32 mismatch at sample " << i << ", gain=" << gain
+                        << ", big_endian=" << big_endian;
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace goldfish::audio
