@@ -16,15 +16,18 @@
 
 #include "user_data_drive.h"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/goldfish/avd.h"
@@ -39,21 +42,44 @@ namespace android::goldfish {
 namespace fs = std::filesystem;
 
 namespace {
-absl::Status prepareFoldableConfigs(fs::path scratch_dir, const fs::path& init_data) {
-    // API 35+ system images ship misc/pixel_9_pro_fold, while API 34 system
-    // images only ship misc/pixel_fold (identical layout configuration).
-    fs::path src_dir = init_data / "misc" / "pixel_9_pro_fold";
-    if (!base::file::is_dir(src_dir)) {
-        const fs::path fallback_dir = init_data / "misc" / "pixel_fold";
-        if (base::file::is_dir(fallback_dir)) {
-            src_dir = fallback_dir;
-        } else {
-            return absl::InvalidArgumentError(absl::StrCat(
-                    "data partition initialization path is not a directory: tried ",
-                    src_dir.string(), " (API 35+) and ", fallback_dir.string(), " (API 34)"));
+constexpr std::array<std::string_view, 3> kFallbackFoldDirs = {
+    "pixel_10_pro_fold",
+    "pixel_9_pro_fold",
+    "pixel_fold",
+};
+
+bool usesFoldableUserdataConfig(std::string_view device_name) {
+    return absl::StartsWith(device_name, "pixel_fold") || device_name == "generic pixel_fold" ||
+           device_name == "foldable_4_3" || device_name == "foldable_1_1" ||
+           device_name == "resizable" ||
+           (absl::StartsWith(device_name, "pixel_") && absl::EndsWith(device_name, "_fold"));
+}
+
+std::optional<fs::path> findFoldableConfigDir(const fs::path& init_data,
+                                              std::string_view device_name) {
+    // Prefer the exact device profile directory (e.g. misc/pixel_10_pro_fold,
+    // misc/pixel_9_pro_fold, misc/pixel_fold), then fall back across known
+    // Pixel Fold config directories when a newer device runs on an older image.
+    // Generic (non-fold) system images ship none of these, so return
+    // std::nullopt when absent rather than failing AVD startup.
+    const fs::path misc_dir = init_data / "misc";
+    if (!device_name.empty()) {
+        const fs::path exact = misc_dir / device_name;
+        if (base::file::is_dir(exact)) {
+            return exact;
         }
     }
+    for (std::string_view dir_name : kFallbackFoldDirs) {
+        const fs::path candidate = misc_dir / dir_name;
+        if (base::file::is_dir(candidate)) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
 
+absl::Status prepareFoldableConfigs(const fs::path& scratch_dir, const fs::path& init_data,
+                                    const fs::path& src_dir) {
     const fs::path dst_dir = scratch_dir / "system";
     RETURN_IF_ERROR(base::file::mkdir_recursive(dst_dir, 0755));
 
@@ -64,6 +90,27 @@ absl::Status prepareFoldableConfigs(fs::path scratch_dir, const fs::path& init_d
     if (ec) {
         return absl::InternalError(absl::StrCat("Failed to copy ", src_dir.string(), " to ",
                                                 dst_dir.string(), ": ", ec.message()));
+    }
+
+    // Some profile-specific directories (e.g. misc/pixel_fold2) omit
+    // extra_feature.xml; supplement it from a fallback fold directory when
+    // available so hinge_angle feature declarations are preserved.
+    const fs::path dst_extra_feature = dst_dir / "extra_feature.xml";
+    if (!base::file::exists(dst_extra_feature)) {
+        const fs::path misc_dir = init_data / "misc";
+        for (std::string_view dir_name : kFallbackFoldDirs) {
+            const fs::path fallback_extra_feature = misc_dir / dir_name / "extra_feature.xml";
+            if (base::file::exists(fallback_extra_feature)) {
+                fs::copy_file(fallback_extra_feature, dst_extra_feature,
+                              fs::copy_options::overwrite_existing, ec);
+                if (ec) {
+                    return absl::InternalError(
+                            absl::StrCat("Failed to copy ", fallback_extra_feature.string(), " to ",
+                                         dst_extra_feature.string(), ": ", ec.message()));
+                }
+                break;
+            }
+        }
     }
 
     return absl::OkStatus();
@@ -111,7 +158,7 @@ absl::StatusOr<std::optional<fs::path>> prepareUserdataSrcDir(const Avd& avd,
     const int avd_api_level = avd.ApiLevel();
 
     bool needs_data_files = false;
-    bool needs_foldable_cfgs = false;
+    std::optional<fs::path> foldable_cfg_dir;
 
     if (!init_data.empty()) {
         if (!base::file::is_dir(init_data)) {
@@ -120,13 +167,23 @@ absl::StatusOr<std::optional<fs::path>> prepareUserdataSrcDir(const Avd& avd,
         }
 
         needs_data_files = !base::file::exists(init_data / "empty_data_disk");
-        needs_foldable_cfgs = avd.Hw().hw_sensor_hinge && (avd_api_level >= kMinFoldableApiLevel);
+        const std::string_view device_name = avd.Hw().hw_device_name;
+        if (avd.Hw().hw_sensor_hinge && usesFoldableUserdataConfig(device_name) &&
+            (avd_api_level >= kMinFoldableApiLevel)) {
+            foldable_cfg_dir = findFoldableConfigDir(init_data, device_name);
+            if (!foldable_cfg_dir) {
+                LOG(WARNING) << "No foldable userdata config directory found under "
+                             << (init_data / "misc") << " for device '" << device_name
+                             << "'; skipping foldable userdata initialization.";
+            }
+        }
     }
 
     const bool needs_adb_key_files =
             (avd_api_level > 0) && (avd_api_level < kAdbKeysInBootconfigApiLevel);
 
-    const bool needs_data_dir = needs_data_files || needs_adb_key_files || needs_foldable_cfgs;
+    const bool needs_data_dir =
+            needs_data_files || needs_adb_key_files || foldable_cfg_dir.has_value();
     if (!needs_data_dir) {
         return std::nullopt;
     }
@@ -147,8 +204,8 @@ absl::StatusOr<std::optional<fs::path>> prepareUserdataSrcDir(const Avd& avd,
         RETURN_IF_ERROR(prepareAdbkeys(scratch_dir, user_paths));
     }
 
-    if (needs_foldable_cfgs) {
-        RETURN_IF_ERROR(prepareFoldableConfigs(scratch_dir, init_data));
+    if (foldable_cfg_dir) {
+        RETURN_IF_ERROR(prepareFoldableConfigs(scratch_dir, init_data, *foldable_cfg_dir));
     }
 
     const fs::path data_dir = avd.GetContentPath() / "data";

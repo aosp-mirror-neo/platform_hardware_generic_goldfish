@@ -292,6 +292,7 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingOldUserdataWithMatchingSize) {
 TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromDirectory) {
     FakeEmulator emu;
     hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
     ConfigureMockAvd(emu.mock_avd());
 
     base::file::mkdir_recursive(system_dir_ / "data" / "misc" / "pixel_9_pro_fold", 0755)
@@ -594,6 +595,10 @@ TEST_F(ConfigureDrivesTest, AddDrivesUsesQcow2OverlaysWithoutImgPlaceholders) {
     hw_.hw_sdCard = true;
     // Foldable userdata initialization (API >= 34) must not run when a valid qcow2 overlay exists.
     hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
+    ASSERT_THAT(
+            base::file::mkdir_recursive(system_dir_ / "data" / "misc" / "pixel_9_pro_fold", 0755),
+            IsOk());
     ConfigureMockAvd(emu.mock_avd());
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(35));
 
