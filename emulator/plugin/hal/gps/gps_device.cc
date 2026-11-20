@@ -60,6 +60,11 @@ std::string CalculateChecksum(const std::string& sentence_content) {
     return absl::StrFormat("%02X", checksum);
 }
 
+// The receiver has a fix only while it has a signal and satellites in use.
+bool HasFix(const Location& loc) {
+    return loc.signal_enabled && loc.satellites > 0;
+}
+
 std::string FormatGPGGA(const Location& loc, absl::Time now) {
     const std::string time_str = absl::FormatTime("%H%M%S", now, absl::UTCTimeZone());
 
@@ -70,12 +75,13 @@ std::string FormatGPGGA(const Location& loc, absl::Time now) {
     const std::string lon_str = ToNmeaCoord(loc.longitude, false);
     const char lon_dir = (loc.longitude >= 0) ? 'E' : 'W';
 
-    const int fix_quality = loc.satellites > 0 ? 1 : 0;
+    const int fix_quality = HasFix(loc) ? 1 : 0;
+    const int satellites = loc.signal_enabled ? loc.satellites : 0;
     const double hdop = loc.accuracy > 0.0 ? loc.accuracy : 1.0;
 
-    const std::string body = absl::StrFormat("GPGGA,%s,%s,%c,%s,%c,%d,%02d,%.1f,%.2f,M,0.0,M,,",
-                                             time_str, lat_str, lat_dir, lon_str, lon_dir,
-                                             fix_quality, loc.satellites, hdop, loc.altitude);
+    const std::string body =
+            absl::StrFormat("GPGGA,%s,%s,%c,%s,%c,%d,%02d,%.1f,%.2f,M,0.0,M,,", time_str, lat_str,
+                            lat_dir, lon_str, lon_dir, fix_quality, satellites, hdop, loc.altitude);
 
     return absl::StrFormat("$%s*%s\r\n", body, CalculateChecksum(body));
 }
@@ -90,7 +96,7 @@ std::string FormatGPRMC(const Location& loc, absl::Time now) {
     const std::string lon_str = ToNmeaCoord(loc.longitude, false);
     const char lon_dir = (loc.longitude >= 0) ? 'E' : 'W';
 
-    const char status = loc.satellites > 0 ? 'A' : 'V';
+    const char status = HasFix(loc) ? 'A' : 'V';
     const double speed_knots = loc.speed * 1.94384;
 
     const std::string body =

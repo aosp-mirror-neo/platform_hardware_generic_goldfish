@@ -121,6 +121,22 @@ TEST(LocationSnapshotTest, DefaultsToGoogleplex) {
     EXPECT_DOUBLE_EQ(defaults.altitude, gps::Location::kDefaultAltitudeMeters);
     EXPECT_DOUBLE_EQ(defaults.accuracy, 0.0);
     EXPECT_EQ(defaults.satellites, gps::Location::kDefaultSatellites);
+    EXPECT_TRUE(defaults.signal_enabled);
+}
+
+TEST(LocationSnapshotTest, LoadKeepsCurrentSignalSwitch) {
+    archive::DequeArchive archive;
+    gps::Location saved_without_signal;
+    saved_without_signal.signal_enabled = false;
+    archive << saved_without_signal << gps::Location{};
+
+    gps::Location current;
+    ASSERT_THAT(ReadValue(archive, current), IsOk());
+    EXPECT_TRUE(current.signal_enabled);
+
+    current.signal_enabled = false;
+    ASSERT_THAT(ReadValue(archive, current), IsOk());
+    EXPECT_FALSE(current.signal_enabled);
 }
 
 TEST(LocationSnapshotTest, ValidRoundTripAndCorruptedInputsRejected) {
