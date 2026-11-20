@@ -56,6 +56,8 @@ cc_binary_with_manifest(
     deps = [
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/flags:parse",
+        "@abseil-cpp//absl/time",
+        "@libuv",
     ],
 )
 

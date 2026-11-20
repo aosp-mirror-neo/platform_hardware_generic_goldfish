@@ -19,6 +19,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "uv.h"
@@ -28,7 +30,15 @@
 #include <mach/task.h>
 #endif
 
+#include "absl/cleanup/cleanup.h"
+#ifdef _WIN32
+#include "absl/container/flat_hash_set.h"
+#endif
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#ifdef _WIN32
+#include "absl/strings/ascii.h"
+#endif
 #include "absl/strings/str_cat.h"
 
 #include "android/base/fd_util.h"
@@ -67,6 +77,69 @@ void UvInternalExitCb(uv_process_t* req, int64_t exit_status, int term_signal) {
     if (auto* process = static_cast<UvManagedProcess*>(req->data)) {
         process->OnExit(exit_status, term_signal);
     }
+}
+
+absl::StatusOr<std::vector<std::string>> BuildProcessEnvironment(const LaunchConfig& config,
+                                                                 std::string_view exe) {
+    std::vector<std::string> env_strings;
+    if (config.environment.empty()) {
+        return env_strings;
+    }
+
+    if (!config.inherit_environment) {
+        env_strings.reserve(config.environment.size());
+        for (const auto& [k, v] : config.environment) {
+            env_strings.push_back(absl::StrCat(k, "=", v));
+        }
+        return env_strings;
+    }
+
+    uv_env_item_t* env_items = nullptr;
+    int env_count = 0;
+    if (const int err = uv_os_environ(&env_items, &env_count); err < 0) {
+        const absl::Status status = UvErrToAbslStatus(err);
+        return absl::Status(
+                status.code(),
+                absl::StrCat("Failed to read parent process environment before launching '", exe,
+                             "': ", status.message(),
+                             ". Verify system environment limits and retry."));
+    }
+    const absl::Cleanup free_env = [env_items, env_count]() {
+        uv_os_free_environ(env_items, env_count);
+    };
+
+#ifdef _WIN32
+    // Windows environment variable names are case-insensitive, so deduplicate
+    // inherited entries against overrides using ASCII upper-casing.
+    absl::flat_hash_set<std::string> overridden_keys;
+    overridden_keys.reserve(config.environment.size());
+    for (const auto& [k, v] : config.environment) {
+        overridden_keys.insert(absl::AsciiStrToUpper(k));
+    }
+#endif
+
+    env_strings.reserve(static_cast<size_t>(env_count) + config.environment.size());
+    for (int i = 0; i < env_count; ++i) {
+        const std::string_view name = env_items[i].name ? env_items[i].name : "";
+        if (name.empty()) {
+            continue;
+        }
+        const std::string_view value = env_items[i].value ? env_items[i].value : "";
+#ifdef _WIN32
+        if (overridden_keys.contains(absl::AsciiStrToUpper(name))) {
+            continue;
+        }
+#else
+        if (config.environment.contains(name)) {
+            continue;
+        }
+#endif
+        env_strings.push_back(absl::StrCat(name, "=", value));
+    }
+    for (const auto& [k, v] : config.environment) {
+        env_strings.push_back(absl::StrCat(k, "=", v));
+    }
+    return env_strings;
 }
 }  // namespace
 
@@ -265,14 +338,15 @@ absl::StatusOr<std::unique_ptr<ManagedProcess>> UvProcessLauncher::Launch(
     }
     args.push_back(nullptr);
 
-    std::vector<std::string> env_strings;
+    auto env_strings = BuildProcessEnvironment(config, exe);
+    if (!env_strings.ok()) {
+        return env_strings.status();
+    }
     std::vector<char*> env;
-    if (!config.environment.empty()) {
-        env_strings.reserve(config.environment.size());
-        env.reserve(config.environment.size() + 1);
-        for (const auto& [k, v] : config.environment) {
-            env_strings.push_back(absl::StrCat(k, "=", v));
-            env.push_back(env_strings.back().data());
+    if (!env_strings->empty()) {
+        env.reserve(env_strings->size() + 1);
+        for (std::string& entry : *env_strings) {
+            env.push_back(entry.data());
         }
         env.push_back(nullptr);
     }

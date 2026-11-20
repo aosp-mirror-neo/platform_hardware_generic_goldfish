@@ -29,6 +29,14 @@ struct LaunchConfig {
 
     absl::flat_hash_map<std::string, std::string> environment;
 
+    // When false (default), a non-empty `environment` completely replaces the
+    // child process's environment, while an empty `environment` inherits the
+    // parent environment unchanged.
+    // When true, the child inherits the current process environment with every
+    // entry in `environment` added or overriding the inherited value (matched
+    // case-insensitively on Windows).
+    bool inherit_environment = false;
+
     bool daemon;
 
     // If true, the child process is placed in a new process group.
