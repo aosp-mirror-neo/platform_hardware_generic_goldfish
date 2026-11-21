@@ -1422,17 +1422,14 @@ int32_t GoldfishPipeDevice::DoWrite(int32_t pipe_id, uint64_t generation,
         handler = it->second.handler;
     }
 
-    std::vector<uint8_t> data;
+    uint8_t data[kIoChunkSize];
     for (const auto& b : bufs) {
         if (b.size == 0) {
             continue;
         }
         for (size_t b_offset = 0; b_offset < b.size;) {
-            const size_t chunk_len = std::min<size_t>(b.size - b_offset, kIoChunkSize);
-            if (data.size() < chunk_len) {
-                data.resize(chunk_len);
-            }
-            if (!memory_->Read(b.gpa + b_offset, data.data(), chunk_len)) {
+            const size_t chunk_len = std::min<size_t>(b.size - b_offset, sizeof(data));
+            if (!memory_->Read(b.gpa + b_offset, data, chunk_len)) {
                 return (*total_consumed > 0) ? kPipeStatusOk : kPipeErrorIo;
             }
             b_offset += chunk_len;
@@ -1498,8 +1495,7 @@ int32_t GoldfishPipeDevice::DoWrite(int32_t pipe_id, uint64_t generation,
             }
 
             size_t consumed = 0;
-            const int32_t st =
-                    handler->OnWrite(data.data() + offset, chunk_len - offset, &consumed);
+            const int32_t st = handler->OnWrite(data + offset, chunk_len - offset, &consumed);
             *total_consumed += static_cast<uint32_t>(consumed);
             if (st != kPipeStatusOk) {
                 return (*total_consumed > 0) ? kPipeStatusOk : st;
@@ -1526,20 +1522,17 @@ int32_t GoldfishPipeDevice::DoRead(int32_t pipe_id, uint64_t generation,
         }
         handler = it->second.handler;
     }
-    std::vector<uint8_t> data;
+    uint8_t data[kIoChunkSize];
     for (const auto& b : bufs) {
         if (b.size == 0) {
             continue;
         }
         for (size_t b_offset = 0; b_offset < b.size;) {
-            const size_t chunk_len = std::min<size_t>(b.size - b_offset, kIoChunkSize);
-            if (data.size() < chunk_len) {
-                data.resize(chunk_len);
-            }
+            const size_t chunk_len = std::min<size_t>(b.size - b_offset, sizeof(data));
             size_t produced = 0;
-            const int32_t st = handler->OnRead(data.data(), chunk_len, &produced);
+            const int32_t st = handler->OnRead(data, chunk_len, &produced);
             if (produced > 0) {
-                if (!memory_->Write(b.gpa + b_offset, data.data(), produced)) {
+                if (!memory_->Write(b.gpa + b_offset, data, produced)) {
                     return (*total_produced > 0) ? kPipeStatusOk : kPipeErrorIo;
                 }
                 *total_produced += static_cast<uint32_t>(produced);

@@ -1,5 +1,6 @@
 load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -7,6 +8,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":goldfish_pipe",
+        ":goldfish_pipe_perf",
         ":goldfish_pipe_test",
     ],
     tidy_config_file = "//:clang_tidy_config",
@@ -57,6 +59,25 @@ cc_library(
         "@qemu//:qemu-headers-exported",
     ],
     alwayslink = True,
+)
+
+cc_binary_with_manifest(
+    name = "goldfish_pipe_perf",
+    testonly = True,
+    srcs = ["goldfish_pipe_perf.cc"],
+    tags = ["benchmark"],
+    deps = [
+        ":goldfish_pipe",
+        "//emulator/plugin/legacy/common:fake_guest_memory",
+        "//emulator/plugin/legacy/goldfish_gpu:fake_goldfish_gpu",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:globals",
+        "@abseil-cpp//absl/log:initialize",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@google_benchmark//:benchmark",
+    ],
 )
 
 cc_test(
