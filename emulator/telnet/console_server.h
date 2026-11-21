@@ -126,8 +126,8 @@ class ConsoleServer : public std::enable_shared_from_this<ConsoleServer> {
     /// @struct Session
     /// @brief Represents an active client session, owning both the connection state and its thread.
     struct Session {
+        std::shared_ptr<ThreadedEventLoop> loop;
         std::shared_ptr<Connection> connection;
-        std::unique_ptr<ThreadedEventLoop> loop;
     };
 
     using PendingLoops = absl::flat_hash_map<EventLoop*, PendingLoopInfo>;
