@@ -32,9 +32,6 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/synchronization/notification.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 
 #include "gfxstream/host/features.h"
 #include "render-utils/RenderChannel.h"
@@ -273,25 +270,18 @@ class MockRenderer final : public gfxstream::Renderer {
     void addressSpaceGraphicsConsumerDestroy(void* ptr) ABSL_LOCKS_EXCLUDED(destroy_mu) override {
         auto* target = static_cast<MockAsgConsumer*>(ptr);
         // Record every destroy (including of an already-destroyed pointer, which
-        // the real backend would turn into a double delete) and hold the slot
-        // open for a while so that a concurrent second destroyer has a wide
-        // window to observe the still-live pointer.
-        absl::Notification* wait_for = nullptr;
+        // the real backend would turn into a double delete) before running the
+        // test callback so a concurrent destroyer can observe the still-live slot.
+        std::function<void()> on_destroy;
         {
             absl::MutexLock lock(&destroy_mu);
             ++destroy_counts[ptr];
             if (stopped.load(std::memory_order_acquire)) {
                 asg_destroyed_after_stop = true;
             }
-            if (on_destroy_started != nullptr && !on_destroy_started->HasBeenNotified()) {
-                on_destroy_started->Notify();
-            }
-            wait_for = allow_destroy_to_finish;
+            on_destroy = on_asg_consumer_destroy_;
         }
-        if (wait_for != nullptr) {
-            wait_for->WaitForNotificationWithTimeout(absl::Seconds(5));
-        }
-        absl::SleepFor(destroy_delay);
+        on_destroy();
         absl::MutexLock lock(&destroy_mu);
         if (stopped.load(std::memory_order_acquire)) {
             asg_destroyed_after_stop = true;
@@ -305,6 +295,11 @@ class MockRenderer final : public gfxstream::Renderer {
                 return;
             }
         }
+    }
+
+    void SetOnAsgConsumerDestroy(std::function<void()> hook) ABSL_LOCKS_EXCLUDED(destroy_mu) {
+        absl::MutexLock lock(&destroy_mu);
+        on_asg_consumer_destroy_ = std::move(hook);
     }
 
     int DestroyCount(void* ptr) ABSL_LOCKS_EXCLUDED(destroy_mu) {
@@ -341,22 +336,22 @@ class MockRenderer final : public gfxstream::Renderer {
     }
 
     void addressSpaceGraphicsConsumerPostSave(void* ptr)
-            ABSL_LOCKS_EXCLUDED(resume_hook_mu, destroy_mu) override {
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_, destroy_mu) override {
         auto* consumer = static_cast<MockAsgConsumer*>(ptr);
         CheckAsgNotDestroyed(ptr);
-        absl::Notification* wait_for = nullptr;
+        std::function<void()> on_post_save;
         {
-            absl::MutexLock lock(&resume_hook_mu);
-            if (on_post_save_started != nullptr && !on_post_save_started->HasBeenNotified()) {
-                on_post_save_started->Notify();
-            }
-            wait_for = allow_post_save_to_finish;
+            absl::MutexLock lock(&resume_hook_mu_);
+            on_post_save = on_asg_consumer_post_save_;
         }
-        if (wait_for != nullptr) {
-            wait_for->WaitForNotificationWithTimeout(absl::Seconds(5));
-        }
+        on_post_save();
         CheckAsgNotDestroyed(ptr);
         consumer->post_saved = true;
+    }
+
+    void SetOnAsgConsumerPostSave(std::function<void()> hook) ABSL_LOCKS_EXCLUDED(resume_hook_mu_) {
+        absl::MutexLock lock(&resume_hook_mu_);
+        on_asg_consumer_post_save_ = std::move(hook);
     }
 
     void addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(void* ptr) override {
@@ -364,22 +359,23 @@ class MockRenderer final : public gfxstream::Renderer {
     }
 
     void addressSpaceGraphicsConsumerReloadRingConfig(void* ptr)
-            ABSL_LOCKS_EXCLUDED(resume_hook_mu, destroy_mu) override {
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_, destroy_mu) override {
         auto* consumer = static_cast<MockAsgConsumer*>(ptr);
         CheckAsgNotDestroyed(ptr);
-        absl::Notification* wait_for = nullptr;
+        std::function<void()> on_reload_ring;
         {
-            absl::MutexLock lock(&resume_hook_mu);
-            if (on_reload_ring_started != nullptr && !on_reload_ring_started->HasBeenNotified()) {
-                on_reload_ring_started->Notify();
-            }
-            wait_for = allow_reload_ring_to_finish;
+            absl::MutexLock lock(&resume_hook_mu_);
+            on_reload_ring = on_asg_consumer_reload_ring_;
         }
-        if (wait_for != nullptr) {
-            wait_for->WaitForNotificationWithTimeout(absl::Seconds(5));
-        }
+        on_reload_ring();
         CheckAsgNotDestroyed(ptr);
         consumer->ring_config_reloaded = true;
+    }
+
+    void SetOnAsgConsumerReloadRingConfig(std::function<void()> hook)
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_) {
+        absl::MutexLock lock(&resume_hook_mu_);
+        on_asg_consumer_reload_ring_ = std::move(hook);
     }
 
     HardwareStrings getHardwareStrings() override { return {"Google", "Mock", "1.0"}; }
@@ -441,19 +437,19 @@ class MockRenderer final : public gfxstream::Renderer {
 
     void onGuestGraphicsProcessCreate(uint64_t puid) override { created_puids.push_back(puid); }
     void cleanupProcGLObjects(uint64_t puid) ABSL_LOCKS_EXCLUDED(proc_cleanup_mu) override {
-        absl::Notification* wait_for = nullptr;
+        std::function<void()> on_proc_cleanup;
         {
             absl::MutexLock lock(&proc_cleanup_mu);
-            if (on_proc_cleanup_started != nullptr && !on_proc_cleanup_started->HasBeenNotified()) {
-                on_proc_cleanup_started->Notify();
-            }
-            wait_for = allow_proc_cleanup_to_finish;
+            on_proc_cleanup = on_proc_cleanup_;
         }
-        if (wait_for != nullptr) {
-            wait_for->WaitForNotificationWithTimeout(absl::Seconds(5));
-        }
+        on_proc_cleanup();
         absl::MutexLock lock(&proc_cleanup_mu);
         cleaned_puids.push_back(puid);
+    }
+    void SetOnCleanupProcGLObjects(std::function<void()> hook)
+            ABSL_LOCKS_EXCLUDED(proc_cleanup_mu) {
+        absl::MutexLock lock(&proc_cleanup_mu);
+        on_proc_cleanup_ = std::move(hook);
     }
     bool waitForProcessCleanup() override { return true; }
 
@@ -639,21 +635,11 @@ class MockRenderer final : public gfxstream::Renderer {
     std::vector<uint64_t> created_puids;
     absl::Mutex proc_cleanup_mu;
     std::vector<uint64_t> cleaned_puids ABSL_GUARDED_BY(proc_cleanup_mu);
-    absl::Notification* on_proc_cleanup_started ABSL_GUARDED_BY(proc_cleanup_mu) = nullptr;
-    absl::Notification* allow_proc_cleanup_to_finish ABSL_GUARDED_BY(proc_cleanup_mu) = nullptr;
     std::vector<std::unique_ptr<MockAsgConsumer>> asg_consumers;
     std::vector<std::shared_ptr<MockRenderChannel>> channels;
     absl::Mutex destroy_mu;
     std::map<void*, int> destroy_counts ABSL_GUARDED_BY(destroy_mu);
     std::vector<std::unique_ptr<MockAsgConsumer>> destroyed_consumers ABSL_GUARDED_BY(destroy_mu);
-    absl::Notification* on_destroy_started ABSL_GUARDED_BY(destroy_mu) = nullptr;
-    absl::Notification* allow_destroy_to_finish ABSL_GUARDED_BY(destroy_mu) = nullptr;
-    absl::Mutex resume_hook_mu;
-    absl::Notification* on_post_save_started ABSL_GUARDED_BY(resume_hook_mu) = nullptr;
-    absl::Notification* allow_post_save_to_finish ABSL_GUARDED_BY(resume_hook_mu) = nullptr;
-    absl::Notification* on_reload_ring_started ABSL_GUARDED_BY(resume_hook_mu) = nullptr;
-    absl::Notification* allow_reload_ring_to_finish ABSL_GUARDED_BY(resume_hook_mu) = nullptr;
-    absl::Duration destroy_delay = absl::ZeroDuration();
     bool asg_destroyed_after_stop ABSL_GUARDED_BY(destroy_mu) = false;
     bool asg_used_after_destroy ABSL_GUARDED_BY(destroy_mu) = false;
 
@@ -696,6 +682,11 @@ class MockRenderer final : public gfxstream::Renderer {
     static inline std::atomic<MockRenderer*> current_yuv_recorder_{nullptr};
     mutable absl::Mutex yuv_mu_;
     std::vector<YuvUpdate> yuv_updates_ ABSL_GUARDED_BY(yuv_mu_);
+    std::function<void()> on_proc_cleanup_ ABSL_GUARDED_BY(proc_cleanup_mu) = [] {};
+    std::function<void()> on_asg_consumer_destroy_ ABSL_GUARDED_BY(destroy_mu) = [] {};
+    absl::Mutex resume_hook_mu_;
+    std::function<void()> on_asg_consumer_post_save_ ABSL_GUARDED_BY(resume_hook_mu_) = [] {};
+    std::function<void()> on_asg_consumer_reload_ring_ ABSL_GUARDED_BY(resume_hook_mu_) = [] {};
 };
 
 class MockRenderLib final : public gfxstream::RenderLib {

@@ -36,6 +36,7 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "//emulator/plugin/legacy/goldfish_gpu/snapshot:snapshot_streams",
         "//emulator/plugin/legacy/goldfish_gpu/testing:mock_gfxstream",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
