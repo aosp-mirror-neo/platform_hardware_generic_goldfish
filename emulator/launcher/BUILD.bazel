@@ -574,6 +574,29 @@ cc_test(
 )
 
 cc_library(
+    name = "output_buffer",
+    srcs = ["output_buffer.cc"],
+    hdrs = ["output_buffer.h"],
+    deps = [
+        "//emulator/libs/SocketBuffer:BoundedRingBuffer",
+        "//emulator/libs/storage",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "output_buffer_test",
+    size = "small",
+    srcs = ["output_buffer_test.cc"],
+    deps = [
+        ":output_buffer",
+        "//emulator/libs/storage",
+        "//emulator/libs/test:googletest_main",
+    ],
+)
+
+cc_library(
     name = "launch_device_hub",
     srcs = ["launch_device_hub.cc"],
     hdrs = ["launch_device_hub.h"],
@@ -1347,6 +1370,7 @@ clang_tidy_test(
         ":host_info",
         ":input_paths",
         ":launch_device_hub",
+        ":output_buffer",
         ":prelaunch",
         ":scoped_temp_dir",
         ":trampoline",
