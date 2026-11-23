@@ -67,15 +67,10 @@ struct ConfigDirs {
     static fs::path GetAvdRootDirectory();
 
     /**
-     * @brief Returns the path to the root of the Android SDK,优先env变量
-     *                优先env变量.
-     *
-     * @details This function checks the following environment variables:
-     *          - `ANDROID_HOME`
-     *          - `ANDROID_SDK_ROOT`
+     * @brief Returns the path to the root of the Android SDK, prioritizing
+     *        environment variables (`ANDROID_HOME`, `ANDROID_SDK_ROOT`).
      *
      * @param verbose Whether to print verbose log messages.
-     *
      * @return fs::path The path to the Android SDK root directory.
      */
     static fs::path GetSdkRootDirectoryByEnv(bool verbose = false);
@@ -113,6 +108,19 @@ struct ConfigDirs {
      * @return fs::path The path to the Android SDK root directory.
      */
     static fs::path GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose);
+
+    /**
+     * @brief Resolves the emulator's ephemeral temporary root directory without
+     *        touching the filesystem, consulting `System::Get()->EnvGet()` in order:
+     *   1. `ANDROID_TMP` (all platforms, including Windows).
+     *   2. `<TEST_TMPDIR>/android-tmp` (private subdirectory inside Bazel's
+     *      `0777` test sandbox root on all platforms).
+     *   3. Platform per-user default:
+     *      - POSIX: `/tmp/android-<USER>` (falling back to numeric `geteuid()`
+     *        when `USER` is unset or contains path separators).
+     *      - Windows: `<GetTempPathA()>\AndroidEmulator`.
+     */
+    static fs::path GetTempDirectory();
 
   private:
     // Check if the specified path is a valid AVD root path.

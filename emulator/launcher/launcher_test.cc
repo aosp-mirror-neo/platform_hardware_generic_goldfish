@@ -171,7 +171,9 @@ class LauncherTest : public testing::Test {
         user_paths.avd_directory = temp_dir / "avd";
         user_paths.sdk_directory = temp_dir / "sdk";
         user_paths.discovery_directory = temp_dir / "discovery";
+        user_paths.tmp_directory = temp_dir / "tmp";
         fs::create_directories(user_paths.discovery_directory);
+        fs::create_directories(user_paths.tmp_directory);
 
         std::memset(&opts, 0, sizeof(opts));
         opts.no_window = true;
@@ -3224,7 +3226,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
         const fs::path base_dir = create_real_avd("fresh_ro");
         ASSERT_OK_AND_ASSIGN(
                 auto avd, Avd::Load({.opts = opts, .user_paths = user_paths, .name = "fresh_ro"}));
-        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        ASSERT_OK(avd->PrepareWritableState(
+                {.read_only = true, .tmp_directory = temp_dir / "tmp"}));
         const fs::path ro_dir = avd->GetContentPath();
 
         LaunchQemu emulator{EmulatorConfig{ports,
@@ -3263,7 +3266,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
         ASSERT_OK_AND_ASSIGN(
                 auto avd,
                 Avd::Load({.opts = opts, .user_paths = user_paths, .name = "studio_wiped_ro"}));
-        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        ASSERT_OK(avd->PrepareWritableState(
+                {.read_only = true, .tmp_directory = temp_dir / "tmp"}));
         const fs::path ro_dir = avd->GetContentPath();
 
         LaunchQemu emulator{EmulatorConfig{ports,
@@ -3312,7 +3316,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
         ASSERT_OK_AND_ASSIGN(
                 auto avd,
                 Avd::Load({.opts = opts, .user_paths = user_paths, .name = "dirty_snap_ro"}));
-        ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+        ASSERT_OK(avd->PrepareWritableState(
+                {.read_only = true, .tmp_directory = temp_dir / "tmp"}));
         const fs::path ro_dir = avd->GetContentPath();
 
         LaunchQemu emulator{EmulatorConfig{ports,

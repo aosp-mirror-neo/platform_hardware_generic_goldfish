@@ -702,5 +702,29 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
     }
 }
 
+TEST_F(PrelaunchTest, ForwardsTmpDirectoryIntoAvdWritableOptions) {
+    AndroidOptions opts{};
+    opts.read_only = true;
+    const std::filesystem::path expected_tmp = temp_dir_.path / "forwarded_tmp_dir";
+
+    EXPECT_CALL(avd_, PrepareWritableState(_))
+            .WillOnce([&expected_tmp](const AvdWritableOptions& writable_opts) {
+                EXPECT_TRUE(writable_opts.read_only);
+                EXPECT_EQ(writable_opts.tmp_directory, expected_tmp);
+                return absl::OkStatus();
+            });
+
+    const PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .tmp_directory = expected_tmp,
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+
+    EXPECT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+}
+
 }  // namespace
 }  // namespace android::goldfish

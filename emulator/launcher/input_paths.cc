@@ -27,6 +27,7 @@
 #include "goldfish/async/uv_to_absl.h"
 #include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 #include "uv.h"
 
 #ifdef _WIN32
@@ -202,6 +203,18 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
 
 absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool verbose) {
     UserPaths paths;
+    paths.tmp_directory = android::goldfish::ConfigDirs::GetTempDirectory();
+    if (const absl::Status s = android::base::file::EnsurePrivateDir(paths.tmp_directory);
+        !s.ok()) {
+        return absl::Status(
+                s.code(),
+                absl::StrCat("Failed to prepare emulator temporary directory '",
+                             paths.tmp_directory.string(), "': ", s.message(),
+                             ". Ensure the directory is owned by the current user with "
+                             "owner-only write permissions and sufficient disk space, or set "
+                             "ANDROID_TMP to a writable private directory."));
+    }
+
     ASSIGN_OR_RETURN(
             paths.user_directory,
             CheckExists(android::goldfish::ConfigDirs::GetUserDirectory(), "user directory"));

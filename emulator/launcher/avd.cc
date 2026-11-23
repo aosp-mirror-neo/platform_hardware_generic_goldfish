@@ -48,11 +48,11 @@
 #include "avd_keys.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/file/scoped_temp_dir.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "goldfish/fsimage/shallow_copy.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "host-common/constants.h"
-#include "scoped_temp_dir.h"
 
 /* technical note on how all of this is supposed to work:
  *
@@ -462,7 +462,9 @@ class FileBackedAvd : public Avd {
         }
 
         if (options.read_only) {
-            ASSIGN_OR_RETURN(ScopedTempDir tmp_dir, ScopedTempDir::Create("android-emu-ro"));
+            ASSIGN_OR_RETURN(
+                    auto tmp_dir,
+                    base::file::ScopedTempDir::Create(options.tmp_directory, "android-emu-ro"));
             fs::path target_dir = tmp_dir.Path();
             if (base::file::is_dir(content_path_)) {
                 RETURN_IF_ERROR(PopulateReadOnlyOverlayDir(content_path_, target_dir));
@@ -794,7 +796,7 @@ class FileBackedAvd : public Avd {
     BuildProp build_ini_;
     HardwareConfig hw_cfg_;
 
-    std::optional<ScopedTempDir> read_only_temp_dir_;
+    std::optional<base::file::ScopedTempDir> read_only_temp_dir_;
     fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/ (or ephemeral -read-only dir in
                              // read_only_temp_dir_)
     std::optional<absl::Time> creation_time_;

@@ -57,6 +57,7 @@ struct PrelaunchInputs {
     ::goldfish::metrics::MetricsReporter& reporter;
     HostEnvironmentProbes host_probes = HostEnvironmentProbes::Default();
     AvdLockOptions lock_options{};
+    fs::path tmp_directory{};
     std::vector<::goldfish::gpu::VulkanGpuDeviceInfo> host_gpus{};
     GpuSelectorFn select_gpu_fn = &::goldfish::gpu::SelectGpu;
 };

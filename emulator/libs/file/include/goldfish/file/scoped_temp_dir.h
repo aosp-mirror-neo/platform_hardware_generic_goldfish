@@ -18,38 +18,42 @@
 #include <string_view>
 
 #include "absl/status/statusor.h"
+#include "goldfish/base/unique_handle.h"
 
-namespace android::goldfish {
+namespace android::base::file {
 
-/**
- * Owns a uniquely named temporary directory created under the system temporary
- * root (`android::base::System::Get()->GetTempDir()`, configured via
- * `ANDROID_TMP`, `TEMP`/`TMP`, or `/tmp` on POSIX) and recursively deletes it
- * when destroyed or overwritten.
- */
+// Owns a uniquely named private temporary directory and recursively deletes it
+// when destroyed or move-assigned.
 class ScopedTempDir {
   public:
-    /**
-     * Creates a new private (`0700`) temporary directory named
-     * `<prefix>-<pid>-<random>` inside `System::Get()->GetTempDir()`.
-     */
-    static absl::StatusOr<ScopedTempDir> Create(std::string_view prefix);
+    // Atomically creates a uniquely named private directory
+    // `<temp_root>/<prefix>-<pid>-<16hex>` (`0700` on POSIX, protected
+    // owner-only DACL on Windows) inside an existing `temp_root` directory via
+    // `CreatePrivateDirExclusive()`.
+    [[nodiscard]] static absl::StatusOr<ScopedTempDir> Create(
+            const std::filesystem::path& temp_root, std::string_view prefix);
 
     ScopedTempDir() = default;
-    ~ScopedTempDir();
+    ~ScopedTempDir() = default;
 
-    ScopedTempDir(ScopedTempDir&& other) noexcept;
-    ScopedTempDir& operator=(ScopedTempDir&& other) noexcept;
+    ScopedTempDir(ScopedTempDir&& other) noexcept = default;
+    ScopedTempDir& operator=(ScopedTempDir&& other) noexcept = default;
     ScopedTempDir(const ScopedTempDir&) = delete;
     ScopedTempDir& operator=(const ScopedTempDir&) = delete;
 
     const std::filesystem::path& Path() const noexcept { return path_; }
 
   private:
+    struct TempDirDeleter {
+        std::filesystem::path path;
+        void operator()(bool) const noexcept;
+    };
+    using TempDirHandle = ::goldfish::base::UniqueHandle<bool, false, TempDirDeleter>;
+
     explicit ScopedTempDir(std::filesystem::path path);
-    void Reset() noexcept;
 
     std::filesystem::path path_;
+    TempDirHandle handle_;
 };
 
-}  // namespace android::goldfish
+}  // namespace android::base::file

@@ -31,6 +31,7 @@
 #include "avd_session_lock.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/file/private_dir.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "host-common/constants.h"
@@ -78,10 +79,14 @@ class AvdTest : public ::testing::Test {
         WriteToFile(sysimg / "vendor.img", "");
         WriteToFile(sysimg / "encryptionkey.img", "");
 
+        const fs::path tmp_root = tmp->Path() / "tmp";
+        EXPECT_OK(base::file::EnsurePrivateDir(tmp_root));
+
         return {
             .user_directory = tmp->Path(),
             .avd_directory = tmp->Path() / android_home / "avd",
             .sdk_directory = tmp->Path() / android_home,
+            .tmp_directory = tmp_root,
         };
     }
 
@@ -1407,7 +1412,7 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStatePopulatesShallowOverlaysAndPreserves
                                               .content_override = base_dir}));
     EXPECT_EQ(avd->GetContentPath(), base_dir);
 
-    ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(avd->PrepareWritableState({.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
 
     const fs::path ro_temp_dir = avd->GetContentPath();
     EXPECT_NE(ro_temp_dir, base_dir);
@@ -1471,7 +1476,8 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStateSupportsMissingBaseDirAndConcurrentS
                                                         .android_build_out = build_out}));
         EXPECT_FALSE(base::file::exists(build_out / "avd.tmp"));
 
-        ASSERT_OK(build_avd->PrepareWritableState({.read_only = true}));
+        ASSERT_OK(build_avd->PrepareWritableState(
+                {.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
         const fs::path ro_dir = build_avd->GetContentPath();
         EXPECT_NE(ro_dir, build_out / "avd.tmp");
         EXPECT_FALSE(base::file::exists(build_out / "avd.tmp"));
@@ -1494,8 +1500,8 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStateSupportsMissingBaseDirAndConcurrentS
                                                              {.read_only = true}));
     ASSERT_OK_AND_ASSIGN(auto avd1, LoadAvd("concurrent_ro_avd"));
     ASSERT_OK_AND_ASSIGN(auto avd2, LoadAvd("concurrent_ro_avd"));
-    ASSERT_OK(avd1->PrepareWritableState({.read_only = true}));
-    ASSERT_OK(avd2->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(avd1->PrepareWritableState({.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
+    ASSERT_OK(avd2->PrepareWritableState({.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
 
     const fs::path ro_dir1 = avd1->GetContentPath();
     const fs::path ro_dir2 = avd2->GetContentPath();
@@ -1521,7 +1527,8 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStateWrapsAllUnwrappedLocalDisksAndRollsB
     WriteToFile(wiped_dir / "cache.img", std::string(4096, 'c'));
 
     ASSERT_OK_AND_ASSIGN(auto wiped_avd, LoadAvd("wiped_ro_avd"));
-    ASSERT_OK(wiped_avd->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(wiped_avd->PrepareWritableState(
+            {.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
     const fs::path wiped_ro_dir = wiped_avd->GetContentPath();
     for (const char* name : {"userdata.img", "sdcard.emu.img", "cache.img"}) {
         SCOPED_TRACE(name);
@@ -1537,20 +1544,23 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStateWrapsAllUnwrappedLocalDisksAndRollsB
     ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(clone_dir / "userdata.img.qcow2",
                                                       wiped_dir / "userdata.img"));
     ASSERT_OK_AND_ASSIGN(auto clone_avd, LoadAvd("clone_ro_avd"));
-    ASSERT_OK(clone_avd->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(clone_avd->PrepareWritableState(
+            {.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}));
     EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(clone_avd->GetContentPath() /
                                                        "userdata.img.qcow2"));
     EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(clone_avd->GetContentPath() /
                                                           "userdata.img.qcow2"),
                 IsOkAndHolds(clone_dir / "userdata.img.qcow2"));
-    EXPECT_THAT(clone_avd->PrepareWritableState({.read_only = true}),
+    EXPECT_THAT(clone_avd->PrepareWritableState(
+                        {.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          ::testing::HasSubstr("already initialized for AVD 'clone_ro_avd'")));
 
     // 3. Corrupt .qcow2 in base_dir aborts PrepareWritableState and leaves GetContentPath() intact.
     WriteToFile(clone_dir / "corrupt.qcow2", "not a qcow2 header");
     ASSERT_OK_AND_ASSIGN(auto bad_avd, LoadAvd("clone_ro_avd"));
-    EXPECT_THAT(bad_avd->PrepareWritableState({.read_only = true}),
+    EXPECT_THAT(bad_avd->PrepareWritableState(
+                        {.read_only = true, .tmp_directory = tmp_->Path() / "tmp"}),
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          ::testing::HasSubstr("Failed to populate -read-only session directory")));
     EXPECT_EQ(bad_avd->GetContentPath(), clone_dir);
@@ -1589,7 +1599,7 @@ TEST_F(AvdTest, CreationTimeForNamedAvdAndPreservationAcrossModes) {
     }
 
     // Switching to an ephemeral -read-only directory keeps the base AVD's creation time.
-    ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(avd->PrepareWritableState({.read_only = true, .tmp_directory = paths_.tmp_directory}));
     EXPECT_NE(avd->GetContentPath(), unicode_dir);
     EXPECT_EQ(avd->CreationTime(), initial_time);
 
