@@ -121,5 +121,25 @@ TEST(CrashAnnotationsTest, FormatsSharedVulkanAndSnapshotAnnotations) {
               "enabled=1 snapshot_version=42 last_op=save ok=1");
 }
 
+TEST(CrashAnnotationsTest, RedactsUnrecognizedVulkanIcdValues) {
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("host_default"), "host_default");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("lavapipe"), "lavapipe");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("kosmickrisp"), "kosmickrisp");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("moltenvk"), "moltenvk");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("swiftshader"), "swiftshader");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("/home/alice/custom_icd.json"), "custom");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("C:\\Users\\alice\\icd.json"), "custom");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("Users/alice/icd.json"), "custom");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("alice_icd.json"), "custom");
+    EXPECT_EQ(FormatVulkanIcdForCrashAnnotation("/tmp/测试_icd.json"), "custom");
+
+    android::base::TestSystem sys("");
+    sys.EnvSet("ANDROID_EMU_VK_ICD", "/Users/alice/custom_icd.json");
+    EXPECT_EQ(SessionCrashAnnotations::FromEnv().vulkan_icd, "custom");
+
+    sys.EnvSet(std::string(kCrashVulkanIcdEnvVar), "alice_override_icd.json");
+    EXPECT_EQ(SessionCrashAnnotations::FromEnv().vulkan_icd, "custom");
+}
+
 }  // namespace
 }  // namespace android::crashreport

@@ -181,5 +181,35 @@ TEST(LauncherCrashAnnotationsTest, GpuModeFallsBackToAvdConfigWhenGpuSelectionIs
     EXPECT_THAT(custom_summary, Not(HasSubstr("Alice")));
 }
 
+TEST(LauncherCrashAnnotationsTest, RedactsUnrecognizedGpuModeValues) {
+    MockAvd avd;
+    HardwareConfig hw;
+    hw.hw_gpu_mode = "/Users/alice/secret_gpu";
+    hw.hw_gpu_enabled = true;
+    EXPECT_CALL(avd, Hw()).WillRepeatedly(ReturnRef(hw));
+
+    for (const std::string& known :
+         {"auto", "host", "lavapipe", "angle_indirect", "swiftshader_indirect", "guest", "off"}) {
+        EXPECT_EQ(FormatGpuModeForCrashAnnotation(
+                          avd, GpuSelection{.chosen_gpu_mode = known, .emu_renderer = "lavapipe"}),
+                  known + " (renderer=lavapipe enabled=true)");
+    }
+
+    const GpuSelection custom_selection{
+        .chosen_gpu_mode = "alice_custom_mode",
+        .emu_renderer = "lavapipe",
+    };
+    const std::string formatted = FormatGpuModeForCrashAnnotation(avd, custom_selection);
+    EXPECT_EQ(formatted, "custom (renderer=lavapipe enabled=true)");
+    EXPECT_THAT(formatted, Not(HasSubstr("alice")));
+
+    const std::string fallback_formatted = FormatGpuModeForCrashAnnotation(avd, GpuSelection{});
+    EXPECT_EQ(fallback_formatted, "custom (enabled=true)");
+    EXPECT_THAT(fallback_formatted, Not(HasSubstr("alice")));
+
+    hw.hw_gpu_mode = "测试_gpu";
+    EXPECT_EQ(FormatGpuModeForCrashAnnotation(avd, GpuSelection{}), "custom (enabled=true)");
+}
+
 }  // namespace
 }  // namespace android::goldfish

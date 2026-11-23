@@ -45,6 +45,7 @@
 #include "vcpu_event_loop.h"
 
 extern "C" {
+typedef struct Notifier Notifier;
 typedef struct VMChangeStateEntry VMChangeStateEntry;
 }
 
@@ -126,6 +127,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
                                                                          display::DisplayEvent>>;
 
     absl::Status Initialize();
+    void RegisterShutdownNotifier();
     void UpdateSnapshotsCrashAnnotation(std::string_view last_op, std::optional<bool> last_op_ok,
                                         std::optional<bool> config_mismatch) const;
 
@@ -163,7 +165,12 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::shared_ptr<::goldfish::grpc::v2::InputDispatcher> input_dispatcher_;
     DisplayEventSubscription input_display_subscription_;
     std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
+    struct ShutdownNotifierDeleter {
+        void operator()(Notifier* notifier) const;
+    };
+
     VMChangeStateEntry* vm_state_entry_ = nullptr;
+    std::unique_ptr<Notifier, ShutdownNotifierDeleter> shutdown_notifier_;
     bool registered_with_hang_detector_ = false;
     bool snapshot_loaded_ = false;
     // Created with the universe (before any boot-complete or snapshot-load

@@ -41,6 +41,36 @@
 namespace android::goldfish {
 namespace {
 
+constexpr std::string_view kKnownGpuModes[] = {
+    "auto",
+    "auto-no-window",
+    "host",
+    "on",
+    "off",
+    "guest",
+    "mesa",
+    "lavapipe",
+    "vulkan",
+    "swiftshader",
+    "swiftshader_indirect",
+    "swangle",
+    "swangle_indirect",
+    "angle",
+    "angle_indirect",
+};
+
+std::string_view NormalizeGpuModeForCrashAnnotation(std::string_view raw_mode) {
+    if (raw_mode.empty()) {
+        return "auto";
+    }
+    for (const std::string_view known : kKnownGpuModes) {
+        if (raw_mode == known) {
+            return known;
+        }
+    }
+    return "custom";
+}
+
 std::string BuildHostEnvSummary() {
     const HostInfo host_info = QueryHostInfo();
     const int virt = host_info.virt_support ? 1 : 0;
@@ -152,11 +182,10 @@ std::string FormatSystemImageBuildForCrashAnnotation(const Avd& avd) {
 std::string FormatGpuModeForCrashAnnotation(const Avd& avd,
                                             const ::goldfish::gpu::GpuSelection& gpu_selection) {
     const HardwareConfig& hw = avd.Hw();
-    const std::string_view mode =
-            !gpu_selection.chosen_gpu_mode.empty()
-                    ? std::string_view(gpu_selection.chosen_gpu_mode)
-                    : (hw.hw_gpu_mode.empty() ? std::string_view("auto")
-                                              : std::string_view(hw.hw_gpu_mode));
+    const std::string_view raw_mode = !gpu_selection.chosen_gpu_mode.empty()
+                                              ? std::string_view(gpu_selection.chosen_gpu_mode)
+                                              : std::string_view(hw.hw_gpu_mode);
+    const std::string_view mode = NormalizeGpuModeForCrashAnnotation(raw_mode);
     if (!gpu_selection.emu_renderer.empty()) {
         return absl::StrFormat("%s (renderer=%s enabled=%s)", mode, gpu_selection.emu_renderer,
                                hw.hw_gpu_enabled ? "true" : "false");

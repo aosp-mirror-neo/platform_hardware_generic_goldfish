@@ -59,10 +59,10 @@ SessionCrashAnnotations SessionCrashAnnotations::FromEnv() {
             result.*(field.member) = std::move(val);
         }
     }
-    if (result.vulkan_icd.empty()) {
-        if (const std::string vk_icd = sys->EnvGet("ANDROID_EMU_VK_ICD"); !vk_icd.empty()) {
-            result.vulkan_icd = FormatVulkanIcdForCrashAnnotation(vk_icd);
-        }
+    if (!result.vulkan_icd.empty()) {
+        result.vulkan_icd = FormatVulkanIcdForCrashAnnotation(result.vulkan_icd);
+    } else if (const std::string vk_icd = sys->EnvGet("ANDROID_EMU_VK_ICD"); !vk_icd.empty()) {
+        result.vulkan_icd = FormatVulkanIcdForCrashAnnotation(vk_icd);
     }
     return result;
 }
@@ -87,10 +87,14 @@ void SessionCrashAnnotations::InsertIntoEnv(
 }
 
 std::string FormatVulkanIcdForCrashAnnotation(std::string_view vk_icd) {
-    if (vk_icd.empty()) {
+    if (vk_icd.empty() || vk_icd == "host_default") {
         return "host_default";
     }
-    return std::string(vk_icd);
+    if (vk_icd == "lavapipe" || vk_icd == "kosmickrisp" || vk_icd == "moltenvk" ||
+        vk_icd == "swiftshader") {
+        return std::string(vk_icd);
+    }
+    return "custom";
 }
 
 std::string FormatSnapshotsForCrashAnnotation(const SnapshotsCrashAnnotation& info) {

@@ -1090,6 +1090,115 @@ TEST_F(LauncherTest, UpdatesCrashAnnotationsOnSignalBeforeEmulatorExit) {
     EXPECT_EQ(exit_started_after_signal, "true");
 }
 
+TEST_F(LauncherTest, SetsExitCrashAnnotationsOnWindowCloseBeforeEmulatorExits) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+
+    absl::Notification device_hub_launched;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      emulator_paths.android_device_hub_binary),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                device_hub_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process, Kill(_)).Times(0);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    std::optional<std::string> phase_during_window_close;
+    std::optional<std::string> exit_started_during_window_close;
+    std::thread trigger = TriggerEmulatorScript(
+            emulator_launched,
+            [&]() {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(SIGTERM)).WillOnce([&](int) {
+                    phase_during_window_close = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationSessionPhase);
+                    exit_started_during_window_close = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationExitStarted);
+                    event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
+                });
+                event_loop
+                        ->Post([&]() {
+                            if (device_hub_exit_cb) device_hub_exit_cb(0, 0);
+                        })
+                        .IgnoreError();
+            },
+            &device_hub_launched);
+
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+
+    EXPECT_EQ(phase_during_window_close, "EXIT_GENERAL");
+    EXPECT_EQ(exit_started_during_window_close, "true");
+}
+
+TEST_F(LauncherTest, SetsExitCrashAnnotationsOnDeviceHubFailureBeforeEmulatorExits) {
+    auto avd = CreateMockAvd();
+    opts.no_window = false;
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+
+    absl::Notification device_hub_launched;
+    absl::Notification emulator_launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback device_hub_exit_cb;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    MockManagedProcess* mock_emulator_ptr = nullptr;
+
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      emulator_paths.android_device_hub_binary),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                device_hub_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(5678));
+                EXPECT_CALL(*process, Kill(_)).Times(0);
+                device_hub_launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
+
+    std::optional<std::string> phase_during_failure_shutdown;
+    std::optional<std::string> exit_started_during_failure_shutdown;
+    std::thread trigger = TriggerEmulatorScript(
+            emulator_launched,
+            [&]() {
+                EXPECT_CALL(*mock_emulator_ptr, Kill(SIGTERM)).WillOnce([&](int) {
+                    phase_during_failure_shutdown = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationSessionPhase);
+                    exit_started_during_failure_shutdown = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationExitStarted);
+                    event_loop->Post([&]() { emulator_exit_cb(0, 0); }).IgnoreError();
+                });
+                event_loop
+                        ->Post([&]() {
+                            if (device_hub_exit_cb) device_hub_exit_cb(1, 0);
+                        })
+                        .IgnoreError();
+            },
+            &device_hub_launched);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    trigger.join();
+
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(phase_during_failure_shutdown, "EXIT_GENERAL");
+    EXPECT_EQ(exit_started_during_failure_shutdown, "true");
+}
+
 TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
     auto avd = CreateMockAvd();
 
