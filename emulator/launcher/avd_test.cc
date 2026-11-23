@@ -12,19 +12,24 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <system_error>
 
 #include "absl/log/globals.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/goldfish/input_paths.h"
 #include "android/status/status_matcher_macros.h"
 #include "avd_session_lock.h"
+#include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "goldfish/storage/storage_capacity.h"
@@ -702,6 +707,7 @@ TEST_F(AvdTest, FromAndroidBuild) {
     EXPECT_EQ(avd->Name(), "android_build_avd");
     EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
     EXPECT_EQ(avd->GetContentPath(), build_out / "avd.tmp");
+    EXPECT_EQ(avd->CreationTime(), std::nullopt);
     EXPECT_TRUE(base::file::is_dir(build_out / "avd.tmp"));
 }
 
@@ -1548,6 +1554,63 @@ TEST_F(AvdTest, ReadOnlyPrepareWritableStateWrapsAllUnwrappedLocalDisksAndRollsB
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          ::testing::HasSubstr("Failed to populate -read-only session directory")));
     EXPECT_EQ(bad_avd->GetContentPath(), clone_dir);
+}
+
+TEST_F(AvdTest, CreationTimeForNamedAvdAndPreservationAcrossModes) {
+    const absl::Time before_create = absl::Now();
+    const fs::path unicode_dir = tmp_->Path() / "测试_🚀_é" / "unicode_avd.avd";
+    const fs::path ini_path = paths_.avd_directory / "unicode_avd.ini";
+    ASSERT_OK(base::file::mkdir_recursive(unicode_dir / "data", 0755));
+    WriteToFile(ini_path, absl::StrCat("path=", unicode_dir.string()));
+    WriteToFile(unicode_dir / "config.ini", "target=android-30\nimage.sysdir.1=sysimg");
+    const absl::Time after_create = absl::Now();
+
+    // Backdate `<name>.ini` (-120s) and advance `<avd>/data` (+600s) so birth-time
+    // platforms verify `<avd>` birth time takes precedence, while platforms without
+    // birth time (e.g. Linux glibc 2.17) verify `<name>.ini` mtime is used rather
+    // than `<avd>/data` or runtime session directories.
+    std::error_code ec;
+    const auto fs_now = fs::file_time_type::clock::now();
+    fs::last_write_time(ini_path, fs_now - std::chrono::seconds(120), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    fs::last_write_time(unicode_dir / "data", fs_now + std::chrono::seconds(600), ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("unicode_avd"));
+    const std::optional<absl::Time> initial_time = avd->CreationTime();
+    ASSERT_TRUE(initial_time.has_value());
+    if (const auto dir_ctime = base::file::creation_time(unicode_dir); dir_ctime.ok()) {
+        EXPECT_EQ(*initial_time, *dir_ctime);
+        EXPECT_GE(*initial_time, before_create - absl::Seconds(5));
+        EXPECT_LE(*initial_time, after_create + absl::Seconds(5));
+    } else {
+        ASSERT_OK_AND_ASSIGN(const absl::Time ini_mtime, base::file::last_write_time(ini_path));
+        EXPECT_EQ(*initial_time, ini_mtime);
+    }
+
+    // Switching to an ephemeral -read-only directory keeps the base AVD's creation time.
+    ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+    EXPECT_NE(avd->GetContentPath(), unicode_dir);
+    EXPECT_EQ(avd->CreationTime(), initial_time);
+
+    // Wiping data keeps the base AVD's creation time.
+    ASSERT_OK_AND_ASSIGN(auto wiped_avd, LoadAvd("unicode_avd"));
+    ASSERT_OK(wiped_avd->PrepareWritableState({.wipe_data = true}));
+    EXPECT_EQ(wiped_avd->CreationTime(), initial_time);
+
+    // Existing and uncreated -datadir overrides both keep the base AVD's creation time.
+    const fs::path existing_datadir = tmp_->Path() / "测试_🚀_é" / "existing_datadir";
+    ASSERT_OK(base::file::mkdir_recursive(existing_datadir, 0755));
+    fs::last_write_time(existing_datadir, fs_now + std::chrono::seconds(300), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    for (const fs::path& override_dir :
+         {existing_datadir, tmp_->Path() / "测试_🚀_é" / "new_datadir"}) {
+        ASSERT_OK_AND_ASSIGN(auto datadir_avd, Avd::Load({.opts = opts_,
+                                                          .user_paths = paths_,
+                                                          .name = "unicode_avd",
+                                                          .content_override = override_dir}));
+        EXPECT_EQ(datadir_avd->CreationTime(), initial_time);
+    }
 }
 
 }  // namespace android::goldfish::avd

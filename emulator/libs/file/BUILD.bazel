@@ -31,6 +31,7 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
     ] + select({
         "@platforms//os:windows": [
             "//emulator/libs/windows:scoped_file_handle",
@@ -184,6 +185,7 @@ cc_test(
         "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/time",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [":scoped_fd"],

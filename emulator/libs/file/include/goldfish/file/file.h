@@ -49,6 +49,10 @@ inline constexpr StorageCapacity kDiskPressureLimit = 2_GiB;
 absl::StatusOr<StorageCapacity> file_size(const fs::path& path) noexcept;
 absl::StatusOr<StorageCapacity> free_space(const fs::path& path) noexcept;
 absl::StatusOr<absl::Time> last_write_time(const fs::path& path) noexcept;
+// Returns the file or directory birth time when supported, `kNotFound` (or the
+// OS errno status) when `path` cannot be accessed, and `kUnimplemented` when
+// the OS or filesystem does not record creation times.
+absl::StatusOr<absl::Time> creation_time(const fs::path& path) noexcept;
 
 struct DirEntry {
     fs::path path;

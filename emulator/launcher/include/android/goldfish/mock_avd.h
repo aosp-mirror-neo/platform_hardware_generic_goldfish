@@ -15,9 +15,11 @@
 #include <gmock/gmock.h>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
 
 #include "android/goldfish/avd.h"
 #include "android/goldfish/hardware_config.h"
@@ -30,6 +32,9 @@ class MockAvd : public Avd {
     MockAvd() {
         ON_CALL(*this, GetDeviceType()).WillByDefault([]() { return DeviceType::kPhone; });
         ON_CALL(*this, Name()).WillByDefault([]() { return std::string("mock_avd"); });
+        ON_CALL(*this, GetSystemImagePaths())
+                .WillByDefault(testing::ReturnRef(default_system_image_paths_));
+        ON_CALL(*this, Hw()).WillByDefault(testing::ReturnRef(default_hw_));
     }
 
     using Avd::PrepareWritableState;
@@ -38,6 +43,7 @@ class MockAvd : public Avd {
     MOCK_METHOD(std::string, Name, (), (const, override));
     MOCK_METHOD(DeviceType, GetDeviceType, (), (const, override));
     MOCK_METHOD(fs::path, GetContentPath, (), (const, override));
+    MOCK_METHOD(std::optional<absl::Time>, CreationTime, (), (const, override));
     MOCK_METHOD(absl::Status, PrepareWritableState, (const AvdWritableOptions& options),
                 (override));
     MOCK_METHOD(const SystemImagePaths&, GetSystemImagePaths, (), (const, override));
@@ -68,6 +74,10 @@ class MockAvd : public Avd {
     MOCK_METHOD(std::vector<SnapshotInfo>, ListSnapshots, (ImageInspector), (const, override));
     MOCK_METHOD(std::string, BuildProductName, (), (const, override));
     MOCK_METHOD(int, ForcedTrampolineVersion, (), (const, override));
+
+  private:
+    SystemImagePaths default_system_image_paths_{};
+    HardwareConfig default_hw_{};
 };
 
 }  // namespace android::goldfish
