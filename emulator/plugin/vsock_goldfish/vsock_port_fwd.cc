@@ -86,7 +86,6 @@ using goldfish::devices::HalPlugFactory;
 using goldfish::devices::cable::IPlug;
 using goldfish::devices::cable::SocketPtr;
 using goldfish::network::Endpoint;
-using goldfish::network::EndpointFormatter;
 
 std::optional<std::vector<Endpoint>> ResolveForwarderEndpointsOrSetError(const std::string& address,
                                                                          Error** errp) {
@@ -263,12 +262,15 @@ class VSockProxyImpl {
     absl::Status startServer() {
         absl::Status status = mClientLoop->PostAndWait([this]() -> absl::Status {
             VLOG(1) << "Starting server on ["
-                    << absl::StrJoin(mHostEndpoints, ", ", EndpointFormatter()) << "]";
+                    << absl::StrJoin(mHostEndpoints, ", ",
+                                     goldfish::vsock::ForwarderEndpointFormatter())
+                    << "]";
             auto incoming_socket_connection =
                     [this, alive = std::weak_ptr<void>(mAlive)](
                             std::shared_ptr<goldfish::async::AsyncSocket> hostSocket) {
                         if (!mGuestConnected.load(std::memory_order_acquire)) {
-                            VLOG(1) << "Rejecting connection on " << ToString(mBoundEndpoint)
+                            VLOG(1) << "Rejecting connection on "
+                                    << goldfish::vsock::FormatForwarderEndpoint(mBoundEndpoint)
                                     << ": guest port " << mDevice->guest_port << " is not ready";
                             return false;
                         }
@@ -388,8 +390,16 @@ class VSockProxyImpl {
 
 static void vsock_fwd_realize(DeviceState* dev, Error** errp) {
     VSockFwdDev* vsock_fwd_device = VSOCK_FWD_DEV(dev);
-    const char* host = vsock_fwd_device->address ? vsock_fwd_device->address : "localhost";
-    auto serverAddress = absl::StrFormat("%s:%d", host, vsock_fwd_device->host_port);
+    const std::string serverAddress = goldfish::vsock::BuildForwarderServerAddress(
+            vsock_fwd_device->address, vsock_fwd_device->host_port);
+    if (goldfish::vsock::IsUnixForwarderAddress(serverAddress) &&
+        vsock_fwd_device->host_port != 0) {
+        error_setg(errp,
+                   "Invalid vsock port forwarder configuration: host_port (%d) cannot be set "
+                   "when address is a Unix domain socket ('%s')",
+                   vsock_fwd_device->host_port, serverAddress.c_str());
+        return;
+    }
 
     auto endpoints = ResolveForwarderEndpointsOrSetError(serverAddress, errp);
     if (!endpoints) {
@@ -406,14 +416,17 @@ static void vsock_fwd_realize(DeviceState* dev, Error** errp) {
     vsock_fwd_device->forwarder_impl = proxy->release();
     add_deletable_object(OBJECT(dev));
     VLOG(VLOG_DBG) << "Realizing vsock forwarder: (address:host <-> guest) "
-                   << ToString(boundEndpoint) << "<->" << vsock_fwd_device->guest_port;
+                   << goldfish::vsock::FormatForwarderEndpoint(boundEndpoint) << "<->"
+                   << vsock_fwd_device->guest_port;
 }
 
 static void vsock_fwd_unrealize(DeviceState* dev) {
     VSockFwdDev* vsock_fwd_device = VSOCK_FWD_DEV(dev);
 
-    VLOG(VLOG_DBG) << "Erasing vsock forwarder: (host:guest) " << vsock_fwd_device->host_port << ":"
-                   << vsock_fwd_device->guest_port;
+    VLOG(VLOG_DBG) << "Erasing vsock forwarder: (host <-> guest) "
+                   << goldfish::vsock::BuildForwarderServerAddress(vsock_fwd_device->address,
+                                                                   vsock_fwd_device->host_port)
+                   << "<->" << vsock_fwd_device->guest_port;
 
     VSockProxyImpl* impl = static_cast<VSockProxyImpl*>(vsock_fwd_device->forwarder_impl);
     if (impl) {
@@ -434,6 +447,10 @@ static void vsock_fwd_set_guest_port(Object* obj, Visitor* v, const char* name, 
 }
 
 static void vsock_fwd_set_address(Object* obj, const char* value, Error** errp) {
+    if (value == nullptr || value[0] == '\0') {
+        error_setg(errp, "Invalid vsock port forwarder address: value must not be empty");
+        return;
+    }
     auto endpoints = ResolveForwarderEndpointsOrSetError(value, errp);
     if (!endpoints) {
         return;
@@ -456,7 +473,9 @@ static void vsock_fwd_class_init(ObjectClass* oc, const void* data) {
 
     object_class_property_add_str(oc, "address", NULL, vsock_fwd_set_address);
     object_class_property_set_description(
-            oc, "address", "The hostname to bind the portforwarder to, like localhost, or 0.0.0.0");
+            oc, "address",
+            "The host endpoint to bind to: a hostname/IP (like localhost or 0.0.0.0) paired with "
+            "host_port, or a unix:<path> socket address (unix:@<name> for Linux abstract sockets)");
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = vsock_fwd_realize;

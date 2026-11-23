@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
@@ -33,18 +35,81 @@
 #include "goldfish/network/dns_resolver.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/network/ip_endpoint.h"
+#include "goldfish/network/un_endpoint.h"
 
 namespace goldfish::vsock {
+
+inline constexpr std::string_view kUnixForwarderPrefix = "unix:";
 
 inline bool IsIpv4Endpoint(const goldfish::network::Endpoint& endpoint) {
     return std::holds_alternative<goldfish::network::Ipv4Endpoint>(endpoint);
 }
 
-// Resolves `address` into network endpoints, ordering IPv4 endpoints before
-// non-IPv4 (IPv6) endpoints while retaining all resolved candidates for
-// fallback binding in IPv6-only environments.
+inline bool IsUnixForwarderAddress(std::string_view address) {
+    return address.starts_with(kUnixForwarderPrefix);
+}
+
+inline std::string BuildForwarderServerAddress(const char* address, int host_port) {
+    const std::string_view host =
+            (address != nullptr && address[0] != '\0') ? std::string_view(address) : "localhost";
+    if (IsUnixForwarderAddress(host)) {
+        return std::string(host);
+    }
+    return absl::StrFormat("%s:%d", host, host_port);
+}
+
+inline std::string FormatForwarderEndpoint(const goldfish::network::Endpoint& endpoint) {
+    if (const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoint)) {
+        const std::string& addr = un_ep->Address();
+        if (!addr.empty() && addr[0] == '\0') {
+            return absl::StrCat("unix:@", std::string_view(addr).substr(1));
+        }
+        return absl::StrCat("unix:", addr);
+    }
+    return goldfish::network::ToString(endpoint);
+}
+
+struct ForwarderEndpointFormatter {
+    void operator()(std::string* out, const goldfish::network::Endpoint& endpoint) const {
+        out->append(FormatForwarderEndpoint(endpoint));
+    }
+};
+
+// Resolves `address` into network endpoints. If `address` starts with "unix:",
+// parses a Unix domain socket path (converting a leading '@' to a NUL byte for
+// Linux abstract sockets). Otherwise resolves TCP endpoints, ordering IPv4
+// before IPv6 while retaining all candidates for fallback binding.
 inline absl::StatusOr<std::vector<goldfish::network::Endpoint>> ResolveForwarderEndpoints(
         const std::string& address) {
+    if (IsUnixForwarderAddress(address)) {
+        const std::string_view path = std::string_view(address).substr(kUnixForwarderPrefix.size());
+        if (path.empty()) {
+            return absl::InvalidArgumentError(
+                    "Invalid vsock port forwarder Unix socket address 'unix:': path must not be "
+                    "empty");
+        }
+        std::string socket_addr(path);
+#if defined(__linux__)
+        if (socket_addr[0] == '@') {
+            if (socket_addr.size() == 1) {
+                return absl::InvalidArgumentError(
+                        "Invalid vsock port forwarder abstract Unix socket address 'unix:@': name "
+                        "must not be empty");
+            }
+            socket_addr[0] = '\0';
+        }
+#endif
+        auto un_ep = goldfish::network::UnEndpoint::Create(std::move(socket_addr));
+        if (!un_ep.ok()) {
+            return absl::Status(
+                    un_ep.status().code(),
+                    absl::StrFormat("Invalid vsock port forwarder Unix socket address '%s': %s",
+                                    address, un_ep.status().message()));
+        }
+        return std::vector<goldfish::network::Endpoint>{
+            goldfish::network::Endpoint(*std::move(un_ep))};
+    }
+
     auto endpoints = goldfish::network::ResolveEndpoints(address);
     if (!endpoints.ok()) {
         return absl::Status(
@@ -64,8 +129,9 @@ inline absl::StatusOr<std::vector<goldfish::network::Endpoint>> ResolveForwarder
     if (!IsIpv4Endpoint(endpoints->front())) {
         LOG(WARNING) << "Vsock port forwarder address '" << address
                      << "' did not resolve to an IPv4 endpoint (resolved: ["
-                     << absl::StrJoin(*endpoints, ", ", goldfish::network::EndpointFormatter())
-                     << "]); falling back to non-IPv4 endpoint " << ToString(endpoints->front());
+                     << absl::StrJoin(*endpoints, ", ", ForwarderEndpointFormatter())
+                     << "]); falling back to non-IPv4 endpoint "
+                     << FormatForwarderEndpoint(endpoints->front());
     }
     return *std::move(endpoints);
 }
@@ -90,17 +156,18 @@ inline absl::StatusOr<BoundForwarderServer> BindForwarderServer(
     }
 
     for (const auto& endpoint : endpoints) {
-        VLOG(1) << "Trying to bind to " << ToString(endpoint);
+        VLOG(1) << "Trying to bind to " << FormatForwarderEndpoint(endpoint);
         if (auto server = socket_factory.CreateServer(client_loop, endpoint, connect_callback)) {
-            VLOG(1) << "Successfully bound to " << ToString(endpoint);
+            VLOG(1) << "Successfully bound to " << FormatForwarderEndpoint(endpoint);
             return BoundForwarderServer{
                 .server = std::move(server),
                 .endpoint = endpoint,
             };
         }
         LOG(WARNING) << "Failed to bind vsock port forwarder for guest port " << guest_port
-                     << " to host endpoint " << ToString(endpoint) << " (resolved candidates: ["
-                     << absl::StrJoin(endpoints, ", ", goldfish::network::EndpointFormatter())
+                     << " to host endpoint " << FormatForwarderEndpoint(endpoint)
+                     << " (resolved candidates: ["
+                     << absl::StrJoin(endpoints, ", ", ForwarderEndpointFormatter())
                      << "]); trying next endpoint if available";
     }
 
@@ -108,7 +175,7 @@ inline absl::StatusOr<BoundForwarderServer> BindForwarderServer(
             "The VSockProxy that forwards the guest port: %d to the host: [%s] could not be "
             "created: all resolved host endpoints failed to bind; verify the host port is not "
             "already in use and the address family is enabled",
-            guest_port, absl::StrJoin(endpoints, ", ", goldfish::network::EndpointFormatter())));
+            guest_port, absl::StrJoin(endpoints, ", ", ForwarderEndpointFormatter())));
 }
 
 }  // namespace goldfish::vsock

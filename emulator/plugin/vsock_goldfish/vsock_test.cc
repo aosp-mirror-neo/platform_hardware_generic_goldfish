@@ -26,18 +26,27 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
 
 #include "android/base/testing/needs_winsock.h"
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
 #include "goldfish/async/async_socket_server.h"
+#include "goldfish/async/libuv_event_loop.h"
+#include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/async/testing/test_event_loop.h"
+#include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/devices/cable/cable.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/network/ip_address.h"
+#include "goldfish/network/un_endpoint.h"
 #include "goldfish/vsock/clear.h"
 #include "goldfish/vsock/connect.h"
 #include "goldfish/vsock/vsock_low_level.h"
@@ -785,6 +794,110 @@ TEST(VsockPortFwdTest, BindForwarderServerRejectsEmptyEndpoints) {
             [](std::shared_ptr<goldfish::async::AsyncSocket> /*socket*/) { return false; });
     EXPECT_EQ(bound.status().code(), absl::StatusCode::kInvalidArgument);
 }
+
+TEST(VsockPortFwdTest, BuildForwarderServerAddressFormatsTcpAndUnix) {
+    EXPECT_EQ(BuildForwarderServerAddress(nullptr, 5555), "localhost:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("", 5555), "localhost:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("127.0.0.1", 5555), "127.0.0.1:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("unix:/tmp/test.sock", 0), "unix:/tmp/test.sock");
+    EXPECT_EQ(BuildForwarderServerAddress("unix:@my_sock:5555", 0), "unix:@my_sock:5555");
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsParsesUnixFilesystemPath) {
+    auto endpoints = ResolveForwarderEndpoints("unix:/tmp/vsock_fwd_test.sock");
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    EXPECT_EQ(un_ep->Address(), "/tmp/vsock_fwd_test.sock");
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), "unix:/tmp/vsock_fwd_test.sock");
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsParsesUtf8UnixPath) {
+    const std::string utf8_path = "/tmp/vsock_caf\xc3\xa9.sock";
+    const std::string address = absl::StrCat("unix:", utf8_path);
+    auto endpoints = ResolveForwarderEndpoints(address);
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    EXPECT_EQ(un_ep->Address(), utf8_path);
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), address);
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsRejectsEmptyUnixPaths) {
+    EXPECT_EQ(ResolveForwarderEndpoints("unix:").status().code(),
+              absl::StatusCode::kInvalidArgument);
+#if defined(__linux__)
+    EXPECT_EQ(ResolveForwarderEndpoints("unix:@").status().code(),
+              absl::StatusCode::kInvalidArgument);
+#endif
+}
+
+#if defined(__linux__)
+TEST(VsockPortFwdTest, ResolveAndBindAbstractUnixSocket) {
+    const std::string sock_name =
+            absl::StrFormat("vsock_port_fwd_test_%d", static_cast<int>(getpid()));
+    const std::string address = absl::StrCat("unix:@", sock_name);
+
+    auto endpoints = ResolveForwarderEndpoints(address);
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    ASSERT_FALSE(un_ep->Address().empty());
+    EXPECT_EQ(un_ep->Address()[0], '\0');
+    EXPECT_EQ(un_ep->Address().substr(1), sock_name);
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), address);
+
+    auto loop =
+            goldfish::async::ThreadedEventLoop::Create(goldfish::async::LibuvEventLoop::Create());
+    goldfish::async::LibuvAsyncSocketFactory factory;
+
+    absl::Notification accepted;
+    std::shared_ptr<goldfish::async::AsyncSocket> server_conn;
+    std::shared_ptr<goldfish::async::AsyncSocketServer> server;
+    ASSERT_TRUE(loop->PostAndWait([&]() -> absl::Status {
+                        auto bound = BindForwarderServer(
+                                factory, loop.get(), *endpoints, kGuestPort,
+                                [&](std::shared_ptr<goldfish::async::AsyncSocket> sock) {
+                                    server_conn = std::move(sock);
+                                    server_conn->SetOnReadCallbackNoFlowControl(
+                                            [](std::string_view, absl::Status) {});
+                                    accepted.Notify();
+                                    return true;
+                                });
+                        if (!bound.ok()) {
+                            return bound.status();
+                        }
+                        server = std::move(bound->server);
+                        return absl::OkStatus();
+                    }).ok());
+
+    absl::Notification client_connected;
+    std::shared_ptr<goldfish::async::AsyncSocket> client;
+    ASSERT_TRUE(loop->PostAndWait([&]() -> absl::Status {
+                        client = factory.CreateSocket(loop.get(), endpoints->front());
+                        client->SetOnReadCallbackNoFlowControl(
+                                [](std::string_view, absl::Status) {});
+                        client->SetOnConnectedCallback(
+                                [&](goldfish::async::AsyncSocket&, const absl::Status& status) {
+                                    EXPECT_TRUE(status.ok()) << status;
+                                    client_connected.Notify();
+                                });
+                        return client->Connect();
+                    }).ok());
+
+    ASSERT_TRUE(accepted.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    ASSERT_TRUE(client_connected.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    loop->PostAndWait([&]() {
+            if (client) client->Close();
+            if (server_conn) server_conn->Close();
+            if (server) server->Close();
+        }).IgnoreError();
+}
+#endif
 
 }  // namespace
 }  // namespace goldfish::vsock
