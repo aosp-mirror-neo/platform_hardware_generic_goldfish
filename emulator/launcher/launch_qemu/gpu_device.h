@@ -17,10 +17,25 @@
 #include <string_view>
 #include <vector>
 
+#include "android/cmdline_option.h"
+#include "android/goldfish/feature_flags.h"
 #include "device.h"
 #include "snapshot_device.h"
 
 namespace android::goldfish {
+
+/// Effective Vulkan and GuestAngle enablement shared by `GpuDevice` and `InitrdDevice`.
+struct GpuVulkanState {
+    bool vulkan_enabled = false;
+    bool guest_angle_enabled = false;
+};
+
+/// Resolves whether host Vulkan and GuestAngle are effectively enabled for a guest at
+/// `api_level`, accounting for the legacy API level gate (`>= 31`), `Vulkan:enabled` /
+/// `Vulkan:disabled` overrides in `opts.renderer_features`, `-no-guest-angle`, and the
+/// `GuestAngle` feature flag.
+GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
+                                     const FeatureFlags& feature_flags);
 
 // Configures the virtio-gpu-gfxstream graphics card.
 // The gpu card lives in the first pci slot (01.0)

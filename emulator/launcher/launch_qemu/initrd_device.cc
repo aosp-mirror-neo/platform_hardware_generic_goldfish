@@ -36,7 +36,6 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/strip.h"
 #include "google/protobuf/text_format.h"
 
@@ -187,9 +186,10 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({"androidboot.serialno", serialno});
     }
 
-    // Use Guest ANGLE by default on virtio-gpu. Legacy goldfish_pipe only supports GL for now.
-    if (!is_legacy && !opts.no_guest_angle &&
-        feature_flags.IsEnabled(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE)) {
+    // Enable Guest ANGLE when host Vulkan is enabled and the system image / feature
+    // flags enable GuestAngle (API 37+ defaults on; API 31..36 requires guest opt-in).
+    const GpuVulkanState gpu_vulkan = ResolveGpuVulkanState(apiLevel, opts, feature_flags);
+    if (gpu_vulkan.guest_angle_enabled) {
         // Enable GuestAngle (ro.hardware.egl = angle).
         params.push_back({hwEglProp, "angle"});
 
@@ -237,18 +237,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         }
     }
 
-    bool vulkan_enabled = !is_legacy || apiLevel >= 31;
-    if (vulkan_enabled && opts.renderer_features) {
-        for (std::string_view token :
-             absl::StrSplit(opts.renderer_features, absl::ByAnyChar(",;"), absl::SkipEmpty())) {
-            if (token == "Vulkan:disabled") {
-                vulkan_enabled = false;
-            } else if (token == "Vulkan:enabled") {
-                vulkan_enabled = true;
-            }
-        }
-    }
-    if (vulkan_enabled) {
+    if (gpu_vulkan.vulkan_enabled) {
         params.push_back({"androidboot.hardware.vulkan", "ranchu"});
     }
 
@@ -307,7 +296,8 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
     // GLESDynamicVersion = on (i.e., is a reasonably good driver)
     params.push_back({qemuOpenglesVersionProp, absl::StrFormat("%d", bootPropOpenglesVersion)});
 
-    const std::string default_systemui_renderer = is_legacy ? "skiaglthreaded" : "skiavkthreaded";
+    const std::string default_systemui_renderer =
+            (!is_legacy || gpu_vulkan.guest_angle_enabled) ? "skiavkthreaded" : "skiaglthreaded";
     std::string systemui_renderer =
             opts.systemui_renderer ? opts.systemui_renderer : default_systemui_renderer;
     bool enable_graphite = false;

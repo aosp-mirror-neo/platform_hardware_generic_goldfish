@@ -120,11 +120,10 @@ TEST_F(GoldfishGpuTest, StartConfiguresRenderLibAndFeatures) {
     EXPECT_TRUE(last_lib_->features.HwcMultiConfigs.enabled());
     EXPECT_FALSE(last_lib_->features.GlAsyncSwap.enabled());
     EXPECT_TRUE(last_lib_->features.Vulkan.enabled());
-    // "VulkanSnapshots:enabled" and "GuestVulkanOnly:enabled" from
-    // renderer_features are pinned back off: the goldfish_pipe transport does
-    // not enable VulkanSnapshots and requires host GLES emulation.
+    // "VulkanSnapshots:enabled" stays pinned off on goldfish_pipe, while
+    // "GuestVulkanOnly:enabled" is forwarded when Vulkan is enabled (API 31..36).
     EXPECT_FALSE(last_lib_->features.VulkanSnapshots.enabled());
-    EXPECT_FALSE(last_lib_->features.GuestVulkanOnly.enabled());
+    EXPECT_TRUE(last_lib_->features.GuestVulkanOnly.enabled());
     EXPECT_EQ(test_sys_.EnvGet("ANDROID_EMU_HEADLESS"), "1");
 
     std::vector<uint8_t> frame(4ULL * 2ULL * 4ULL, 0x12);

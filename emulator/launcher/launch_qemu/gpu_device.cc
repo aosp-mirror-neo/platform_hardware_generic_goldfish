@@ -25,6 +25,7 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 
 #include "android/base/system.h"
 #include "android/goldfish/avd.h"
@@ -40,7 +41,38 @@ namespace {
 
 using android::base::System;
 
+bool IsVulkanEnabledWithOverrides(bool default_vulkan_enabled, const char* renderer_features) {
+    if (!default_vulkan_enabled || renderer_features == nullptr) {
+        return default_vulkan_enabled;
+    }
+    bool enabled = true;
+    for (std::string_view token :
+         absl::StrSplit(renderer_features, absl::ByAnyChar(",;"), absl::SkipEmpty())) {
+        if (token == "Vulkan:disabled") {
+            enabled = false;
+        } else if (token == "Vulkan:enabled") {
+            enabled = true;
+        }
+    }
+    return enabled;
+}
+
 }  // namespace
+
+GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
+                                     const FeatureFlags& feature_flags) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const bool use_virtio_gpu = UseVirtioGpu(api_level, feature_flags.IsEnabled(S::MINIGBM));
+    const bool default_vulkan_enabled = use_virtio_gpu || api_level >= 31;
+    const bool vulkan_enabled =
+            IsVulkanEnabledWithOverrides(default_vulkan_enabled, opts.renderer_features);
+    const bool guest_angle_enabled =
+            vulkan_enabled && !opts.no_guest_angle && feature_flags.IsEnabled(S::GUEST_ANGLE);
+    return {
+        .vulkan_enabled = vulkan_enabled,
+        .guest_angle_enabled = guest_angle_enabled,
+    };
+}
 
 absl::Status GpuDevice::initialize(const EmulatorConfig& emulator) {
     LOG(INFO) << "Using virtio-gpu device: virtio-gpu-gfxstream";
@@ -177,11 +209,12 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     const int api_level = emulator.avd().ApiLevel();
     const bool legacy_goldfish_gpu = !UseVirtioGpu(api_level, ff.IsEnabled(S::MINIGBM));
     const bool vulkan_enabled = !legacy_goldfish_gpu || api_level >= 31;
+    const GpuVulkanState gpu_vulkan = ResolveGpuVulkanState(api_level, opts, ff);
 
     std::vector<std::string> renderer_features;
 
     bool needs_gles = true;
-    if (!legacy_goldfish_gpu && !opts.no_guest_angle && ff.IsEnabled(S::GUEST_ANGLE)) {
+    if (gpu_vulkan.guest_angle_enabled) {
         renderer_features.push_back("GuestVulkanOnly:enabled");
 
         // VulkanNativeSwapchain composition should only be enabled with GuestVulkanOnly
@@ -191,12 +224,11 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
         }
     }
 
-    // Use skiavkthreaded by default on virtio-gpu, skiaglthreaded on legacy goldfish_pipe.
-    std::string systemui_renderer =
-            opts.systemui_renderer ? opts.systemui_renderer
-                                   : (legacy_goldfish_gpu ? "skiaglthreaded" : "skiavkthreaded");
-
-    // Enable virtual queue for non-skiagl renderers, or when explicitly requested for skiagl.
+    // Enable virtual queue on virtio-gpu for non-skiagl renderers (defaults to
+    // skiavkthreaded), or when explicitly overridden for skiagl. Legacy
+    // goldfish_pipe keeps VulkanVirtualQueue disabled.
+    const std::string_view systemui_renderer =
+            opts.systemui_renderer ? opts.systemui_renderer : "skiavkthreaded";
     if (!legacy_goldfish_gpu && ff.IsEnabled(S::VULKAN_VIRTUAL_QUEUE) &&
         (!systemui_renderer.starts_with("skiagl") || ff.IsOverridden(S::VULKAN_VIRTUAL_QUEUE))) {
         renderer_features.push_back("VulkanVirtualQueue:enabled");
