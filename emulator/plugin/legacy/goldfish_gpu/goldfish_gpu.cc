@@ -787,6 +787,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         FlushAsgDestroyLoop();
 
         renderer->preLoad();
+        FlushProcessCleanupLoop();
         if (absl::Status st = VerifyState(VerifyPhase::kPreLoad, snapshot_name); !st.ok()) {
             ResumeAfterSnapshot();
             return st;
@@ -1072,14 +1073,14 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     // Called from the vCPU thread (BQL held) when the guest closes a
     // GLProcessPipe; gfxstream's cleanupGuestProcess() waits for the process'
     // render threads (which need guest opengles pipe closes under the BQL to
-    // exit), so it runs on `process_cleanup_loop_` (b/500168635). Flushed only
-    // in StopImpl() after Renderer::stop() — never in Quiesce() or PreLoad(),
-    // because vCPUs are halted during snapshot capture. A cleanup still pending
-    // when a snapshot is taken is lost by the load: the pipe is gone, so the
-    // process' GL objects stay until the renderer is stopped.
+    // exit), so it runs on `process_cleanup_loop_` (b/500168635). Flushed in
+    // PreLoad() after pipes/ASGs stop and Renderer::preLoad() runs (draining
+    // qemu_system_reset() cleanups before Load()) and in StopImpl() after
+    // Renderer::stop() — never in Quiesce(), because vCPUs are halted during
+    // snapshot capture.
     void DestroyProcessContext(uint64_t puid) ABSL_LOCKS_EXCLUDED(mu_) override {
         absl::MutexLock lock(&mu_);
-        if (renderer_ && process_cleanup_loop_) {
+        if (renderer_ && process_cleanup_loop_ && !phase_.IsPreLoaded()) {
             process_cleanup_loop_
                     ->Post([renderer = renderer_, puid]() { renderer->cleanupProcGLObjects(puid); })
                     .IgnoreError();
@@ -1586,7 +1587,9 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     // gfxstream teardowns off BQL-holding callers. Kept separate because ASG
     // consumer destroys must flush in Quiesce(), PreLoad(), and before
     // Renderer::stop() in StopImpl(), whereas GLProcessPipe cleanups wait on
-    // guest render threads and are flushed only after Renderer::stop().
+    // guest render threads and are flushed only after render threads stop (in
+    // PreLoad() after Renderer::preLoad() and in StopImpl() after
+    // Renderer::stop()).
     std::unique_ptr<goldfish::async::ThreadedEventLoop> asg_destroy_loop_ ABSL_GUARDED_BY(mu_);
     std::unique_ptr<goldfish::async::ThreadedEventLoop> process_cleanup_loop_ ABSL_GUARDED_BY(mu_);
     // Renderer lifetime.
