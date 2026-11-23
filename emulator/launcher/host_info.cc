@@ -383,6 +383,24 @@ void FillFeatureFlagState(android_studio::EmulatorFeatureFlagState& feature_flag
     }
 }
 
+android_studio::EmulatorDetails::EmulatorRenderer GetEmulatorRenderer(
+        std::string_view emu_renderer) {
+    if (emu_renderer == "host" || emu_renderer == "on") {
+        return android_studio::EmulatorDetails::HOST;
+    }
+    if (emu_renderer == "lavapipe") {
+        return android_studio::EmulatorDetails::LAVAPIPE;
+    }
+    if (emu_renderer == "swiftshader" || emu_renderer == "swiftshader_indirect") {
+        return android_studio::EmulatorDetails::SWIFTSHADER_INDIRECT;
+    }
+    if (emu_renderer == "swangle" || emu_renderer == "swangle_indirect" ||
+        emu_renderer == "angle" || emu_renderer == "angle_indirect") {
+        return android_studio::EmulatorDetails::ANGLE_INDIRECT;
+    }
+    return android_studio::EmulatorDetails::UNKNOWN_EMULATOR_RENDERER;
+}
+
 android_studio::EmulatorDetails::VulkanIcd GetVulkanIcd(std::string_view vk_icd) {
     if (vk_icd.empty()) {  // Use hardware when vk_icd is empty
         return android_studio::EmulatorDetails::HOST_DEFAULT_VK;
@@ -422,14 +440,8 @@ void FillDetails(android_studio::EmulatorDetails& details, const Avd& avd,
             android::GetCurrentCpuAccelerator() + 1));
 
     details.set_guest_gpu_enabled(hw.hw_gpu_enabled);
-    // TODO Set renderer details.
-    /* details.set_renderer()
-    if (hw.hw_gpu_enabled) {
-        fillGuestGlMetrics(event);
-        if (opengl_alive) {
-                renderer->fillGLESUsages(details.mutable_gles_usages());
-        }
-    }*/
+    details.set_renderer(GetEmulatorRenderer(gpu_selection.emu_renderer));
+    // TODO: Report guest_gl and gles_usages from QEMU when host GLES emulation is active.
 
     details.set_vulkan_icd(GetVulkanIcd(gpu_selection.vulkan_icd));
 

@@ -22,6 +22,8 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "absl/time/clock.h"
@@ -347,6 +349,7 @@ TEST_F(HostInfoVulkanTest, populatesHostGpusAndSelectedGpu) {
     discrete_gpu.device_local_memory_bytes = 25769803776ULL;
 
     const GpuSelection selection{
+        .emu_renderer = "host",
         .vulkan_icd = "",
         .host_gpus = {integrated_gpu, discrete_gpu},
         .selected_gpu = discrete_gpu,
@@ -356,6 +359,7 @@ TEST_F(HostInfoVulkanTest, populatesHostGpusAndSelectedGpu) {
     FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, selection);
 
     const auto& details = event.emulator_details();
+    EXPECT_EQ(details.renderer(), android_studio::EmulatorDetails::HOST);
     EXPECT_EQ(details.vulkan_icd(), android_studio::EmulatorDetails::HOST_DEFAULT_VK);
     ASSERT_EQ(details.host_gpu_size(), 2);
 
@@ -404,6 +408,7 @@ TEST_F(HostInfoVulkanTest, populatesSoftwareActiveVulkanHostGpu) {
                  sizeof(software_gpu.properties.deviceName) - 1);
 
     const GpuSelection selection{
+        .emu_renderer = "lavapipe",
         .vulkan_icd = "lavapipe",
         .host_gpus = {host_gpu},
         .selected_gpu = software_gpu,
@@ -412,6 +417,7 @@ TEST_F(HostInfoVulkanTest, populatesSoftwareActiveVulkanHostGpu) {
     FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, selection);
 
     const auto& details = event.emulator_details();
+    EXPECT_EQ(details.renderer(), android_studio::EmulatorDetails::LAVAPIPE);
     EXPECT_EQ(details.vulkan_icd(), android_studio::EmulatorDetails::LAVAPIPE_VK);
     ASSERT_EQ(details.host_gpu_size(), 1);
     EXPECT_EQ(details.host_gpu(0).model(), "AMD Radeon RX 6800");
@@ -589,6 +595,32 @@ TEST_F(HostInfoVulkanTest, PopulatesAvdFileMetricsWithNonAsciiPaths) {
     verify_file_entry(files[0], android_studio::EmulatorAvdFile::KERNEL, kernel_file, 123);
     verify_file_entry(files[1], android_studio::EmulatorAvdFile::RAMDISK, ramdisk_file, 456);
     verify_file_entry(files[2], android_studio::EmulatorAvdFile::SYSTEM, system_file, 789);
+}
+
+TEST_F(HostInfoVulkanTest, PopulatesEmulatorRendererMappings) {
+    using android_studio::EmulatorDetails;
+    constexpr std::pair<std::string_view, EmulatorDetails::EmulatorRenderer> kTestCases[] = {
+        {"host", EmulatorDetails::HOST},
+        {"on", EmulatorDetails::HOST},
+        {"lavapipe", EmulatorDetails::LAVAPIPE},
+        {"swiftshader", EmulatorDetails::SWIFTSHADER_INDIRECT},
+        {"swiftshader_indirect", EmulatorDetails::SWIFTSHADER_INDIRECT},
+        {"swangle", EmulatorDetails::ANGLE_INDIRECT},
+        {"swangle_indirect", EmulatorDetails::ANGLE_INDIRECT},
+        {"angle", EmulatorDetails::ANGLE_INDIRECT},
+        {"angle_indirect", EmulatorDetails::ANGLE_INDIRECT},
+        {"", EmulatorDetails::UNKNOWN_EMULATOR_RENDERER},
+        {"off", EmulatorDetails::UNKNOWN_EMULATOR_RENDERER},
+        {"unknown_测试_🚀_é", EmulatorDetails::UNKNOWN_EMULATOR_RENDERER},
+    };
+
+    for (const auto& [emu_renderer, expected_renderer] : kTestCases) {
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false,
+                              GpuSelection{.emu_renderer = std::string(emu_renderer)});
+        EXPECT_EQ(event.emulator_details().renderer(), expected_renderer)
+                << "Failed for emu_renderer: " << emu_renderer;
+    }
 }
 
 }  // namespace android::goldfish
