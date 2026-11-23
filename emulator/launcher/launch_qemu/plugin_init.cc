@@ -24,6 +24,7 @@
 #include "absl/strings/str_cat.h"
 
 #include "android/base/system.h"
+#include "android/crashreport/crash_system.h"
 #include "goldfish/metrics/metrics_reporter.h"
 
 namespace android::goldfish {
@@ -31,8 +32,8 @@ namespace {
 
 constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
     "AEMU_NO_LOG_SINK",
-    "ANDROID_EMU_ENABLE_CRASH_REPORTING",
-    "ANDROID_EMU_CRASH_REPORTING_DATABASE",
+    android::crashreport::kEnableCrashReportingEnvVar,
+    android::crashreport::kCrashDatabaseEnvVar,
     "ANDROID_EMU_PERFETTO_TRACE",
     "ANDROID_TMP",
 };
@@ -70,12 +71,14 @@ absl::flat_hash_map<std::string, std::string> PluginInit::getQemuEnv(
         {"AEMU_LOG_LEVEL", absl::StrCat(pluginLogLevel)},
         {"AEMU_VLOG_LEVEL", std::string(vlog_level)},
         {"AEMU_LOG_DETAILED", o.verbose ? "true" : "false"},
-        {"AEMU_CRASHPAD_HANDLER", emulator.emulator_paths().crashpad_handler_binary.string()},
+        {std::string(android::crashreport::kCrashpadHandlerEnvVar),
+         emulator.emulator_paths().crashpad_handler_binary.string()},
         // ANDROID_EMULATOR_LIBRARY_DIR is used by QEMU's aemu_main.c to locate
         // the goldfish plugin library and by gfxstream to locate the GL and
         // Vulkan libraries.
         {"ANDROID_EMULATOR_LIBRARY_DIR", emulator.emulator_paths().library_directory.string()},
     };
+    emulator.crash_annotations().InsertIntoEnv(env);
     if (!vmodules.empty()) {
         VLOG(1) << "Setting AEMU_VMODULE to " << vmodules;
         env["AEMU_VMODULE"] = std::move(vmodules);
@@ -83,6 +86,10 @@ absl::flat_hash_map<std::string, std::string> PluginInit::getQemuEnv(
     if (o.wait_for_debugger) {
         // This is used to wait for the debugger at qemu process start.
         env["ANDROID_EMU_WAIT_FOR_DEBUGGER"] = "1";
+    }
+    if (!emulator.metrics_config().session_id.empty()) {
+        env[std::string(android::crashreport::kMetricsSessionIdEnvVar)] =
+                emulator.metrics_config().session_id;
     }
     for (std::string_view var : kPassthroughLoggingAndCrashVars) {
         if (std::string val = sys->EnvGet(var); !val.empty()) {

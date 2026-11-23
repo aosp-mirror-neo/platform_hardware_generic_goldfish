@@ -20,6 +20,7 @@
 #include "absl/time/time.h"
 
 #include "android/cmdline_option.h"
+#include "android/crashreport/crash_annotations.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/goldfish/input_paths.h"
@@ -58,6 +59,7 @@ struct LauncherConfig {
     AndroidOptions opts;
     FeatureFlags feature_flags;
     ::goldfish::gpu::GpuSelection gpu_selection;
+    android::crashreport::SessionCrashAnnotations crash_annotations = {};
     ::goldfish::metrics::MetricsWriterConfig metrics_writer_config;
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
     absl::Duration device_hub_discovery_timeout = absl::Seconds(60);

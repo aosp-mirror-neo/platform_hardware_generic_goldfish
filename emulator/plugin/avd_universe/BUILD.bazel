@@ -66,6 +66,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":grpc_notification",
+        "//emulator/crashreport:crash_annotations",
+        "//emulator/crashreport:crash_reporter",
         "//emulator/libs/archive:time",
         "//emulator/libs/metrics",
         "//emulator/libs/status_macros",
@@ -133,6 +135,8 @@ cc_test(
         ":battery",
         ":guest_status",
         ":location",
+        "//emulator/crashreport:crash_annotations",
+        "//emulator/crashreport:crash_reporter",
         "//emulator/libs/archive:DequeArchive",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status:status_matchers",

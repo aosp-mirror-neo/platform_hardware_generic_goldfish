@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "android/cmdline_option.h"
+#include "android/crashreport/crash_annotations.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/goldfish/input_paths.h"
@@ -51,7 +52,8 @@ class EmulatorConfig {
                    const EmulatorPaths& emulator_paths, const Avd& avd, const AndroidOptions& opts,
                    const FeatureFlags& feature_flags,
                    const ::goldfish::gpu::GpuSelection& gpu_selection,
-                   std::optional<std::string> host_timezone)
+                   std::optional<std::string> host_timezone,
+                   android::crashreport::SessionCrashAnnotations crash_annotations)
             : mPorts(ports)
             , mChardevEndpoints(chardev_endpoints)
             , mMetricsConfig(std::move(metrics_config))
@@ -61,7 +63,8 @@ class EmulatorConfig {
             , mOpts(opts)
             , mFeatureFlags(feature_flags)
             , mGpuSelection(gpu_selection)
-            , host_timezone_(std::move(host_timezone)) {}
+            , host_timezone_(std::move(host_timezone))
+            , crash_annotations_(std::move(crash_annotations)) {}
 
     const UserPaths& user_paths() const { return mUserPaths; }
 
@@ -91,6 +94,10 @@ class EmulatorConfig {
     // unknown.
     const std::optional<std::string>& host_timezone() const { return host_timezone_; }
 
+    const android::crashreport::SessionCrashAnnotations& crash_annotations() const {
+        return crash_annotations_;
+    }
+
   private:
     const EmulatorPorts& mPorts;
     const ChardevEndpoints& mChardevEndpoints;
@@ -103,6 +110,7 @@ class EmulatorConfig {
     const FeatureFlags& mFeatureFlags;
     const ::goldfish::gpu::GpuSelection& mGpuSelection;
     const std::optional<std::string> host_timezone_;
+    const android::crashreport::SessionCrashAnnotations crash_annotations_;
 };
 
 }  // namespace android::goldfish

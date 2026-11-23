@@ -44,6 +44,8 @@
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/cpu/cpu_accelerator.h"
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
 #include "android/goldfish/input_paths.h"
@@ -254,6 +256,7 @@ class LauncherTest : public testing::Test {
             .opts = std::move(opts),
             .feature_flags = std::move(feature_flags),
             .gpu_selection = std::move(gpu_selection),
+            .crash_annotations = std::move(crash_annotations),
             .metrics_writer_config = metrics_writer_config,
             .qemu_shutdown_timeout = qemu_shutdown_timeout,
             .device_hub_discovery_timeout = device_hub_discovery_timeout,
@@ -411,7 +414,8 @@ class LauncherTest : public testing::Test {
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
 
         auto launch_config = emulator.launch_config();
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -430,6 +434,7 @@ class LauncherTest : public testing::Test {
         .vulkan_icd = "lavapipe",
     };
     HardwareConfig hw;
+    android::crashreport::SessionCrashAnnotations crash_annotations;
     ::goldfish::metrics::MetricsWriterConfig metrics_writer_config;
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
     absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
@@ -887,6 +892,204 @@ TEST_F(LauncherTest, EmbeddedDeviceHubDiscoveryTimeoutLeavesEmulatorRunning) {
     log.StopCapturingLogs();
 }
 
+TEST_F(LauncherTest, UpdatesCrashAnnotationsAcrossLifecycleAndShutdown) {
+    auto avd = CreateMockAvd();
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+
+    // Seed stale values to ensure Launcher initializes and transitions them cleanly.
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "STALE_PHASE");
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "true");
+
+    std::optional<std::string> phase_before_qemu_spawn;
+    std::optional<std::string> exit_started_before_qemu_spawn;
+    std::optional<std::string> phase_while_running;
+    std::optional<std::string> exit_started_while_running;
+    std::optional<std::string> phase_during_shutdown;
+    std::optional<std::string> exit_started_during_shutdown;
+
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    absl::Notification launched;
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      ExpectedQemuBinary()),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig&,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                phase_before_qemu_spawn = crash_reporter.GetAttachedData(
+                        android::crashreport::kAnnotationSessionPhase);
+                exit_started_before_qemu_spawn = crash_reporter.GetAttachedData(
+                        android::crashreport::kAnnotationExitStarted);
+                emulator_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(1234));
+                launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    EXPECT_CALL(*mock_signal_handlers, close()).WillOnce([&]() {
+        phase_during_shutdown =
+                crash_reporter.GetAttachedData(android::crashreport::kAnnotationSessionPhase);
+        exit_started_during_shutdown =
+                crash_reporter.GetAttachedData(android::crashreport::kAnnotationExitStarted);
+    });
+
+    std::thread trigger = TriggerEmulatorScript(launched, [&]() {
+        event_loop
+                ->Post([&]() {
+                    phase_while_running = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationSessionPhase);
+                    exit_started_while_running = crash_reporter.GetAttachedData(
+                            android::crashreport::kAnnotationExitStarted);
+                    emulator_exit_cb(1, 0);
+                })
+                .IgnoreError();
+    });
+
+    int status = RunLauncher(std::move(avd));
+    trigger.join();
+
+    EXPECT_EQ(status, 1);
+    EXPECT_EQ(phase_before_qemu_spawn, "LAUNCHER");
+    EXPECT_EQ(exit_started_before_qemu_spawn, "false");
+    EXPECT_EQ(phase_while_running, "INIT_GENERAL");
+    EXPECT_EQ(exit_started_while_running, "false");
+    EXPECT_EQ(phase_during_shutdown, "EXIT_GENERAL");
+    EXPECT_EQ(exit_started_during_shutdown, "true");
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationSessionPhase),
+              "EXIT_GENERAL");
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationExitStarted), "true");
+}
+
+TEST_F(LauncherTest, CompletesCrashAnnotationsForwardsEnvAndAttachesSnapshots) {
+    auto avd = CreateMockAvd();
+    hw.hw_device_name = "pixel_9";
+    hw.hw_cpu_arch = "arm64";
+    hw.hw_gpu_enabled = true;
+    EXPECT_CALL(*avd, BuildSdk()).WillRepeatedly(Return("37"));
+    EXPECT_CALL(*avd, BuildId()).WillRepeatedly(Return("CE2A"));
+    EXPECT_CALL(*avd, BuildFlavor()).WillRepeatedly(Return("sdk_gphone64-userdebug"));
+    EXPECT_CALL(*avd, BuildFingerprint()).WillRepeatedly(Return("google/sdk_gphone64:17/CE2A"));
+
+    ::goldfish::gpu::VulkanGpuDeviceInfo gpu{};
+    gpu.properties.vendorID = 0x10005U;
+    gpu.properties.deviceID = 0x0000U;
+    gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
+    gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+    std::snprintf(gpu.properties.deviceName, sizeof(gpu.properties.deviceName), "llvmpipe");
+    gpu_selection.selected_gpu = gpu;
+    gpu_selection.host_gpus = {gpu};
+
+    // Pre-populate core_version and avd_summary while leaving sibling fields empty to verify
+    // CompleteCrashAnnotations fills missing individual fields without overwriting set ones.
+    crash_annotations.core_version = "custom-core-99.0";
+    crash_annotations.avd_summary = "api=37 custom_prepopulated=true";
+
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSnapshots, "");
+
+    absl::flat_hash_map<std::string, std::string> captured_env;
+    std::optional<std::string> snapshots_at_launch;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    absl::Notification launched;
+    EXPECT_CALL(*mock_launcher, Launch(testing::Field(&::goldfish::async::LaunchConfig::exe_path,
+                                                      ExpectedQemuBinary()),
+                                       _))
+            .WillOnce([&](const ::goldfish::async::LaunchConfig& cfg,
+                          ::goldfish::async::ProcessLauncher::ExitCallback exit_cb) {
+                captured_env = cfg.environment;
+                snapshots_at_launch =
+                        crash_reporter.GetAttachedData(android::crashreport::kAnnotationSnapshots);
+                emulator_exit_cb = std::move(exit_cb);
+                auto process = std::make_unique<MockManagedProcess>();
+                EXPECT_CALL(*process, GetPid()).WillRepeatedly(Return(1234));
+                launched.Notify();
+                return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
+                        std::move(process));
+            });
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb, 0);
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationCoreVersion),
+              "custom-core-99.0");
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationAvdSummary),
+              "api=37 custom_prepopulated=true");
+    EXPECT_THAT(crash_reporter.GetAttachedData(android::crashreport::kAnnotationHostArch),
+                testing::Optional(testing::Not(testing::IsEmpty())));
+    EXPECT_THAT(crash_reporter.GetAttachedData(android::crashreport::kAnnotationHostEnv),
+                testing::Optional(testing::HasSubstr("virt=")));
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationGpuMode),
+              "auto (renderer=lavapipe enabled=true)");
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationVulkanIcd),
+              "lavapipe");
+    EXPECT_THAT(crash_reporter.GetAttachedData(android::crashreport::kAnnotationActiveVulkanGpu),
+                testing::Optional(testing::HasSubstr("llvmpipe")));
+    EXPECT_THAT(crash_reporter.GetAttachedData(android::crashreport::kAnnotationHostGpus),
+                testing::Optional(testing::HasSubstr("llvmpipe")));
+
+    EXPECT_EQ(captured_env[android::crashreport::kCrashCoreVersionEnvVar], "custom-core-99.0");
+    EXPECT_EQ(captured_env[android::crashreport::kCrashAvdSummaryEnvVar],
+              "api=37 custom_prepopulated=true");
+    EXPECT_EQ(captured_env[android::crashreport::kCrashGpuModeEnvVar],
+              "auto (renderer=lavapipe enabled=true)");
+    EXPECT_EQ(captured_env[android::crashreport::kCrashVulkanIcdEnvVar], "lavapipe");
+    EXPECT_THAT(captured_env[android::crashreport::kCrashSystemImageBuildEnvVar],
+                testing::HasSubstr("sdk=37 build_id=CE2A"));
+    EXPECT_THAT(captured_env[android::crashreport::kCrashActiveGpuEnvVar],
+                testing::HasSubstr("llvmpipe"));
+    EXPECT_THAT(captured_env[android::crashreport::kCrashHostGpusEnvVar],
+                testing::HasSubstr("llvmpipe"));
+
+    ASSERT_TRUE(snapshots_at_launch.has_value());
+    EXPECT_THAT(*snapshots_at_launch, testing::HasSubstr("enabled="));
+    EXPECT_THAT(*snapshots_at_launch, testing::HasSubstr("version="));
+    EXPECT_THAT(*snapshots_at_launch, testing::HasSubstr("quickboot="));
+}
+
+TEST_F(LauncherTest, UpdatesCrashAnnotationsOnSignalBeforeEmulatorExit) {
+    auto avd = CreateMockAvd();
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    ::goldfish::async::SignalHandlers::Callback launcher_signal_cb;
+    absl::Notification launched;
+    absl::Notification callback_set;
+    MockManagedProcess* mock_process_ptr = nullptr;
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, &mock_process_ptr);
+
+    EXPECT_CALL(*mock_signal_handlers, SetCallback(_))
+            .WillOnce([&](::goldfish::async::SignalHandlers::Callback signal_cb) {
+                launcher_signal_cb = std::move(signal_cb);
+                callback_set.Notify();
+            });
+
+    std::optional<std::string> phase_after_signal;
+    std::optional<std::string> exit_started_after_signal;
+    std::thread trigger = TriggerEmulatorScript(
+            launched,
+            [&]() {
+                EXPECT_CALL(*mock_process_ptr, Kill(SIGINT)).Times(1);
+                event_loop
+                        ->Post([&]() {
+                            launcher_signal_cb(SIGINT);
+                            phase_after_signal = crash_reporter.GetAttachedData(
+                                    android::crashreport::kAnnotationSessionPhase);
+                            exit_started_after_signal = crash_reporter.GetAttachedData(
+                                    android::crashreport::kAnnotationExitStarted);
+                            emulator_exit_cb(0, 0);
+                        })
+                        .IgnoreError();
+            },
+            &callback_set);
+
+    EXPECT_EQ(RunLauncher(std::move(avd)), 0);
+    trigger.join();
+
+    EXPECT_EQ(phase_after_signal, "EXIT_GENERAL");
+    EXPECT_EQ(exit_started_after_signal, "true");
+}
+
 TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
     auto avd = CreateMockAvd();
 
@@ -1164,7 +1367,8 @@ TEST_F(LauncherTest, LogcatOutputAllowedOnEngBuild) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _, testing::HasSubstr("-logcat-output")))
@@ -1196,7 +1400,8 @@ TEST_F(LauncherTest, LogcatOutputLogsErrorAndSkipsFileChardevOnUserBuild) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _,
@@ -1394,7 +1599,8 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1436,7 +1642,8 @@ TEST_F(LauncherTest, AllowSnapshotMigrationPinsQemuPassthroughCpu) {
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
 
         auto launch_config = emulator.launch_config();
         opts.qemu = nullptr;
@@ -1487,7 +1694,8 @@ TEST_F(LauncherTest, Api36UsesModemSimulatorEvenWithNetsim) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1545,7 +1753,8 @@ TEST_F(LauncherTest, FallbackConfigUsesModemSimulatorWhenNoNetsimModem) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1577,7 +1786,8 @@ TEST_F(LauncherTest, NetsimConnectionPassesExplicitGrpcAndWebSocketEndpoints) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -1599,7 +1809,8 @@ TEST_F(LauncherTest, NetsimConnectionPassesExplicitGrpcAndWebSocketEndpoints) {
                                              opts,
                                              feature_flags,
                                              gpu_selection,
-                                             std::nullopt}};
+                                             std::nullopt,
+                                             {}}};
     auto comma_config = comma_emulator.launch_config();
     ASSERT_TRUE(comma_config.ok()) << comma_config.status();
     EXPECT_THAT(comma_config->args,
@@ -1622,7 +1833,8 @@ TEST_F(LauncherTest, EmptyNetsimEndpointLogsWarningAndSkipsNetsimDevices) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(
@@ -1995,7 +2207,8 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
 
         auto launch_config = emulator.launch_config();
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -2038,7 +2251,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -2064,7 +2278,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
@@ -2101,7 +2316,8 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -2133,7 +2349,8 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
     EXPECT_THAT(arm_launch_config->args,
@@ -2168,7 +2385,8 @@ TEST_F(LauncherTest, FiltersLegacyAndroidCpuModelsFromQemuPassthroughArgs) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -2193,7 +2411,8 @@ TEST_F(LauncherTest, KeepsOtherQemuPassthroughArgsAroundLegacyAndroidCpuModel) {
                                        opts,
                                        feature_flags,
                                        gpu_selection,
-                                       std::nullopt}};
+                                       std::nullopt,
+                                       {}}};
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
@@ -2642,7 +2861,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
         ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
         EXPECT_TRUE(android::base::file::is_file(ro_dir / "userdata.img"));
         EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(ro_dir / "userdata.img.qcow2"));
@@ -2680,7 +2900,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
         ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
         EXPECT_FALSE(android::base::file::exists(ro_dir / "userdata.img"));
         EXPECT_FALSE(android::base::file::exists(ro_dir / "sdcard.img"));
@@ -2728,7 +2949,8 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
                                            opts,
                                            feature_flags,
                                            gpu_selection,
-                                           std::nullopt}};
+                                           std::nullopt,
+                                           {}}};
         ASSERT_OK_AND_ASSIGN(const auto launch_cfg, emulator.launch_config());
         EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir / "userdata.img.qcow2"),
                     ::absl_testing::IsOkAndHolds(base_dir / "userdata.img.qcow2"));

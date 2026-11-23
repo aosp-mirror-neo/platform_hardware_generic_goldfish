@@ -178,6 +178,20 @@ cc_library(
 )
 
 cc_library(
+    name = "crash_annotations",
+    srcs = ["crash_annotations.cc"],
+    hdrs = ["include/android/crashreport/crash_annotations.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crash_reporter",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "crash_uploader",
     srcs = ["crash_uploader.cc"],
     hdrs = ["include/android/crashreport/crash_uploader.h"],
@@ -384,6 +398,19 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "crash_annotations_test",
+    size = "small",
+    srcs = ["crash_annotations_test.cc"],
+    deps = [
+        ":crash_annotations",
+        ":crash_reporter",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/container:flat_hash_map",
     ],
 )
 
@@ -643,6 +670,8 @@ clang_tidy_test(
         ":breadcrumb",
         ":breadcrumb_proto",
         ":crash-me",
+        ":crash_annotations",
+        ":crash_annotations_test",
         ":crash_reporter",
         ":crash_reporter_test",
         ":crash_reporter_testing",

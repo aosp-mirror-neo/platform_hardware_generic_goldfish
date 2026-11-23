@@ -15,6 +15,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <string_view>
 
 #include "absl/status/statusor.h"
 
@@ -55,6 +57,10 @@ struct AvdExtendedUniverse : public AvdUniverse {
   public:
     static absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> Create(
             std::unique_ptr<AvdProperties> props);
+    static std::unique_ptr<AvdExtendedUniverse> CreateForTesting(
+            std::unique_ptr<AvdProperties> props,
+            std::unique_ptr<display::IMultiDisplay> multi_display,
+            std::unique_ptr<async::EventLoop> qemu_loop);
     AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props);
 
     ~AvdExtendedUniverse() override;
@@ -85,6 +91,12 @@ struct AvdExtendedUniverse : public AvdUniverse {
      */
     void CreateConfiguredSecondaryDisplays();
 
+    /**
+     * @brief Finalizes universe wiring after all QEMU display and input devices
+     *        are realized (`avdend`).
+     */
+    void OnUniverseBuildComplete();
+
     void OnPreSave() override;
     absl::Status OnSave(archive::IWriter&) const override;
     void OnPreLoad() override;
@@ -114,6 +126,8 @@ struct AvdExtendedUniverse : public AvdUniverse {
                                                                          display::DisplayEvent>>;
 
     absl::Status Initialize();
+    void UpdateSnapshotsCrashAnnotation(std::string_view last_op, std::optional<bool> last_op_ok,
+                                        std::optional<bool> config_mismatch) const;
 
     void OnSaveProps(archive::IWriter&) const;
     void OnSavePhysicalState(archive::IWriter&) const;
@@ -150,6 +164,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     DisplayEventSubscription input_display_subscription_;
     std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
     VMChangeStateEntry* vm_state_entry_ = nullptr;
+    bool registered_with_hang_detector_ = false;
     bool snapshot_loaded_ = false;
     // Created with the universe (before any boot-complete or snapshot-load
     // event can use it) and destroyed last, after everything that queues work.

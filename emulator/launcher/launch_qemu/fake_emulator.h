@@ -10,9 +10,11 @@ namespace android::goldfish {
 
 class FakeEmulator {
   public:
-    FakeEmulator(EmulatorPorts ports, AndroidOptions opts)
+    FakeEmulator(EmulatorPorts ports, AndroidOptions opts, MetricsConfig metrics_config = {},
+                 android::crashreport::SessionCrashAnnotations crash_annotations = {})
             : mPorts(std::move(ports))
             , mOpts(std::move(opts))
+            , mMetricsConfig(std::move(metrics_config))
             , mEmulatorPaths{.launcher_directory = fs::path(android::base::Bazel::RunfilesPath(
                                                                     "goldfish+/emulator/launcher"))
                                                            .make_preferred(),
@@ -37,10 +39,15 @@ class FakeEmulator {
 
         mEmulatorConfig = std::make_unique<EmulatorConfig>(
                 mPorts, mChardevEndpoints, mMetricsConfig, mUserPaths, mEmulatorPaths, *mMockAvd,
-                mOpts, mFeatureFlags, mGpuSelection, std::nullopt);
+                mOpts, mFeatureFlags, mGpuSelection, std::nullopt, std::move(crash_annotations));
     }
 
     explicit FakeEmulator(AndroidOptions opts) : FakeEmulator(EmulatorPorts{}, std::move(opts)) {}
+
+    explicit FakeEmulator(MetricsConfig metrics_config,
+                          android::crashreport::SessionCrashAnnotations crash_annotations = {})
+            : FakeEmulator(EmulatorPorts{}, AndroidOptions{}, std::move(metrics_config),
+                           std::move(crash_annotations)) {}
 
     FakeEmulator() : FakeEmulator(AndroidOptions{}) {}
 

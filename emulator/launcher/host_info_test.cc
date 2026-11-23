@@ -486,4 +486,14 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
                                                 EmulatorFeatureFlagState::FORCE_SWIFTSHADER));
 }
 
+TEST_F(HostInfoVulkanTest, SetsRunningGeneralSessionPhaseOnHostEvent) {
+    android_studio::AndroidStudioEvent event;
+    event.mutable_emulator_details()->set_session_phase(
+            android_studio::EmulatorDetails::INIT_GENERAL);
+
+    FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+    EXPECT_EQ(event.emulator_details().session_phase(),
+              android_studio::EmulatorDetails::RUNNING_GENERAL);
+}
+
 }  // namespace android::goldfish

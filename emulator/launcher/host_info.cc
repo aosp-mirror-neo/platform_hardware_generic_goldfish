@@ -33,78 +33,86 @@ concept HasEmulatorDeviceName = requires(T t) {
 };
 
 template <typename T>
+    requires HasEmulatorDeviceName<T>
+const absl::flat_hash_map<std::string_view, typename T::EmulatorDeviceName>&
+GetKnownDeviceNameMap() {
+    using DeviceNameEnum = typename T::EmulatorDeviceName;
+    static const absl::NoDestructor<absl::flat_hash_map<std::string_view, DeviceNameEnum>> kMap({
+        {"resizable", T::RESIZABLE},
+        {"7.6in Foldable", T::FOLDABLE_7_6_IN},
+        {"foldable_4_3", T::FOLDABLE_4_3},
+        {"foldable_1_1", T::FOLDABLE_1_1},
+        {"small_phone", T::SMALL_PHONE},
+        {"medium_phone", T::MEDIUM_PHONE},
+        {"medium_tablet", T::MEDIUM_TABLET},
+        {"pixel_c", T::PIXEL_C},
+        {"pixel", T::PIXEL},
+        {"pixel_xl", T::PIXEL_XL},
+        {"pixel_2", T::PIXEL_2},
+        {"pixel_2_xl", T::PIXEL_2_XL},
+        {"pixel_3", T::PIXEL_3},
+        {"pixel_3_xl", T::PIXEL_3_XL},
+        {"pixel_3a", T::PIXEL_3A},
+        {"pixel_3a_xl", T::PIXEL_3A_XL},
+        {"pixel_4", T::PIXEL_4},
+        {"pixel_4_xl", T::PIXEL_4_XL},
+        {"pixel_4a", T::PIXEL_4A},
+        {"pixel_5", T::PIXEL_5},
+        {"pixel_6", T::PIXEL_6},
+        {"pixel_6_pro", T::PIXEL_6_PRO},
+        {"pixel_6a", T::PIXEL_6A},
+        {"pixel_7_pro", T::PIXEL_7_PRO},
+        {"pixel_7", T::PIXEL_7},
+        {"pixel_7a", T::PIXEL_7A},
+        {"pixel_8_pro", T::PIXEL_8_PRO},
+        {"pixel_8", T::PIXEL_8},
+        {"pixel_8a", T::PIXEL_8A},
+        {"pixel_9", T::PIXEL_9},
+        {"pixel_9a", T::PIXEL_9A},
+        {"pixel_9_pro", T::PIXEL_9_PRO},
+        {"pixel_9_pro_xl", T::PIXEL_9_PRO_XL},
+        {"pixel_9_pro_fold", T::PIXEL_9_PRO_FOLD},
+        {"pixel_10", T::PIXEL_10},
+        {"pixel_10_pro", T::PIXEL_10_PRO},
+        {"pixel_10_pro_xl", T::PIXEL_10_PRO_XL},
+        {"pixel_10_pro_fold", T::PIXEL_10_PRO_FOLD},
+        {"pixel_10a", T::PIXEL_10A},
+        {"pixel_11_pro_fold", T::PIXEL_11_PRO_FOLD},
+        {"pixel_fold", T::PIXEL_FOLD},
+        {"pixel_tablet", T::PIXEL_TABLET},
+        {"automotive_1024p_landscape", T::AUTOMOTIVE_1024P_LANDSCAPE},
+        {"automotive_1080p_landscape", T::AUTOMOTIVE_1080P_LANDSCAPE},
+        {"automotive_1408p_landscape_with_play", T::AUTOMOTIVE_1408P_LANDSCAPE_WITH_PLAY},
+        {"automotive_1408p_landscape_with_google_apis",
+         T::AUTOMOTIVE_1408P_LANDSCAPE_WITH_GOOGLE_APIS},
+        {"automotive_portrait", T::AUTOMOTIVE_PORTRAIT},
+        {"automotive_distant_display", T::AUTOMOTIVE_DISTANT_DISPLAY},
+        {"automotive_distant_display_with_play", T::AUTOMOTIVE_DISTANT_DISPLAY_WITH_PLAY},
+        {"automotive_ultrawide", T::AUTOMOTIVE_ULTRAWIDE_DISPLAY},
+        {"automotive_large_portrait", T::AUTOMOTIVE_LARGE_PORTRAIT},
+        {"desktop_small", T::DESKTOP_SMALL},
+        {"desktop_medium", T::DESKTOP_MEDIUM},
+        {"desktop_large", T::DESKTOP_LARGE},
+        {"tv_4k", T::TV_4K},
+        {"tv_1080p", T::TV_1080P},
+        {"tv_720p", T::TV_720P},
+        {"wearos_large_round", T::WEAROS_LARGE_ROUND},
+        {"wearos_small_round", T::WEAROS_SMALL_ROUND},
+        {"wearos_rect", T::WEAROS_RECT},
+        {"wearos_square", T::WEAROS_SQUARE},
+        {"xr_headset_device", T::XR_HEADSET_DEVICE},
+        {"xr_glasses_device", T::XR_GLASSES_DEVICE},
+        {"ai_glasses_device", T::AI_GLASSES_DEVICE},
+        {"ai_glasses_displayless", T::AI_GLASSES_AUDIO_DEVICE},
+    });
+    return *kMap;
+}
+
+template <typename T>
 void SetDeviceNameIfSupported(T& avd_info, const std::string& hw_device_name) {
     if constexpr (HasEmulatorDeviceName<T>) {
-        using DeviceNameEnum = typename T::EmulatorDeviceName;
-        static const auto kDeviceNameMap = absl::flat_hash_map<std::string_view, DeviceNameEnum>({
-            {"resizable", T::RESIZABLE},
-            {"7.6in Foldable", T::FOLDABLE_7_6_IN},
-            {"foldable_4_3", T::FOLDABLE_4_3},
-            {"foldable_1_1", T::FOLDABLE_1_1},
-            {"small_phone", T::SMALL_PHONE},
-            {"medium_phone", T::MEDIUM_PHONE},
-            {"medium_tablet", T::MEDIUM_TABLET},
-            {"pixel_c", T::PIXEL_C},
-            {"pixel", T::PIXEL},
-            {"pixel_xl", T::PIXEL_XL},
-            {"pixel_2", T::PIXEL_2},
-            {"pixel_2_xl", T::PIXEL_2_XL},
-            {"pixel_3", T::PIXEL_3},
-            {"pixel_3_xl", T::PIXEL_3_XL},
-            {"pixel_3a", T::PIXEL_3A},
-            {"pixel_3a_xl", T::PIXEL_3A_XL},
-            {"pixel_4", T::PIXEL_4},
-            {"pixel_4_xl", T::PIXEL_4_XL},
-            {"pixel_4a", T::PIXEL_4A},
-            {"pixel_5", T::PIXEL_5},
-            {"pixel_6", T::PIXEL_6},
-            {"pixel_6_pro", T::PIXEL_6_PRO},
-            {"pixel_6a", T::PIXEL_6A},
-            {"pixel_7_pro", T::PIXEL_7_PRO},
-            {"pixel_7", T::PIXEL_7},
-            {"pixel_7a", T::PIXEL_7A},
-            {"pixel_8_pro", T::PIXEL_8_PRO},
-            {"pixel_8", T::PIXEL_8},
-            {"pixel_8a", T::PIXEL_8A},
-            {"pixel_9", T::PIXEL_9},
-            {"pixel_9a", T::PIXEL_9A},
-            {"pixel_9_pro", T::PIXEL_9_PRO},
-            {"pixel_9_pro_xl", T::PIXEL_9_PRO_XL},
-            {"pixel_9_pro_fold", T::PIXEL_9_PRO_FOLD},
-            {"pixel_10", T::PIXEL_10},
-            {"pixel_10_pro", T::PIXEL_10_PRO},
-            {"pixel_10_pro_xl", T::PIXEL_10_PRO_XL},
-            {"pixel_10_pro_fold", T::PIXEL_10_PRO_FOLD},
-            {"pixel_10a", T::PIXEL_10A},
-            {"pixel_11_pro_fold", T::PIXEL_11_PRO_FOLD},
-            {"pixel_fold", T::PIXEL_FOLD},
-            {"pixel_tablet", T::PIXEL_TABLET},
-            {"automotive_1024p_landscape", T::AUTOMOTIVE_1024P_LANDSCAPE},
-            {"automotive_1080p_landscape", T::AUTOMOTIVE_1080P_LANDSCAPE},
-            {"automotive_1408p_landscape_with_play", T::AUTOMOTIVE_1408P_LANDSCAPE_WITH_PLAY},
-            {"automotive_1408p_landscape_with_google_apis",
-             T::AUTOMOTIVE_1408P_LANDSCAPE_WITH_GOOGLE_APIS},
-            {"automotive_portrait", T::AUTOMOTIVE_PORTRAIT},
-            {"automotive_distant_display", T::AUTOMOTIVE_DISTANT_DISPLAY},
-            {"automotive_distant_display_with_play", T::AUTOMOTIVE_DISTANT_DISPLAY_WITH_PLAY},
-            {"automotive_ultrawide", T::AUTOMOTIVE_ULTRAWIDE_DISPLAY},
-            {"automotive_large_portrait", T::AUTOMOTIVE_LARGE_PORTRAIT},
-            {"desktop_small", T::DESKTOP_SMALL},
-            {"desktop_medium", T::DESKTOP_MEDIUM},
-            {"desktop_large", T::DESKTOP_LARGE},
-            {"tv_4k", T::TV_4K},
-            {"tv_1080p", T::TV_1080P},
-            {"tv_720p", T::TV_720P},
-            {"wearos_large_round", T::WEAROS_LARGE_ROUND},
-            {"wearos_small_round", T::WEAROS_SMALL_ROUND},
-            {"wearos_rect", T::WEAROS_RECT},
-            {"wearos_square", T::WEAROS_SQUARE},
-            {"xr_headset_device", T::XR_HEADSET_DEVICE},
-            {"xr_glasses_device", T::XR_GLASSES_DEVICE},
-            {"ai_glasses_device", T::AI_GLASSES_DEVICE},
-            {"ai_glasses_displayless", T::AI_GLASSES_AUDIO_DEVICE},
-        });
-        if (auto i = kDeviceNameMap.find(hw_device_name); i != kDeviceNameMap.end()) {
+        const auto& map = GetKnownDeviceNameMap<T>();
+        if (auto i = map.find(hw_device_name); i != map.end()) {
             avd_info.set_device_name(i->second);
         } else {
             avd_info.set_device_name(T::UNKNOWN_EMULATOR_DEVICE_NAME);
@@ -283,8 +291,10 @@ const ProbedCpuInfo& GetProbedCpuInfo() {
         // So far, I have not seen a CPU whose name is 100 bytes long.
         // TODO(b/496311138): Update the implementations to check that the buffer is big enough.
         char cpu_brand_name[100] = {};
-        if (!android::cpu::GetCpuBrandName(cpu_brand_name)) {
-            probed.brand_name = cpu_brand_name;
+        if (!android::cpu::GetCpuBrandName(cpu_brand_name) && cpu_brand_name[0] != '\0') {
+            const auto* end = std::ranges::find(cpu_brand_name, '\0');
+            probed.brand_name =
+                    std::string(cpu_brand_name, static_cast<size_t>(end - cpu_brand_name));
         }
         return probed;
     }());
@@ -340,12 +350,10 @@ void FillHost(android_studio::EmulatorHost& host) {
     host.set_cpuid_type(x86_cpuid.cpuid_type);
     host.set_cpuid_extmodel(x86_cpuid.cpuid_extmodel);
     host.set_cpuid_extfamily(x86_cpuid.cpuid_extfamily);
-
-    host.set_cpu_architecture("x86_64");
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    host.set_cpu_architecture("arm64");
 #endif
-
+    if (const std::string_view arch = GetHostCpuArch(); arch != "unknown") {
+        host.set_cpu_architecture(std::string(arch));
+    }
     if (probed_cpu.brand_name.has_value()) {
         host.set_cpu_brandname(*probed_cpu.brand_name);
     }
@@ -507,7 +515,7 @@ void FillEmulatorHostEvent(android_studio::AndroidStudioEvent& event, const Avd&
     auto& product = *event.mutable_product_details();
     product.set_channel(ToProductChannel(::goldfish::metrics::studio::GetUpdateChannel()));
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(_M_ARM64)
     product.set_os_architecture(android_studio::ProductDetails::ARM);
 #else
     product.set_os_architecture(android_studio::ProductDetails::X86_64);
@@ -516,6 +524,29 @@ void FillEmulatorHostEvent(android_studio::AndroidStudioEvent& event, const Avd&
     FillHost(*event.mutable_emulator_host());
     FillDetails(*event.mutable_emulator_details(), avd, feature_flags, launcher_pid, qemu_pid,
                 metrics_collection_opt, fuchsia_opt, false, gpu_selection);
+}
+
+std::string_view GetHostCpuArch() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#else
+    return "unknown";
+#endif
+}
+
+std::string_view GetHostCpuBrandName() {
+    const auto& probed = GetProbedCpuInfo();
+    return probed.brand_name.has_value() ? std::string_view(*probed.brand_name)
+                                         : std::string_view{};
+}
+
+bool IsKnownEmulatorDeviceName(std::string_view hw_device_name) {
+    if constexpr (HasEmulatorDeviceName<android_studio::EmulatorAvdInfo>) {
+        return GetKnownDeviceNameMap<android_studio::EmulatorAvdInfo>().contains(hw_device_name);
+    }
+    return false;
 }
 
 }  // namespace android::goldfish

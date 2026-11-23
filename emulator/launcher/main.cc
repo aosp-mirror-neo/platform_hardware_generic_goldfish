@@ -43,6 +43,8 @@
 #include "android/base/studio_log_sink.h"
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
 #include "android/crashreport/crash_system.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
@@ -64,6 +66,7 @@
 #include "gpu_selection.h"
 #include "host_info.h"
 #include "launcher.h"
+#include "launcher_crash_annotations.h"
 #include "logging.h"
 #include "prelaunch.h"
 #include "qemu-version.h"
@@ -465,6 +468,15 @@ MainResult RunMain(int argc, char** argv) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
     }
 
+    android::crashreport::SessionCrashAnnotations crash_annotations;
+    android::goldfish::PopulateHostCrashAnnotations(crash_annotations);
+    crash_annotations.AttachToCrashReporter();
+    {
+        auto& crash_reporter = android::crashreport::CrashReporter::Get();
+        crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "LAUNCHER");
+        crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "false");
+    }
+
     absl::FailureSignalHandlerOptions options;
     // Call crashpad after printing stack trace.
     options.call_previous_handler = true;
@@ -645,6 +657,9 @@ MainResult RunMain(int argc, char** argv) {
                 goldfish::gpu::SelectVulkanGpuDevice(goldfish::gpu::ProbeVulkanGpuDevices(
                         vulkan_libdir, prelaunch_session.gpu_selection.vulkan_icd));
     }
+    android::goldfish::PopulateAvdAndGpuCrashAnnotations(crash_annotations, **avd,
+                                                         prelaunch_session.gpu_selection);
+    crash_annotations.AttachToCrashReporter();
 
     // Runs a one-shot update check and server feature pattern refresh on background
     // threads (throttled via emu-update-last-check.ini and emu-last-feature-flags.protobuf).
@@ -691,6 +706,7 @@ MainResult RunMain(int argc, char** argv) {
         .opts = std::move(opts),
         .feature_flags = *std::move(feature_flags),
         .gpu_selection = std::move(prelaunch_session.gpu_selection),
+        .crash_annotations = std::move(crash_annotations),
         .metrics_writer_config = std::move(metrics_writer_config),
     });
     if (!exit_status.ok()) {

@@ -38,6 +38,8 @@
 
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/goldfish/avd.h"
@@ -66,6 +68,7 @@
 #include "launch_qemu/emulator_config.h"
 #include "launch_qemu/launch_qemu.h"
 #include "launch_qemu/snapshot_device.h"
+#include "launcher_crash_annotations.h"
 #include "legacy_console_controller.h"
 #include "logging.h"
 
@@ -117,13 +120,58 @@ bool ShouldUseNetsim(const LauncherConfig& config) {
     return has_endpoint_override || config.emulator_paths.HasNetsim();
 }
 
+void FillMissingField(std::string& dst, std::string&& fallback) {
+    if (dst.empty()) {
+        dst = std::move(fallback);
+    }
+}
+
+LauncherConfig CompleteCrashAnnotations(LauncherConfig config) {
+    auto& ann = config.crash_annotations;
+    if (ann.core_version.empty() || ann.update_channel.empty() || ann.host_arch.empty() ||
+        ann.cpu_brand.empty() || ann.host_env.empty()) {
+        android::crashreport::SessionCrashAnnotations host_fallback;
+        PopulateHostCrashAnnotations(host_fallback);
+        FillMissingField(ann.core_version, std::move(host_fallback.core_version));
+        FillMissingField(ann.update_channel, std::move(host_fallback.update_channel));
+        FillMissingField(ann.host_arch, std::move(host_fallback.host_arch));
+        FillMissingField(ann.cpu_brand, std::move(host_fallback.cpu_brand));
+        FillMissingField(ann.host_env, std::move(host_fallback.host_env));
+    }
+    if (config.avd &&
+        (ann.hypervisor.empty() || ann.avd_summary.empty() || ann.system_image_build.empty() ||
+         ann.gpu_mode.empty() || ann.vulkan_icd.empty() ||
+         (config.gpu_selection.selected_gpu.has_value() && ann.active_vulkan_gpu.empty()) ||
+         (!config.gpu_selection.host_gpus.empty() && ann.host_gpus.empty()))) {
+        android::crashreport::SessionCrashAnnotations avd_fallback;
+        PopulateAvdAndGpuCrashAnnotations(avd_fallback, *config.avd, config.gpu_selection);
+        FillMissingField(ann.hypervisor, std::move(avd_fallback.hypervisor));
+        FillMissingField(ann.avd_summary, std::move(avd_fallback.avd_summary));
+        FillMissingField(ann.system_image_build, std::move(avd_fallback.system_image_build));
+        FillMissingField(ann.gpu_mode, std::move(avd_fallback.gpu_mode));
+        FillMissingField(ann.vulkan_icd, std::move(avd_fallback.vulkan_icd));
+        FillMissingField(ann.active_vulkan_gpu, std::move(avd_fallback.active_vulkan_gpu));
+        FillMissingField(ann.host_gpus, std::move(avd_fallback.host_gpus));
+    }
+    ann.AttachToCrashReporter();
+    return config;
+}
+
+void SetCrashPhase(std::string_view phase, bool exit_started) {
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, phase);
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted,
+                                 exit_started ? "true" : "false");
+}
+
 class Launcher {
   public:
     Launcher(LauncherConfig config)
-            : config_(std::move(config))
+            : config_(CompleteCrashAnnotations(std::move(config)))
             , use_netsim_(ShouldUseNetsim(config_))
             , is_embedded_device_hub_(config_.opts.qt_hide_window != 0)
             , host_timezone_(::goldfish::timezone::GetHostTimezone()) {
+        SetCrashPhase("LAUNCHER", /*exit_started=*/false);
         config_.signal_handlers->SetCallback(
                 [this](int signal) { forwarding_signal_handler(signal); });
         config_.event_loop
@@ -263,6 +311,7 @@ class Launcher {
             return;
         }
         if (auto* p = emulator_process_.get()) {
+            SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
             if (qemu_shutdown_requested_) {
                 // If the user has sent another signal, e.g. another INT or TERM, then they
                 // must really want us to exit immediately so don't wait any longer.
@@ -615,13 +664,22 @@ class Launcher {
                                            qemu_opts,
                                            config_.feature_flags,
                                            config_.gpu_selection,
-                                           host_timezone_}};
+                                           host_timezone_,
+                                           config_.crash_annotations}};
 
         if (auto emulator_config = emulator.launch_config(); emulator_config.ok()) {
             if (const auto* snapshot = emulator.get<SnapshotDevice>("snapshot")) {
                 quickboot_save_enabled_ =
                         (snapshot->save_status() == SnapshotDevice::SaveStatus::kSaving);
+                android::crashreport::CrashReporter::Get().SetAnnotation(
+                        android::crashreport::kAnnotationSnapshots,
+                        android::crashreport::FormatSnapshotsForCrashAnnotation({
+                            .enabled = snapshot->snapshots_enabled(),
+                            .snapshot_version = kSnapshotVersion,
+                            .quickboot = snapshot->is_enabled(),
+                        }));
             }
+
             if (auto s = config_.process_launcher->Launch(
                         *std::move(emulator_config),
                         [this](int64_t status, int signal) { emulator_exit(status, signal); });
@@ -629,6 +687,7 @@ class Launcher {
                 emulator_process_ = *std::move(s);
                 qemu_pid_ = emulator_process_->GetPid();
                 LOG(INFO) << "Running emulator as pid: " << qemu_pid_;
+                SetCrashPhase("INIT_GENERAL", /*exit_started=*/false);
                 report_host_info_metrics();
                 report_quickboot_metrics(emulator);
                 if (ShouldLaunchDeviceHub(config_.opts)) {
@@ -673,6 +732,7 @@ class Launcher {
         if (shutting_down_.exchange(true)) {
             return;
         }
+        SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
 
         device_hub_discovery_timer_.reset();
         // Shut down Android Device Hub if it's running.

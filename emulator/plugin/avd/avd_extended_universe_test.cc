@@ -1,0 +1,232 @@
+// Copyright 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "avd_extended_universe.h"
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <utility>
+
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
+#include "goldfish/archive/deque_reader.h"
+#include "goldfish/archive/deque_writer.h"
+#include "goldfish/async/libuv_event_loop.h"
+#include "goldfish/async/threaded_event_loop.h"
+#include "goldfish/avd/avd_properties.h"
+#include "goldfish/avd/global_event_loop.h"
+#include "goldfish/display/test/fake_multi_display.h"
+#include "goldfish/vsock/clear.h"
+
+namespace goldfish::vsock {
+void clear() {}
+}  // namespace goldfish::vsock
+
+namespace goldfish::avd {
+namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::android::crashreport::CrashReporter;
+using ::android::crashreport::kAnnotationExitStarted;
+using ::android::crashreport::kAnnotationSessionPhase;
+using ::android::crashreport::kAnnotationSnapshots;
+
+class FailingSaveMultiDisplay final : public display::test::FakeMultiDisplay {
+  public:
+    using FakeMultiDisplay::FakeMultiDisplay;
+
+    absl::Status Save(archive::IWriter& /*writer*/) const override {
+        return absl::InternalError("simulated multidisplay save failure");
+    }
+};
+
+std::unique_ptr<AvdProperties> MakeTestAvdProps(bool snapshots_enabled, int32_t snapshot_version,
+                                                int32_t avd_api) {
+    auto props = std::make_unique<AvdProperties>();
+    props->serial_number = 5554;
+    props->adb_port = 5555;
+    props->avd_id = "Pixel_9_API_35";
+    props->avd_abi = "arm64-v8a";
+    props->avd_api = avd_api;
+    props->avd_api_str = "35";
+    props->build_sdk = "35";
+    props->build_id = "AP3A.241005.015";
+    props->build_flavor = "sdk_gphone64_arm64-userdebug";
+    props->snapshots_enabled = snapshots_enabled;
+    props->snapshot_version = snapshot_version;
+    props->snapshot_name = "default_boot";
+    props->snapshot_update_time = false;
+    return props;
+}
+
+class AvdExtendedUniverseTest : public ::testing::Test {
+  protected:
+    void SetUp() override {
+        auto& reporter = CrashReporter::Get();
+        reporter.SetAnnotation(kAnnotationSnapshots, "");
+        reporter.SetAnnotation(kAnnotationSessionPhase, "");
+        reporter.SetAnnotation(kAnnotationExitStarted, "");
+    }
+};
+
+TEST_F(AvdExtendedUniverseTest, CreateForTestingSetsInitialSnapshotsCrashAnnotation) {
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3");
+    }
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/false, /*snapshot_version=*/4,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=0 snapshot_version=4");
+    }
+}
+
+TEST_F(AvdExtendedUniverseTest, OnUniverseBuildCompleteSetsRunningGeneralSessionPhase) {
+    auto qemu_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoop"));
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            std::move(qemu_loop));
+
+    universe->OnUniverseBuildComplete();
+
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSessionPhase), "RUNNING_GENERAL");
+}
+
+TEST_F(AvdExtendedUniverseTest, OnSaveUpdatesSnapshotsCrashAnnotationForSuccessAndFailure) {
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+
+        std::deque<uint8_t> buf;
+        archive::DequeWriter writer(&buf);
+        universe->OnPreSave();
+        ASSERT_THAT(universe->OnSave(writer), IsOk());
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3 last_op=save ok=1");
+    }
+
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<FailingSaveMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+
+        std::deque<uint8_t> buf;
+        archive::DequeWriter writer(&buf);
+        universe->OnPreSave();
+        EXPECT_FALSE(universe->OnSave(writer).ok());
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3 last_op=save ok=0");
+    }
+}
+
+TEST_F(AvdExtendedUniverseTest, OnLoadAndOnPostLoadUpdateSnapshotsCrashAnnotation) {
+    std::deque<uint8_t> saved_buf;
+    {
+        auto saving_universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        archive::DequeWriter saved_writer(&saved_buf);
+        saving_universe->OnPreSave();
+        ASSERT_THAT(saving_universe->OnSave(saved_writer), IsOk());
+    }
+
+    // Config mismatch (saved API 35 vs expected API 36).
+    {
+        auto mismatched_universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/36),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        auto mismatch_buf = saved_buf;
+        archive::DequeReader reader(&mismatch_buf);
+        mismatched_universe->OnPreLoad();
+        EXPECT_THAT(mismatched_universe->OnLoad(reader),
+                    StatusIs(absl::StatusCode::kFailedPrecondition));
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3 last_op=load ok=0 mismatch=1");
+    }
+
+    // Truncated stream (non-mismatch load failure).
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        std::deque<uint8_t> empty_buf;
+        archive::DequeReader empty_reader(&empty_buf);
+        universe->OnPreLoad();
+        EXPECT_THAT(universe->OnLoad(empty_reader), StatusIs(absl::StatusCode::kDataLoss));
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3 last_op=load ok=0 mismatch=0");
+    }
+
+    // Successful load + post-load.
+    {
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/35),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr);
+        auto valid_buf = saved_buf;
+        archive::DequeReader reader(&valid_buf);
+        universe->OnPreLoad();
+        ASSERT_THAT(universe->OnLoad(reader), IsOk());
+        ASSERT_THAT(universe->OnPostLoad(), IsOk());
+        EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
+                  "enabled=1 snapshot_version=3 last_op=load ok=1");
+    }
+}
+
+TEST_F(AvdExtendedUniverseTest, DestructorSetsExitSessionPhaseAndExitStartedAnnotations) {
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr);
+    CrashReporter::Get().SetAnnotation(kAnnotationSessionPhase, "RUNNING_GENERAL");
+    ASSERT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationExitStarted), "");
+
+    universe.reset();
+
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSessionPhase), "EXIT_GENERAL");
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationExitStarted), "true");
+}
+
+}  // namespace
+}  // namespace goldfish::avd
