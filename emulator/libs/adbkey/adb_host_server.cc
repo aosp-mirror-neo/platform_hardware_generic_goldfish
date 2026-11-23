@@ -11,6 +11,7 @@
 
 #include "goldfish/adb/adb_host_server.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -36,6 +37,10 @@ namespace goldfish::adb {
 
 using android::base::ScopedSocket;
 using android::base::System;
+
+// Port `getClientPort()` falls back to. Only tests replace it, through
+// `setDefaultClientPortForTesting()`.
+static std::atomic<int> g_default_client_port{AdbHostServer::kDefaultAdbClientPort};
 
 static ScopedSocket ConnectToAdbServer(int adb_client_port) {
     ScopedSocket socket(android::base::socketTcp4LoopbackClient(adb_client_port));
@@ -271,14 +276,21 @@ absl::Status AdbHostServer::killServer(int adb_client_port) {
     return absl::OkStatus();
 }
 
+int AdbHostServer::getDefaultClientPort() {
+    return g_default_client_port.load();
+}
+
+int AdbHostServer::setDefaultClientPortForTesting(int port) {
+    return g_default_client_port.exchange(port);
+}
+
 int AdbHostServer::getClientPort() {
-    int client_port = kDefaultAdbClientPort;
-    constexpr std::string_view kVarName = "ANDROID_ADB_SERVER_PORT";
-    std::string env = System::Get()->EnvGet(kVarName);
+    int client_port = getDefaultClientPort();
+    std::string env = System::Get()->EnvGet(kClientPortEnvVar);
     if (!env.empty()) {
         long port = strtol(env.c_str(), nullptr, 0);
         if (port <= 0 || port >= 65536) {
-            LOG(ERROR) << "Env. var " << kVarName << " must be a number "
+            LOG(ERROR) << "Env. var " << kClientPortEnvVar << " must be a number "
                        << "in 1..65535 range. Got " << port;
             return -1;
         }

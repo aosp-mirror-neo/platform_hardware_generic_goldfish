@@ -39,6 +39,9 @@
 #include "absl/synchronization/mutex.h"
 
 #include "android/process/command.h"
+#include "android/sockets/scoped_socket.h"
+#include "android/sockets/socket_utils.h"
+#include "goldfish/adb/adb_host_server.h"
 #include "goldfish/adb/adbkey.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_atomic.h"
@@ -216,6 +219,62 @@ ScopedFakeAdbKeygen::ScopedFakeAdbKeygen(std::chrono::milliseconds delay)
 android::base::CommandArguments ScopedFakeAdbKeygen::last_args() const {
     absl::MutexLock lock(mu_);
     return last_args_;
+}
+
+ScopedDefaultAdbClientPort::ScopedDefaultAdbClientPort(int port)
+        : previous_port_(AdbHostServer::setDefaultClientPortForTesting(port)) {}
+
+ScopedDefaultAdbClientPort::~ScopedDefaultAdbClientPort() {
+    AdbHostServer::setDefaultClientPortForTesting(previous_port_);
+}
+
+MockAdbKillServer::MockAdbKillServer(std::string_view reply)
+        : reply_(reply), listen_socket_(android::base::socketTcp4LoopbackServer(/*port=*/0)) {
+    if (listen_socket_.valid()) {
+        port_ = android::base::socketGetPort(listen_socket_.get());
+        if (port_ > 0) {
+            thread_ = std::thread([this]() { Run(); });
+        }
+    }
+}
+
+MockAdbKillServer::~MockAdbKillServer() {
+    StopAndJoin();
+}
+
+std::string MockAdbKillServer::ReceivedRequest() {
+    StopAndJoin();
+    return received_;
+}
+
+void MockAdbKillServer::StopAndJoin() {
+    if (!thread_.joinable()) {
+        return;
+    }
+    shutting_down_.store(true);
+    if (!handled_client_.load()) {
+        // Unblock the accept() in Run().
+        android::base::ScopedSocket wake(android::base::socketTcp4LoopbackClient(port_));
+    }
+    thread_.join();
+}
+
+void MockAdbKillServer::Run() {
+    const int client_fd = android::base::socketAcceptAny(listen_socket_.get());
+    if (client_fd < 0) {
+        return;
+    }
+    if (shutting_down_.load()) {
+        android::base::socketClose(client_fd);
+        return;
+    }
+    handled_client_.store(true);
+    connection_count_.fetch_add(1);
+    received_.resize(kKillRequest.size());
+    if (android::base::socketRecvAll(client_fd, received_.data(), received_.size())) {
+        android::base::socketSendAll(client_fd, reply_.data(), reply_.size());
+    }
+    android::base::socketClose(client_fd);
 }
 
 }  // namespace goldfish::adb::testing
