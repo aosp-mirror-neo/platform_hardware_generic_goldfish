@@ -43,6 +43,7 @@ namespace {
 namespace fs = std::filesystem;
 using S = android_studio::EmulatorFeatureFlagState;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 
@@ -149,8 +150,9 @@ TEST(FeatureFlagsTest, HostAndGuestBaselineEvaluation) {
     EXPECT_FALSE(flags.IsEnabled(S::UWB));
     EXPECT_TRUE(flags.IsEnabledByGuest(S::UWB));
 
-    EXPECT_THAT(flags.GetEnabled(), ElementsAre(S::MINIGBM, S::NETSIMWEBUI));
-    EXPECT_THAT(flags.GetEnabledNonOverride(), ElementsAre(S::MINIGBM, S::NETSIMWEBUI));
+    EXPECT_THAT(flags.GetEnabled(), ElementsAre(S::VULKAN_SNAPSHOTS, S::MINIGBM, S::NETSIMWEBUI));
+    EXPECT_THAT(flags.GetEnabledNonOverride(),
+                ElementsAre(S::VULKAN_SNAPSHOTS, S::MINIGBM, S::NETSIMWEBUI));
     EXPECT_THAT(flags.GetEnabledOverride(), IsEmpty());
     EXPECT_THAT(flags.GetDisabledOverride(), IsEmpty());
 }
@@ -243,11 +245,12 @@ TEST(FeatureFlagsTest, OverridePrecedenceOrder) {
     EXPECT_TRUE(flags.IsOverridden(S::GUEST_ANGLE));
 
     EXPECT_THAT(flags.GetEnabledNonOverride(),
-                ElementsAre(S::MINIGBM, S::NETSIMWEBUI, S::GUEST_ANGLE));
+                ElementsAre(S::VULKAN_SNAPSHOTS, S::MINIGBM, S::NETSIMWEBUI, S::GUEST_ANGLE));
     EXPECT_THAT(flags.GetEnabledOverride(), ElementsAre(S::MINIGBM, S::FORCE_LAVAPIPE));
     EXPECT_THAT(flags.GetDisabledOverride(),
                 ElementsAre(S::NETSIMWEBUI, S::NETSIMCLIUI, S::GUEST_ANGLE));
-    EXPECT_THAT(flags.GetEnabled(), ElementsAre(S::MINIGBM, S::FORCE_LAVAPIPE));
+    EXPECT_THAT(flags.GetEnabled(),
+                ElementsAre(S::VULKAN_SNAPSHOTS, S::MINIGBM, S::FORCE_LAVAPIPE));
 }
 
 TEST(FeatureFlagsTest, AllowSnapshotMigrationCliOverrideIsHonored) {
@@ -380,7 +383,13 @@ TEST(FeatureFlagsTest, AllEnumFeaturesRoundTripBetweenNameAndFeatureLookup) {
                                                                .avd_feature_flags = candidate,
                                                            }));
             if (!flags.GetEnabled().empty()) {
-                EXPECT_THAT(flags.GetEnabled(), ElementsAre(feature)) << "candidate=" << candidate;
+                // Enabling Minigbm also defaults VulkanSnapshots on.
+                const std::vector<EmulatorFeatureFlag> expected_enabled =
+                        feature == S::MINIGBM
+                                ? std::vector<EmulatorFeatureFlag>{S::VULKAN_SNAPSHOTS, S::MINIGBM}
+                                : std::vector<EmulatorFeatureFlag>{feature};
+                EXPECT_THAT(flags.GetEnabled(), ElementsAreArray(expected_enabled))
+                        << "candidate=" << candidate;
                 EXPECT_THAT(flags.GetEnabledOverride(), ElementsAre(feature))
                         << "candidate=" << candidate;
             }
@@ -900,7 +909,7 @@ TEST(FeatureFlagsTest, ServerPatternsRespectOverridesAndGuestSupport) {
     });
     EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
     EXPECT_THAT(flags.GetEnabledNonOverride(),
-                ElementsAre(S::FORCE_ANGLE, S::FORCE_SWIFTSHADER, S::MINIGBM));
+                ElementsAre(S::FORCE_ANGLE, S::FORCE_SWIFTSHADER, S::VULKAN_SNAPSHOTS, S::MINIGBM));
 }
 
 TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsAndTrademarks) {
@@ -977,6 +986,294 @@ TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsA
         });
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_ANGLE));
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_LAVAPIPE));
+    }
+}
+
+TEST(FeatureFlagsTest, MinigbmDefaultsVulkanSnapshotsOnUnlessOverridden) {
+    base::TestSystem sys("bin", "myhome");
+    const fs::path dir = sys.GetTempRoot()->Path();
+    const fs::path host_ini_off = dir / "host_off.ini";
+    const fs::path host_ini_on = dir / "host_on.ini";
+    const fs::path guest_xr_ini = dir / "guest_xr.ini";
+    const fs::path guest_minigbm_ini = dir / "guest_minigbm.ini";
+    const fs::path user_ini_off = dir / "user_off.ini";
+
+    WriteTextFile(host_ini_off,
+                  "Minigbm = on\n"
+                  "GuestAngle = on\n"
+                  "VulkanSnapshots = off\n");
+    WriteTextFile(host_ini_on,
+                  "Minigbm = on\n"
+                  "GuestAngle = on\n"
+                  "VulkanSnapshots = on\n");
+    WriteTextFile(guest_xr_ini,
+                  "GuestAngle = on\n"
+                  "VulkanSnapshots = off\n");
+    WriteTextFile(guest_minigbm_ini,
+                  "Minigbm = on\n"
+                  "GuestAngle = on\n"
+                  "VulkanSnapshots = off\n");
+    WriteTextFile(user_ini_off, "VulkanSnapshots = off\n");
+
+    // Without Minigbm (API 34 legacy), VulkanSnapshots stays off.
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_xr_ini,
+                                                           .guest_api_level = 34,
+                                                       }));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // Minigbm enabled by host+guest INI defaults VulkanSnapshots on (guest INI cannot turn it off).
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_minigbm_ini,
+                                                           .guest_api_level = 34,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // API 37+ (patched Minigbm = on) defaults VulkanSnapshots on even when host INI sets it off.
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_xr_ini,
+                                                           .guest_api_level = 37,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // Enabling Minigbm via CLI (-feature Minigbm) defaults VulkanSnapshots on.
+    {
+        const std::vector<std::string> cli = {"Minigbm"};
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_xr_ini,
+                                                           .guest_api_level = 34,
+                                                           .cli_feature_flags = cli,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // Minigbm enabled in env then disabled on CLI leaves VulkanSnapshots off.
+    {
+        const std::vector<std::string> cli = {"-Minigbm"};
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_xr_ini,
+                                                           .guest_api_level = 34,
+                                                           .env_feature_flags = "Minigbm",
+                                                           .cli_feature_flags = cli,
+                                                       }));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // User INI override (VulkanSnapshots = off) is honored regardless of host default.
+    for (const fs::path& host_ini : {host_ini_off, host_ini_on}) {
+        const std::vector<std::string> cli = {"Minigbm"};
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini,
+                                                           .guest_ini_path = guest_xr_ini,
+                                                           .user_ini_path = user_ini_off,
+                                                           .guest_api_level = 34,
+                                                           .cli_feature_flags = cli,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // AVD config, env, and CLI overrides (in either order relative to Minigbm) stay honored.
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags avd_off,
+                             FeatureFlags::Create({
+                                 .host_ini_path = host_ini_on,
+                                 .guest_ini_path = guest_minigbm_ini,
+                                 .avd_feature_flags = "-VulkanSnapshots",
+                             }));
+        EXPECT_FALSE(avd_off.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(avd_off.IsOverridden(S::VULKAN_SNAPSHOTS));
+
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags env_off,
+                             FeatureFlags::Create({
+                                 .host_ini_path = host_ini_on,
+                                 .guest_ini_path = guest_minigbm_ini,
+                                 .env_feature_flags = "-VulkanSnapshots",
+                             }));
+        EXPECT_FALSE(env_off.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(env_off.IsOverridden(S::VULKAN_SNAPSHOTS));
+
+        for (const std::string& arg :
+             std::vector<std::string>{"Minigbm,-VulkanSnapshots", "-VulkanSnapshots,Minigbm"}) {
+            const std::vector<std::string> cli = {arg};
+            ASSERT_OK_AND_ASSIGN(const FeatureFlags cli_off, FeatureFlags::Create({
+                                                                 .host_ini_path = host_ini_off,
+                                                                 .guest_ini_path = guest_xr_ini,
+                                                                 .guest_api_level = 34,
+                                                                 .cli_feature_flags = cli,
+                                                             }));
+            EXPECT_TRUE(cli_off.IsEnabled(S::MINIGBM));
+            EXPECT_FALSE(cli_off.IsEnabled(S::VULKAN_SNAPSHOTS));
+            EXPECT_TRUE(cli_off.IsOverridden(S::VULKAN_SNAPSHOTS));
+        }
+    }
+
+    // Server pattern disabling Minigbm keeps VulkanSnapshots off when host INI sets it off.
+    {
+        const fs::path disable_pattern = dir / "disable_minigbm.protobuf";
+        WriteTextFile(disable_pattern, R"pb(
+            pattern {
+              hwconfig {}
+              featureaction { feature: Minigbm enable: false }
+            }
+        )pb");
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini_off,
+                                                           .guest_ini_path = guest_minigbm_ini,
+                                                           .default_patterns_path = disable_pattern,
+                                                       }));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+    }
+
+    // Server pattern enabling Minigbm defaults VulkanSnapshots on unless explicitly overridden off.
+    {
+        const fs::path host_minigbm_off = dir / "host_minigbm_off.ini";
+        WriteTextFile(host_minigbm_off,
+                      "Minigbm = off\n"
+                      "VulkanSnapshots = off\n");
+        const fs::path enable_pattern = dir / "enable_minigbm.protobuf";
+        WriteTextFile(enable_pattern, R"pb(
+            pattern {
+              hwconfig { hostinfo { os_platform: "Linux" } }
+              featureaction { feature: Minigbm enable: true }
+            }
+        )pb");
+        ASSERT_OK_AND_ASSIGN(FeatureFlags unoverridden, FeatureFlags::Create({
+                                                            .host_ini_path = host_minigbm_off,
+                                                            .guest_ini_path = guest_minigbm_ini,
+                                                            .default_patterns_path = enable_pattern,
+                                                        }));
+        EXPECT_FALSE(unoverridden.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(unoverridden.IsEnabled(S::VULKAN_SNAPSHOTS));
+        unoverridden.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        EXPECT_TRUE(unoverridden.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(unoverridden.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(unoverridden.IsOverridden(S::VULKAN_SNAPSHOTS));
+
+        const std::vector<std::string> cli = {"-VulkanSnapshots"};
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_minigbm_off,
+                                                     .guest_ini_path = guest_minigbm_ini,
+                                                     .default_patterns_path = enable_pattern,
+                                                     .cli_feature_flags = cli,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+}
+
+TEST(FeatureFlagsTest, HostPatternDisablingMinigbmRevertsVulkanSnapshotsDefault) {
+    base::TestSystem sys("bin", "myhome");
+    const fs::path dir = sys.GetTempRoot()->Path();
+    const fs::path host_ini_off = dir / "host_off.ini";
+    const fs::path host_ini_on = dir / "host_on.ini";
+    const fs::path guest_ini = dir / "guest.ini";
+    const fs::path disable_host_pattern = dir / "disable_minigbm_linux.protobuf";
+    const fs::path disable_gpu_pattern = dir / "disable_minigbm_gpu.protobuf";
+
+    WriteTextFile(host_ini_off,
+                  "Minigbm = on\n"
+                  "VulkanSnapshots = off\n");
+    WriteTextFile(host_ini_on,
+                  "Minigbm = on\n"
+                  "VulkanSnapshots = on\n");
+    WriteTextFile(guest_ini, "Minigbm = on\n");
+    WriteTextFile(disable_host_pattern, R"pb(
+        pattern {
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: Minigbm enable: false }
+        }
+    )pb");
+    WriteTextFile(disable_gpu_pattern, R"pb(
+        pattern {
+          hwconfig { hostgpuinfo { make: "8086" } }
+          featureaction { feature: Minigbm enable: false }
+        }
+    )pb");
+
+    // Host pattern disabling Minigbm reverts VulkanSnapshots when host INI set it off.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_host_pattern,
+                                                 }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_THAT(flags.GetEnabledNonOverride(), IsEmpty());
+    }
+
+    // GPU pattern disabling Minigbm also reverts VulkanSnapshots when host INI set it off.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_gpu_pattern,
+                                                 }));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+
+        flags.ApplyGpuFeaturePatterns(HostGpuInfo{.make = "8086"});
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_THAT(flags.GetEnabledNonOverride(), IsEmpty());
+    }
+
+    // Host INI setting VulkanSnapshots = on stays on when a pattern disables Minigbm.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_on,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_host_pattern,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_THAT(flags.GetEnabledNonOverride(), ElementsAre(S::VULKAN_SNAPSHOTS));
+    }
+
+    // Explicit -feature VulkanSnapshots override stays enabled when a pattern disables Minigbm.
+    {
+        const std::vector<std::string> cli = {"VulkanSnapshots"};
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_host_pattern,
+                                                     .cli_feature_flags = cli,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
     }
 }
 

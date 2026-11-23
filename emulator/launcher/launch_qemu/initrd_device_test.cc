@@ -510,13 +510,15 @@ TEST(BootProperties, GuestAngleFeatureFlag) {
         EXPECT_THAT(props, testing::Contains(std::pair{"androidboot.hardwareegl", "angle"}));
     }
 
-    // Disabling GuestAngle omits the androidboot.hardwareegl boot property.
+    // Disabling GuestAngle on legacy goldfish_pipe omits androidboot.hardwareegl.
     {
         FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
         emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
         auto hw = HardwareConfig();
         EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
         EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
         EXPECT_CALL(emu.mock_avd(), Arch())
                 .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
@@ -688,7 +690,6 @@ TEST(BootProperties, ModernGraphicsPropertiesBelowApi37WithMinigbmFeature) {
     base::TestSystem sys("");
     FakeEmulator emu;
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
-    emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
 
     auto hw = HardwareConfig();
     hw.hw_gltransport = "virtio-gpu-pipe";
@@ -700,6 +701,7 @@ TEST(BootProperties, ModernGraphicsPropertiesBelowApi37WithMinigbmFeature) {
     const auto props = getBootProperties(emu.config(), "lavapipe");
     EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
                            std::pair{"androidboot.hardware.gralloc", "minigbm"},
+                           std::pair{"androidboot.hardwareegl", "angle"},
                            std::pair{"androidboot.qemu.gltransport.name", "virtio-gpu-pipe"},
                            std::pair{"androidboot.hardware.gltransport", "virtio-gpu-pipe"},
                            std::pair{"androidboot.qemu.gltransport.drawFlushInterval", "800"},
@@ -708,9 +710,6 @@ TEST(BootProperties, ModernGraphicsPropertiesBelowApi37WithMinigbmFeature) {
                            std::pair{"androidboot.debug.hwui.renderer", "skiavk"},
                            std::pair{"androidboot.debug.renderengine.backend", "skiavkthreaded"},
                        }));
-    EXPECT_THAT(
-            props,
-            testing::Not(testing::Contains(testing::Pair("androidboot.hardwareegl", testing::_))));
 }
 
 TEST(BootProperties, SystemUiRendererGraphiteOnApi37Plus) {
