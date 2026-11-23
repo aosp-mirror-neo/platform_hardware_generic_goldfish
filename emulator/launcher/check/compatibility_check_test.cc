@@ -183,15 +183,16 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
 TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThresholds) {
     sys_.SetOsType(android::base::OsType::kWindows);
 
-    // -no-guest-angle skips Vulkan capability checks even without a probed host GPU.
+    // Disabling GuestAngle skips Vulkan capability checks even without a probed host GPU.
     {
-        AndroidOptions no_angle_opts = opts_;
-        no_angle_opts.no_guest_angle = true;
+        FeatureFlags no_angle_flags = feature_flags_;
+        no_angle_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+                                          false);
         auto ctx = DefaultContext();
         CompatibilityContext custom_ctx{
             .avd = avd_,
-            .opts = no_angle_opts,
-            .feature_flags = feature_flags_,
+            .opts = opts_,
+            .feature_flags = no_angle_flags,
             .selected_renderer = "host",
             .active_host_gpu = std::nullopt,
             .host = ctx.host,

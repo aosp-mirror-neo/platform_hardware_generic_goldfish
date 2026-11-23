@@ -66,8 +66,7 @@ GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
     const bool default_vulkan_enabled = use_virtio_gpu || api_level >= 31;
     const bool vulkan_enabled =
             IsVulkanEnabledWithOverrides(default_vulkan_enabled, opts.renderer_features);
-    const bool guest_angle_enabled =
-            vulkan_enabled && !opts.no_guest_angle && feature_flags.IsEnabled(S::GUEST_ANGLE);
+    const bool guest_angle_enabled = vulkan_enabled && feature_flags.IsEnabled(S::GUEST_ANGLE);
     return {
         .vulkan_enabled = vulkan_enabled,
         .guest_angle_enabled = guest_angle_enabled,

@@ -551,10 +551,11 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
     }
 
-    // -no-guest-angle omits both GuestVulkanOnly and VulkanNativeSwapchain.
+    // Disabling GuestAngle omits both GuestVulkanOnly and VulkanNativeSwapchain.
     {
-        FakeEmulator emu(AndroidOptions{.no_guest_angle = true});
+        FakeEmulator emu;
         emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
         EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
         EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
         EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));

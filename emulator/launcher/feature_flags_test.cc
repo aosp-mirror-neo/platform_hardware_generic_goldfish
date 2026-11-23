@@ -454,6 +454,34 @@ TEST(FeatureFlagsTest, Api37OrGreaterPatchesMinigbmAndGuestAngleInGuestFeatures)
     EXPECT_FALSE(api36_flags.IsEnabledByGuest(S::GUEST_ANGLE));
     EXPECT_FALSE(api36_flags.IsEnabled(S::GUEST_ANGLE));
 
+    // Below API 37, explicit GuestAngle = on in guest INI (e.g. Android XR) enables it while
+    // leaving omitted Minigbm disabled.
+    const fs::path xr_guest_ini = dir / "xr_guest.ini";
+    WriteTextFile(xr_guest_ini,
+                  "DynamicPartition = on\n"
+                  "GuestAngle = on\n");
+    ASSERT_OK_AND_ASSIGN(const FeatureFlags api34_xr_flags, FeatureFlags::Create({
+                                                                .host_ini_path = host_ini,
+                                                                .guest_ini_path = xr_guest_ini,
+                                                                .guest_api_level = 34,
+                                                            }));
+    EXPECT_FALSE(api34_xr_flags.IsEnabledByGuest(S::MINIGBM));
+    EXPECT_FALSE(api34_xr_flags.IsEnabled(S::MINIGBM));
+    EXPECT_TRUE(api34_xr_flags.IsEnabledByGuest(S::GUEST_ANGLE));
+    EXPECT_TRUE(api34_xr_flags.IsEnabled(S::GUEST_ANGLE));
+
+    // Explicit -feature -GuestAngle disables it on an image with GuestAngle = on.
+    const std::vector<std::string> disable_angle = {"-GuestAngle"};
+    ASSERT_OK_AND_ASSIGN(const FeatureFlags api34_xr_disabled,
+                         FeatureFlags::Create({
+                             .host_ini_path = host_ini,
+                             .guest_ini_path = xr_guest_ini,
+                             .guest_api_level = 34,
+                             .cli_feature_flags = disable_angle,
+                         }));
+    EXPECT_TRUE(api34_xr_disabled.IsEnabledByGuest(S::GUEST_ANGLE));
+    EXPECT_FALSE(api34_xr_disabled.IsEnabled(S::GUEST_ANGLE));
+
     // At API 37+, Minigbm and GuestAngle are patched to On in guest features.
     ASSERT_OK_AND_ASSIGN(const FeatureFlags api37_flags, FeatureFlags::Create({
                                                              .host_ini_path = host_ini,

@@ -32,8 +32,8 @@ struct GpuVulkanState {
 
 /// Resolves whether host Vulkan and GuestAngle are effectively enabled for a guest at
 /// `api_level`, accounting for the legacy API level gate (`>= 31`), `Vulkan:enabled` /
-/// `Vulkan:disabled` overrides in `opts.renderer_features`, `-no-guest-angle`, and the
-/// `GuestAngle` feature flag.
+/// `Vulkan:disabled` overrides in `opts.renderer_features`, and the `GuestAngle` feature
+/// flag.
 GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
                                      const FeatureFlags& feature_flags);
 

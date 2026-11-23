@@ -704,9 +704,10 @@ TEST(BootProperties, LegacyGraphicsPropertiesBelowApi37) {
     EXPECT_THAT(angle_props, testing::Not(testing::Contains(
                                      testing::Pair("androidboot.hardware.gralloc", testing::_))));
 
-    // -no-guest-angle disables angle and falls back to skiagl/skiaglthreaded on goldfish_pipe.
-    FakeEmulator no_angle_emu(AndroidOptions{.no_guest_angle = true});
+    // Disabling GuestAngle disables angle and falls back to skiagl/skiaglthreaded on goldfish_pipe.
+    FakeEmulator no_angle_emu;
     no_angle_emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    no_angle_emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
     EXPECT_CALL(no_angle_emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
     EXPECT_CALL(no_angle_emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
     EXPECT_CALL(no_angle_emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(34));
