@@ -513,8 +513,9 @@ MainResult RunMain(int argc, char** argv) {
         LOG(WARNING) << "Reporting crashed metrics session: " << session_id;
         reporter->Report([&session_id](android_studio::AndroidStudioEvent& event) {
             event.set_studio_session_id(session_id);
-            event.mutable_emulator_details()->set_crashes(
-                    ::android::goldfish::kMetricsCrashesAbandoned);
+            // TODO(b/476380758): Remove once abandoned-session recovery checks
+            // for a matching minidump before reporting crashes = 1.
+            event.mutable_emulator_details()->set_crashes(1);
         });
     }
 
@@ -699,6 +700,9 @@ MainResult RunMain(int argc, char** argv) {
         .process_launcher = std::make_unique<::goldfish::async::UvProcessLauncher>(*event_loop),
         .signal_handlers = std::make_unique<::goldfish::async::UvSignalHandlers>(*event_loop),
         .metrics_reporter = std::move(reporter),
+        .crash_system = android::base::System::Get()->GetEnableCrashReporting()
+                                ? &android::crashreport::CrashSystem::Get()
+                                : nullptr,
         .socket_factory = std::make_unique<::goldfish::async::LibuvAsyncSocketFactory>(),
         .user_paths = *std::move(user_paths),
         .emulator_paths = *std::move(emulator_paths),

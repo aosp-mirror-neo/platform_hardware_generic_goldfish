@@ -21,11 +21,13 @@
 
 #include "android/cmdline_option.h"
 #include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_system.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/goldfish/input_paths.h"
 #include "avd_session_lock.h"
 #include "emulator/launcher/gpu_selection.h"
+#include "exit_classifier.h"
 #include "goldfish/async/async_socket_factory.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/process_launcher.h"
@@ -35,19 +37,15 @@
 
 namespace android::goldfish {
 
-constexpr int kMetricsCrashesNone = 0;
-constexpr int kMetricsCrashesAbandoned = 1;
-// TODO(b/476380758): Temporarily disabled because reporting crashes = 2 confuses metrics
-// dashboards that sum `crashes` as a crash count.
-// constexpr int kMetricsCrashesUncleanExit = 2;
-
 struct LauncherConfig {
-    // Owns every member except event_loop.
+    // Owns every member except event_loop and optional crash_system.
     ::goldfish::async::LibuvEventLoop& event_loop;
 
     std::unique_ptr<::goldfish::async::ProcessLauncher> process_launcher;
     std::unique_ptr<::goldfish::async::SignalHandlers> signal_handlers;
     std::unique_ptr<::goldfish::metrics::MetricsReporter> metrics_reporter;
+    // Non-null when crash reporting is enabled; nullptr skips minidump checks.
+    android::crashreport::CrashSystem* crash_system = nullptr;
     std::unique_ptr<::goldfish::async::AsyncSocketFactory> socket_factory;
 
     UserPaths user_paths;

@@ -31,6 +31,8 @@
 
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -46,9 +48,11 @@
 #include "android/cpu/cpu_accelerator.h"
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
+#include "android/crashreport/crash_system.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
 #include "android/goldfish/input_paths.h"
+#include "android/process/terminate_self.h"
 #include "android/status/status_matcher_macros.h"
 #include "avd_session_lock.h"
 #include "goldfish/async/async_socket_server.h"
@@ -139,6 +143,19 @@ class MockMetricsWriter : public ::goldfish::metrics::MetricsWriter {
 
   private:
     std::atomic<bool>* destroyed_flag_;
+};
+
+class MockCrashSystem : public android::crashreport::CrashSystem {
+  public:
+    MOCK_METHOD(bool, Active, (), (const, override));
+    MOCK_METHOD(absl::Status, Initialize, (const Config& config), (override));
+    MOCK_METHOD((absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>),
+                GetReportsBySession, (), (override));
+    MOCK_METHOD(void, SetUploadConsent, (android::crashreport::Consent consent), (override));
+    MOCK_METHOD(void, UploadEntries,
+                (android::crashreport::Consent consent,
+                 const absl::flat_hash_set<std::string>& retain_session_ids),
+                (override));
 };
 
 class LauncherTest : public testing::Test {
@@ -233,6 +250,7 @@ class LauncherTest : public testing::Test {
     absl::StatusOr<int> RunLauncherStatus(
             std::unique_ptr<MockAvd> avd,
             std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
+            android::crashreport::CrashSystem* crash_system = nullptr,
             std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
         if (!reporter) {
             reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
@@ -250,6 +268,7 @@ class LauncherTest : public testing::Test {
             .process_launcher = std::move(owned_launcher),
             .signal_handlers = std::move(owned_signal_handlers),
             .metrics_reporter = std::move(reporter),
+            .crash_system = crash_system != nullptr ? crash_system : &default_crash_system,
             .socket_factory = std::move(owned_socket_factory),
             .user_paths = std::move(user_paths),
             .emulator_paths = std::move(emulator_paths),
@@ -267,9 +286,10 @@ class LauncherTest : public testing::Test {
 
     int RunLauncher(std::unique_ptr<MockAvd> avd,
                     std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
+                    android::crashreport::CrashSystem* crash_system = nullptr,
                     std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
-        auto status =
-                RunLauncherStatus(std::move(avd), std::move(reporter), std::move(avd_session_lock));
+        auto status = RunLauncherStatus(std::move(avd), std::move(reporter), crash_system,
+                                        std::move(avd_session_lock));
         EXPECT_TRUE(status.ok()) << status.status();
         return status.value_or(1);
     }
@@ -483,6 +503,7 @@ class LauncherTest : public testing::Test {
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
     absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
     bool create_discovery_on_launch = true;
+    testing::NiceMock<MockCrashSystem> default_crash_system;
     std::unique_ptr<::goldfish::async::LibuvEventLoop> event_loop;
     std::unique_ptr<MockProcessLauncher> owned_launcher;
     MockProcessLauncher* mock_launcher;
@@ -1222,12 +1243,12 @@ TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
 
     auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
     auto mock_writer = std::make_unique<MockMetricsWriter>();
-    bool saw_crashes_metric = false;
+    int64_t final_crashes = -1;
     EXPECT_CALL(*mock_writer, Write(_))
             .Times(testing::AtLeast(1))
             .WillRepeatedly([&](::goldfish::metrics::MetricsEvent event) {
                 if (event.as_event.emulator_details().has_crashes()) {
-                    saw_crashes_metric = true;
+                    final_crashes = event.as_event.emulator_details().crashes();
                 }
             });
     reporter->SetWriter(std::move(mock_writer));
@@ -1236,7 +1257,7 @@ TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
 
     trigger.join();
     EXPECT_EQ(status, 1);
-    EXPECT_FALSE(saw_crashes_metric);
+    EXPECT_EQ(final_crashes, kMetricsCrashesNone);
 }
 
 TEST_F(LauncherTest, ForwardsMultipleSignalsToEmulator) {
@@ -2444,6 +2465,56 @@ TEST_F(LauncherTest, ShutsDownMetricsAndFinalizesFilesBeforeClosingSignalHandler
     EXPECT_TRUE(saw_console_events);
 }
 
+TEST_F(LauncherTest, FinalizesQemuSpoolFilesOnConfirmedCrash) {
+    auto avd = CreateMockAvd();
+    const fs::path spool_dir = temp_dir / "crash_spool";
+    fs::create_directories(spool_dir);
+
+    const auto session_uuid = ::goldfish::metrics::Uuid::Generate();
+    const std::string session_id = session_uuid.ToString();
+    metrics_writer_config.type = ::goldfish::metrics::MetricsWriterType::kStudio;
+    metrics_writer_config.studio_spool_dir = spool_dir;
+
+    const fs::path qemu_open_file =
+            spool_dir / absl::StrCat("emulator-metrics2-", session_id, "-1234-0.open");
+    std::ofstream(qemu_open_file).close();
+    fs::path qemu_trk_file = qemu_open_file;
+    qemu_trk_file.replace_extension("trk");
+
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_uuid);
+    auto mock_writer = std::make_unique<MockMetricsWriter>();
+    int64_t final_crashes = -1;
+    EXPECT_CALL(*mock_writer, Write(_))
+            .WillRepeatedly([&](::goldfish::metrics::MetricsEvent event) {
+                if (event.as_event.emulator_details().has_crashes()) {
+                    final_crashes = event.as_event.emulator_details().crashes();
+                }
+            });
+    reporter->SetWriter(std::move(mock_writer));
+
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    absl::Notification launched;
+    ExpectEmulatorLaunch(launched, emulator_exit_cb);
+
+#ifdef _WIN32
+    const int exit_code = static_cast<int>(0xC0000005U);
+    const int term_signal = 0;
+#else
+    const int exit_code = 0;
+    const int term_signal = SIGSEGV;
+#endif
+    std::thread trigger = TriggerEmulatorScript(launched, [&]() {
+        event_loop->Post([&]() { emulator_exit_cb(exit_code, term_signal); }).IgnoreError();
+    });
+
+    RunLauncher(std::move(avd), std::move(reporter));
+    trigger.join();
+
+    EXPECT_EQ(final_crashes, kMetricsCrashesConfirmed);
+    EXPECT_FALSE(android::base::file::exists(qemu_open_file));
+    EXPECT_TRUE(android::base::file::exists(qemu_trk_file));
+}
+
 TEST_F(LauncherTest, StartupFailureShutsDownMetricsBeforeClosingSignalHandlers) {
     auto avd = CreateMockAvd();
     opts.port = "5562";
@@ -2510,7 +2581,9 @@ TEST_F(LauncherTest, AcquiresShutdownSnapshotLockOnGracefulQuickbootShutdown) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), nullptr, std::move(session_lock)), 0);
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+                          std::move(session_lock)),
+              0);
     trigger.join();
 
     // Released once RunLauncher finishes tearing down the session.
@@ -2558,7 +2631,9 @@ TEST_F(LauncherTest, DoesNotAcquireShutdownSnapshotLockWhenNoSnapshotSaveSet) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), nullptr, std::move(session_lock)), 0);
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+                          std::move(session_lock)),
+              0);
     trigger.join();
     EXPECT_FALSE(android::base::file::exists(snapshot_lock_dir));
 }
@@ -2941,7 +3016,8 @@ TEST_F(LauncherTest,
             &device_hub_launched);
 
     absl::StatusOr<int> status =
-            RunLauncherStatus(std::move(avd), /*reporter=*/nullptr, std::move(session_lock));
+            RunLauncherStatus(std::move(avd), /*reporter=*/nullptr,
+                              /*crash_system=*/nullptr, std::move(session_lock));
     trigger.join();
     log.StopCapturingLogs();
 
@@ -3343,6 +3419,111 @@ TEST_F(LauncherTest, LaunchQemuReadOnlyHandlesFreshWipedAndSnapshottedAvdStates)
         EXPECT_THAT(launch_cfg.args, testing::Not(testing::Contains("-savevm")));
     }
 }
+
+struct ExitClassificationCase {
+    const char* name;
+    int exit_code;
+    int term_signal;
+    bool has_minidump;
+    android::crashreport::ProcessType minidump_process_type =
+            android::crashreport::ProcessType::kQemu;
+    int64_t expected_crashes;
+};
+
+class LauncherExitClassificationTest : public LauncherTest,
+                                       public testing::WithParamInterface<ExitClassificationCase> {
+};
+
+TEST_P(LauncherExitClassificationTest, ClassifiesCrashVsNonCrashExitsCorrectly) {
+    const auto& tc = GetParam();
+    auto avd = CreateMockAvd();
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+    absl::Notification launched;
+    ExpectEmulatorLaunch(launched, emulator_exit_cb);
+
+    std::thread trigger = TriggerEmulatorScript(launched, [&]() {
+        event_loop
+                ->Post([&, code = tc.exit_code, sig = tc.term_signal]() {
+                    if (emulator_exit_cb) emulator_exit_cb(code, sig);
+                })
+                .IgnoreError();
+    });
+
+    const auto session_uuid = ::goldfish::metrics::Uuid::Generate();
+    const std::string session_id = session_uuid.ToString();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_uuid);
+    auto mock_writer = std::make_unique<MockMetricsWriter>();
+    int64_t final_crashes = -1;
+    EXPECT_CALL(*mock_writer, Write(_))
+            .WillRepeatedly([&](::goldfish::metrics::MetricsEvent event) {
+                if (event.as_event.emulator_details().has_crashes()) {
+                    final_crashes = event.as_event.emulator_details().crashes();
+                }
+            });
+    reporter->SetWriter(std::move(mock_writer));
+
+    testing::NiceMock<MockCrashSystem> crash_system;
+    absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo> reports;
+    if (tc.has_minidump) {
+        reports.emplace(session_id, android::crashreport::CrashReportInfo{
+                                        .uuid = "dump-1",
+                                        .process_type = tc.minidump_process_type,
+                                    });
+    }
+    ON_CALL(crash_system, GetReportsBySession()).WillByDefault(Return(reports));
+
+    RunLauncher(std::move(avd), std::move(reporter), &crash_system);
+    trigger.join();
+    EXPECT_EQ(final_crashes, tc.expected_crashes);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        AllExitClassifications, LauncherExitClassificationTest,
+        testing::Values(
+                ExitClassificationCase{
+                    .name = "CrashSignal",
+#ifdef _WIN32
+                    .exit_code = static_cast<int>(0xC0000005U),
+                    .term_signal = 0,
+#else
+                    .exit_code = 0,
+                    .term_signal = SIGSEGV,
+#endif
+                    .has_minidump = false,
+                    .expected_crashes = kMetricsCrashesConfirmed,
+                },
+                ExitClassificationCase{
+                    .name = "MinidumpBackedExit",
+                    .exit_code = 3,
+                    .term_signal = 0,
+                    .has_minidump = true,
+                    .minidump_process_type = android::crashreport::ProcessType::kQemu,
+                    .expected_crashes = kMetricsCrashesConfirmed,
+                },
+                ExitClassificationCase{
+                    .name = "CleanExitIgnoresNonFatalMinidump",
+                    .exit_code = 0,
+                    .term_signal = 0,
+                    .has_minidump = true,
+                    .minidump_process_type = android::crashreport::ProcessType::kQemu,
+                    .expected_crashes = kMetricsCrashesNone,
+                },
+                ExitClassificationCase{
+                    .name = "LauncherMinidumpIgnoredForQemuExit",
+                    .exit_code = 3,
+                    .term_signal = 0,
+                    .has_minidump = true,
+                    .minidump_process_type = android::crashreport::ProcessType::kLauncher,
+                    .expected_crashes = kMetricsCrashesNone,
+                },
+                ExitClassificationCase{
+                    .name = "RpcTerminateExit",
+                    .exit_code = android::base::kExitCodeTerminatedByRpc,
+                    .term_signal = 0,
+                    .has_minidump = false,
+                    .expected_crashes = kMetricsCrashesNone,
+                }),
+        [](const testing::TestParamInfo<ExitClassificationCase>& info) { return info.param.name; });
 
 }  // namespace
 }  // namespace android::goldfish

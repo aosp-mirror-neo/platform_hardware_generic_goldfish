@@ -37,12 +37,6 @@ cc_library(
     name = "feature_flags",
     srcs = ["feature_flags.cc"],
     hdrs = ["include/android/goldfish/feature_flags.h"],
-    implementation_deps = [
-        "//emulator/libs/cpu:version",
-        "//emulator/libs/file",
-        "@abseil-cpp//absl/base:no_destructor",
-        "@protobuf",
-    ],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
@@ -53,6 +47,12 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+    ],
+    implementation_deps = [
+        "//emulator/libs/cpu:version",
+        "//emulator/libs/file",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@protobuf",
     ],
 )
 
@@ -85,6 +85,11 @@ cc_library(
     name = "feature_pattern_downloader",
     srcs = ["feature_pattern_downloader.cc"],
     hdrs = ["feature_pattern_downloader.h"],
+    deps = [
+        "//emulator/libs/network:http_client",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+    ],
     implementation_deps = [
         ":feature_flags",
         "//emulator/launcher/protos:emulator_feature_patterns_cc_proto",
@@ -94,11 +99,6 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@protobuf",
-    ],
-    deps = [
-        "//emulator/libs/network:http_client",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -457,6 +457,28 @@ cc_test(
 )
 
 cc_library(
+    name = "exit_classifier",
+    srcs = ["exit_classifier.cc"],
+    hdrs = ["exit_classifier.h"],
+    deps = [
+        "//emulator/libs/process:terminate_self",
+        "@libuv",
+    ],
+)
+
+cc_test(
+    name = "exit_classifier_test",
+    size = "small",
+    srcs = ["exit_classifier_test.cc"],
+    deps = [
+        ":exit_classifier",
+        "//emulator/libs/process:terminate_self",
+        "//emulator/libs/test:googletest_main",
+        "@libuv",
+    ],
+)
+
+cc_library(
     name = "host_info",
     srcs = ["host_info.cc"],
     hdrs = ["host_info.h"],
@@ -601,6 +623,12 @@ cc_library(
     name = "launch_device_hub",
     srcs = ["launch_device_hub.cc"],
     hdrs = ["launch_device_hub.h"],
+    deps = [
+        ":output_buffer",
+        "//emulator/libs/async:launch_config",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
     implementation_deps = [
         "//emulator/libs/system",
         "@abseil-cpp//absl/base:log_severity",
@@ -609,12 +637,6 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
-    ],
-    deps = [
-        ":output_buffer",
-        "//emulator/libs/async:launch_config",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -641,11 +663,6 @@ cc_library(
     name = "launch_netsimd",
     srcs = ["launch_netsimd.cc"],
     hdrs = ["launch_netsimd.h"],
-    implementation_deps = [
-        "//emulator/libs/grpc_utils:absl_translate",
-        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
-        "@protobuf",
-    ],
     local_defines = select({
         "@platforms//os:windows": ["NOGDI"],
         "//conditions:default": [],
@@ -666,6 +683,11 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@grpc//:grpc++",
+    ],
+    implementation_deps = [
+        "//emulator/libs/grpc_utils:absl_translate",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@protobuf",
     ],
 )
 
@@ -981,6 +1003,7 @@ cc_library(
     deps = [
         ":avd_session_lock",
         ":constants",
+        ":exit_classifier",
         ":feature_flags",
         ":gpu_selection",
         ":host_info",
@@ -992,6 +1015,7 @@ cc_library(
         ":output_buffer",
         "//emulator/crashreport:crash_annotations",
         "//emulator/crashreport:crash_reporter",
+        "//emulator/crashreport:crash_system",
         "//emulator/launcher/cmdline",
         "//emulator/launcher/launch_qemu",
         "//emulator/libs/async:libuv_event_loop",
@@ -1028,12 +1052,14 @@ cc_test(
     deps = [
         ":avd_session_lock",
         ":constants",
+        ":exit_classifier",
         ":feature_flags",
         ":gpu_selection",
         ":launcher_lib",
         ":mock_avd",
         "//emulator/crashreport:crash_annotations",
         "//emulator/crashreport:crash_reporter",
+        "//emulator/crashreport:crash_system",
         "//emulator/launcher/cmdline",
         "//emulator/launcher/launch_qemu",
         "//emulator/launcher/launch_qemu:cpu_device",
@@ -1044,6 +1070,7 @@ cc_test(
         "//emulator/libs/fsimage:qcow2",
         "//emulator/libs/host-common",
         "//emulator/libs/metrics:studio_file_metrics_writer",
+        "//emulator/libs/process:terminate_self",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/storage",
         "//emulator/libs/system",
@@ -1051,6 +1078,8 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
@@ -1373,6 +1402,8 @@ clang_tidy_test(
     targets = [
         ":avd",
         ":avd_session_lock",
+        ":exit_classifier",
+        ":exit_classifier_test",
         ":feature_flags",
         ":feature_pattern_downloader",
         ":gpu_info",

@@ -41,6 +41,7 @@
 #include "android/cmdline_option.h"
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
+#include "android/crashreport/crash_system.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/goldfish/avd.h"
@@ -48,6 +49,7 @@
 #include "android/goldfish/input_paths.h"
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
+#include "exit_classifier.h"
 #include "goldfish/async/async_socket_server.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_process_launcher.h"
@@ -331,6 +333,7 @@ class Launcher {
             startup_status_ = std::move(status);
         }
         if (auto* p = emulator_process_.get()) {
+            SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
             initiate_emulator_shutdown(*p, SIGTERM);
         } else {
             shutdown();
@@ -351,12 +354,12 @@ class Launcher {
         if (auto s = send_emulator_grpc_shutdown(ports_.serial_number,
                                                  config_.user_paths.discovery_directory);
             !s.ok()) {
+            const int child_sig = NormalizeKillSignalForChild(fallback_signal);
             LOG(WARNING) << "Graceful gRPC shutdown failed; falling back to forceful kill with "
                             "signal: "
-                         << fallback_signal << " - " << s;
-            // Note that: on Windows, this does not send a signal but instead calls
-            // TerminateProcess().
-            emulator_proc.Kill(fallback_signal);
+                         << child_sig << " (from " << fallback_signal << ") - " << s;
+            // Note that on Windows this terminates the child via TerminateProcess().
+            emulator_proc.Kill(child_sig);
         }
         qemu_shutdown_timeout_ = config_.event_loop.ScheduleDelayed(
                 [this] {
@@ -683,6 +686,26 @@ class Launcher {
         });
     }
 
+    void finalize_qemu_spool_files() const {
+        if (config_.metrics_writer_config.type == ::goldfish::metrics::MetricsWriterType::kStudio &&
+            qemu_pid_ > 0 && !config_.metrics_writer_config.studio_spool_dir.empty() &&
+            config_.metrics_reporter) {
+            ::goldfish::metrics::StudioFileMetricsWriter::FinalizeProcessFiles(
+                    config_.metrics_writer_config.studio_spool_dir,
+                    config_.metrics_reporter->session_id(), static_cast<uint32_t>(qemu_pid_));
+        }
+    }
+
+    bool has_qemu_minidump() const {
+        if (!config_.metrics_reporter || config_.crash_system == nullptr) {
+            return false;
+        }
+        const auto reports = config_.crash_system->GetReportsBySession();
+        const auto it = reports.find(config_.metrics_reporter->session_id());
+        return it != reports.end() &&
+               it->second.process_type != android::crashreport::ProcessType::kLauncher;
+    }
+
     void emulator_exit(int64_t exit_status, int term_signal) {
         LOG(INFO) << "emulator exited with status " << exit_status << ", signal " << term_signal;
         qemu_shutdown_requested_ = false;
@@ -691,33 +714,22 @@ class Launcher {
         emulator_exit_status_ = static_cast<int>(exit_status);
         emulator_process_.reset();
 
-        // Send a final ping with the crash status and finalize QEMU's .open
-        // spool files on clean exit.
-        // NOTE(b/476380758): Temporarily gate FinalizeProcessFiles on clean
-        // QEMU exits here so crashed QEMU .open spool files stay on disk for
-        // next-launch crash recovery until live crash classification lands in a
-        // follow-up CL in this stack.
-        if (exit_status == 0 && term_signal == 0 && config_.metrics_reporter) {
-            if (config_.metrics_writer_config.type ==
-                        ::goldfish::metrics::MetricsWriterType::kStudio &&
-                qemu_pid_ > 0 && !config_.metrics_writer_config.studio_spool_dir.empty()) {
-                ::goldfish::metrics::StudioFileMetricsWriter::FinalizeProcessFiles(
-                        config_.metrics_writer_config.studio_spool_dir,
-                        config_.metrics_reporter->session_id(), static_cast<uint32_t>(qemu_pid_));
-            }
-            config_.metrics_reporter->Report([](android_studio::AndroidStudioEvent& event) {
-                event.mutable_emulator_details()->set_crashes(kMetricsCrashesNone);
+        finalize_qemu_spool_files();
+
+        const bool confirmed_crash = IsConfirmedCrashExit({
+            .exit_status = exit_status,
+            .term_signal = term_signal,
+            .has_minidump =
+                    ShouldCheckMinidumpForExit(exit_status, term_signal) && has_qemu_minidump(),
+        });
+        const int64_t crashes = confirmed_crash ? kMetricsCrashesConfirmed : kMetricsCrashesNone;
+        LOG(INFO) << "Emulator exit crashes=" << crashes;
+
+        if (config_.metrics_reporter) {
+            config_.metrics_reporter->Report([crashes](android_studio::AndroidStudioEvent& event) {
+                event.mutable_emulator_details()->set_crashes(crashes);
             });
         }
-        // TODO(b/476380758): Temporarily disable reporting crashes = 2 (kMetricsCrashesUncleanExit)
-        // on unclean QEMU exit to stop misleading crash counts on dashboards (which sum `crashes`
-        // and conflate real crashes with kills/error exits). Follow up with accurate crash
-        // reporting.
-        // else {
-        //     config_.metrics_reporter->Report([](android_studio::AndroidStudioEvent& event) {
-        //         event.mutable_emulator_details()->set_crashes(kMetricsCrashesUncleanExit);
-        //     });
-        // }
 
         shutdown();
     }
