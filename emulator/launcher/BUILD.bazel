@@ -660,16 +660,15 @@ cc_library(
     hdrs = ["launch_device_hub.h"],
     implementation_deps = [
         "//emulator/libs/system",
+        "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
-    ] + select({
-        "@platforms//os:windows": ["//emulator/libs/parsing:utf16"],
-        "//conditions:default": [],
-    }),
+    ],
     deps = [
+        ":output_buffer",
         "//emulator/libs/async:launch_config",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -682,6 +681,7 @@ cc_test(
     srcs = ["launch_device_hub_test.cc"],
     deps = [
         ":launch_device_hub",
+        ":output_buffer",
         "//emulator/libs/async:launch_config",
         "//emulator/libs/system",
         "//emulator/libs/system:test-headers",
@@ -691,10 +691,7 @@ cc_test(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
-    ] + select({
-        "@platforms//os:windows": ["//emulator/libs/parsing:utf16"],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 cc_library(
@@ -1049,6 +1046,7 @@ cc_library(
         ":launch_netsimd",
         ":launcher_crash_annotations",
         ":logging",
+        ":output_buffer",
         "//emulator/crashreport:crash_annotations",
         "//emulator/crashreport:crash_reporter",
         "//emulator/launcher/launch_qemu",

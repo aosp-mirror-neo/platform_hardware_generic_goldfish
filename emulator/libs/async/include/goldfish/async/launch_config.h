@@ -15,7 +15,9 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -37,7 +39,7 @@ struct LaunchConfig {
     // case-insensitively on Windows).
     bool inherit_environment = false;
 
-    bool daemon;
+    bool daemon = false;
 
     // If true, the child process is placed in a new process group.
     // This provides signal isolation, preventing terminal-generated signals (like SIGINT from
@@ -47,17 +49,30 @@ struct LaunchConfig {
     bool new_process_group = false;
 
     // Note that kInherit doesn't work on Windows with new_process_group=true.
-    // kPipe defaults to std::cout and std::cerr.
+    // kPipe defaults to std::cout and std::cerr unless pipe_*_path or
+    // pipe_*_callback is set.
     enum class StdioMode {
         kNone,     // stdio redirected to /dev/null.
         kInherit,  // Inherit stdio from the parent.
-        kPipe,     // Pipe stdout+stderr back to the parent and write to ostream.
+        kPipe,     // Pipe stdout+stderr back to the parent and write to ostream / callback.
     };
     StdioMode stdio_mode = StdioMode::kNone;
 
     bool redirect_stderr_to_stdout = false;
     std::filesystem::path pipe_stdout_path;
     std::filesystem::path pipe_stderr_path;
+
+    using OutputCallback = std::function<void(std::string_view)>;
+
+    // Optional callbacks invoked on the event loop thread with raw output
+    // chunks (not line-aligned) when stdio_mode == StdioMode::kPipe and the
+    // corresponding pipe_*_path is empty. When redirect_stderr_to_stdout is
+    // true and pipe_stderr_callback is unset, stderr is also routed to
+    // pipe_stdout_callback.
+    // Guaranteed not to be invoked once ExitCallback begins or after the
+    // returned ManagedProcess is destroyed.
+    OutputCallback pipe_stdout_callback;
+    OutputCallback pipe_stderr_callback;
 };
 
 }  // namespace goldfish::async

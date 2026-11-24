@@ -318,10 +318,13 @@ cc_library(
         ":uv_to_absl",
         "//emulator/libs/system:fd_util",
         "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
         "@libuv",
     ] + select({
         "@platforms//os:windows": ["@abseil-cpp//absl/container:flat_hash_set"],

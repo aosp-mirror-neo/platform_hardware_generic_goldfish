@@ -14,6 +14,9 @@
 
 #include "launch_device_hub.h"
 
+#ifdef _WIN32
+#include <algorithm>
+#endif
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -22,26 +25,24 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#ifdef _WIN32
 #include "absl/strings/ascii.h"
-#endif
 #include "absl/strings/str_cat.h"
 #ifdef _WIN32
 #include "absl/strings/str_format.h"
 #endif
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
+#include "absl/strings/strip.h"
 
 #include "android/base/system.h"
 #include "goldfish/async/launch_config.h"
-#ifdef _WIN32
-#include "goldfish/parsing/utf16.h"
-#endif
+#include "output_buffer.h"
 
 namespace goldfish::launcher::device_hub {
 namespace {
@@ -63,35 +64,24 @@ constexpr char kPathListSeparator = ';';
 constexpr char kPathListSeparator = ':';
 #endif
 
-std::string PathToUtf8(const std::filesystem::path& path) {
+// Normalize search-path entries directly as UTF-8 strings rather than via
+// `std::filesystem::path(std::string_view)`: MSVC STL's narrow path constructor
+// passes `MB_ERR_INVALID_CHARS` and aborts under `/EHs-` if a caller's `PATH`
+// contains malformed non-UTF-8 bytes.
+std::string NormalizePathKey(std::string_view path) {
+    std::string key(path);
 #ifdef _WIN32
-    return ::goldfish::parsing::Utf16ToUtf8(path.u16string());
-#else
-    return path.native();
-#endif
-}
-
-std::filesystem::path Utf8ToPath(std::string_view utf8) {
-#ifdef _WIN32
-    // Avoid std::filesystem::path(std::u8string_view), which throws under
-    // MSVC STL on invalid UTF-8 and terminates when /EHs- is enabled.
-    return std::filesystem::path(::goldfish::parsing::Utf8ToUtf16(utf8));
-#else
-    return std::filesystem::path(utf8);
-#endif
-}
-
-std::string NormalizePathKey(const std::filesystem::path& path) {
-    std::filesystem::path normalized = path.lexically_normal();
-    if (normalized.filename().empty() && normalized.has_relative_path()) {
-        normalized = normalized.parent_path();
+    std::replace(key.begin(), key.end(), '/', '\\');
+    while (key.size() > 1 && key.back() == '\\' && !(key.size() == 3 && key[1] == ':')) {
+        key.pop_back();
     }
-    std::string utf8 = PathToUtf8(normalized);
-#ifdef _WIN32
-    return absl::AsciiStrToLower(utf8);
+    absl::AsciiStrToLower(&key);
 #else
-    return utf8;
+    while (key.size() > 1 && key.back() == '/') {
+        key.pop_back();
+    }
 #endif
+    return key;
 }
 
 std::optional<std::string> FilterLibrarySearchPath(
@@ -104,7 +94,7 @@ std::optional<std::string> FilterLibrarySearchPath(
     excluded_keys.reserve(excluded_dirs.size());
     for (const std::filesystem::path& dir : excluded_dirs) {
         if (!dir.empty()) {
-            excluded_keys.insert(NormalizePathKey(dir));
+            excluded_keys.insert(NormalizePathKey(dir.lexically_normal().string()));
         }
     }
     if (excluded_keys.empty()) {
@@ -121,7 +111,7 @@ std::optional<std::string> FilterLibrarySearchPath(
             unquoted = unquoted.substr(1, unquoted.size() - 2);
         }
 #endif
-        if (excluded_keys.contains(NormalizePathKey(Utf8ToPath(unquoted)))) {
+        if (excluded_keys.contains(NormalizePathKey(unquoted))) {
             removed_any = true;
             continue;
         }
@@ -148,6 +138,32 @@ std::string FormatExitStatus(int64_t exit_status) {
     return absl::StrCat(exit_status);
 }
 
+std::string FormatUnexpectedTermination(int64_t exit_status, int term_signal) {
+    const std::string formatted_status = FormatExitStatus(exit_status);
+    if (term_signal != 0) {
+        return absl::StrCat("terminated unexpectedly with signal ", term_signal, " (exit status ",
+                            formatted_status, ")");
+    }
+    return absl::StrCat("exited unexpectedly with status ", formatted_status);
+}
+
+void LogDeviceHubFailure(absl::LogSeverity severity, std::string_view failure_msg,
+                         const android::goldfish::OutputBuffer::Contents& output) {
+    const std::string_view trimmed = absl::StripTrailingAsciiWhitespace(output.text);
+    if (trimmed.empty()) {
+        LOG(LEVEL(severity)) << failure_msg;
+        return;
+    }
+
+    LOG(LEVEL(severity)) << failure_msg << " Android Device Hub output:";
+    if (output.truncated) {
+        LOG(LEVEL(severity)) << "[android-device-hub] ... (earlier output truncated) ...";
+    }
+    for (std::string_view line : absl::StrSplit(trimmed, '\n')) {
+        LOG(LEVEL(severity)) << "[android-device-hub] " << absl::StripSuffix(line, "\r");
+    }
+}
+
 absl::Status ValidateLaunchInputs(const LaunchOptions& options) {
     if (options.device_hub_binary.empty()) {
         return absl::InvalidArgumentError(
@@ -164,13 +180,21 @@ absl::Status ValidateLaunchInputs(const LaunchOptions& options) {
     return absl::OkStatus();
 }
 
-::goldfish::async::LaunchConfig BuildLaunchConfig(const LaunchOptions& options,
-                                                  std::vector<std::string> args) {
+absl::StatusOr<::goldfish::async::LaunchConfig> BuildLaunchConfig(const LaunchOptions& options,
+                                                                  std::string_view description,
+                                                                  std::vector<std::string> args) {
+    if (absl::Status status = ValidateLaunchInputs(options); !status.ok()) {
+        return status;
+    }
+
+    LOG(INFO) << "Launching " << description << ": " << options.device_hub_binary.string() << " "
+              << absl::StrJoin(args, " ");
+
     absl::flat_hash_map<std::string, std::string> env = {
         {std::string(kEnvExtendedControls), std::string(kEnabledValue)},
     };
     if (!options.discovery_directory.empty()) {
-        env.emplace(std::string(kEnvDiscoveryDir), PathToUtf8(options.discovery_directory));
+        env.emplace(std::string(kEnvDiscoveryDir), options.discovery_directory.string());
     }
     if (!options.excluded_library_dirs.empty()) {
         const char* lib_search_var = android::base::System::k_library_search_list_env_var_name;
@@ -182,15 +206,26 @@ absl::Status ValidateLaunchInputs(const LaunchOptions& options) {
             env.emplace(lib_search_var, *std::move(filtered));
         }
     }
+
+    using StdioMode = ::goldfish::async::LaunchConfig::StdioMode;
+    StdioMode stdio_mode = StdioMode::kNone;
+    ::goldfish::async::LaunchConfig::OutputCallback pipe_stdout_callback;
+    if (options.verbose) {
+        stdio_mode = StdioMode::kInherit;
+    } else if (options.output_callback != nullptr) {
+        stdio_mode = StdioMode::kPipe;
+        pipe_stdout_callback = options.output_callback;
+    }
+
     return ::goldfish::async::LaunchConfig{
         .exe_path = options.device_hub_binary,
         .args = std::move(args),
         .environment = std::move(env),
         .inherit_environment = true,
         .new_process_group = true,
-        .stdio_mode = options.verbose ? ::goldfish::async::LaunchConfig::StdioMode::kInherit
-                                      : ::goldfish::async::LaunchConfig::StdioMode::kNone,
+        .stdio_mode = stdio_mode,
         .redirect_stderr_to_stdout = true,
+        .pipe_stdout_callback = std::move(pipe_stdout_callback),
     };
 }
 
@@ -198,42 +233,31 @@ absl::Status ValidateLaunchInputs(const LaunchOptions& options) {
 
 absl::StatusOr<::goldfish::async::LaunchConfig> BuildWindowedLaunchConfig(
         const LaunchOptions& options) {
-    if (absl::Status status = ValidateLaunchInputs(options); !status.ok()) {
-        return status;
-    }
-
-    std::vector<std::string> args = {
-        std::string(kFlagEmulator),          std::string(kFlagProtocol),
-        std::string(kDefaultProtocolV1),     std::string(kFlagEmulatorSerialPort),
-        absl::StrCat(options.serial_number),
-    };
-
-    LOG(INFO) << "Launching Android Device Hub: " << PathToUtf8(options.device_hub_binary) << " "
-              << absl::StrJoin(args, " ");
-    return BuildLaunchConfig(options, std::move(args));
+    return BuildLaunchConfig(options, "Android Device Hub",
+                             {
+                                 std::string(kFlagEmulator),
+                                 std::string(kFlagProtocol),
+                                 std::string(kDefaultProtocolV1),
+                                 std::string(kFlagEmulatorSerialPort),
+                                 absl::StrCat(options.serial_number),
+                             });
 }
 
 absl::StatusOr<::goldfish::async::LaunchConfig> BuildEmbeddedLaunchConfig(
         const LaunchOptions& options) {
-    if (absl::Status status = ValidateLaunchInputs(options); !status.ok()) {
-        return status;
-    }
-
-    std::vector<std::string> args = {
-        std::string(kFlagEmulatorSerialPort),
-        absl::StrCat(options.serial_number),
-        std::string(kFlagConfig),
-        std::string(kConfigAndroidStudioEmbedded),
-        std::string(kFlagProtocol),
-        std::string(kDefaultProtocolV1),
-    };
-
-    LOG(INFO) << "Launching embedded Android Device Hub helper: "
-              << PathToUtf8(options.device_hub_binary) << " " << absl::StrJoin(args, " ");
-    return BuildLaunchConfig(options, std::move(args));
+    return BuildLaunchConfig(options, "embedded Android Device Hub helper",
+                             {
+                                 std::string(kFlagEmulatorSerialPort),
+                                 absl::StrCat(options.serial_number),
+                                 std::string(kFlagConfig),
+                                 std::string(kConfigAndroidStudioEmbedded),
+                                 std::string(kFlagProtocol),
+                                 std::string(kDefaultProtocolV1),
+                             });
 }
 
-ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress) {
+ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress,
+                                 const android::goldfish::OutputBuffer::Contents& output) {
     if (shutdown_in_progress) {
         VLOG(1) << "Android Device Hub exited during shutdown (status " << exit_status
                 << ", signal " << term_signal << ")";
@@ -247,24 +271,17 @@ ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shut
                 .status = absl::OkStatus()};
     }
 
-    const std::string formatted_status = FormatExitStatus(exit_status);
-    const std::string failure_msg =
-            term_signal != 0
-                    ? absl::StrCat("Android Device Hub UI process terminated unexpectedly with "
-                                   "signal ",
-                                   term_signal, " (exit status ", formatted_status,
-                                   "). Re-run with '-verbose' to inspect startup logs, or pass "
-                                   "'-no-window' to run headless.")
-                    : absl::StrCat("Android Device Hub UI process exited unexpectedly with status ",
-                                   formatted_status,
-                                   ". Re-run with '-verbose' to inspect startup logs, or pass "
-                                   "'-no-window' to run headless.");
-    LOG(ERROR) << failure_msg;
+    const std::string failure_msg = absl::StrCat(
+            "Android Device Hub UI process ", FormatUnexpectedTermination(exit_status, term_signal),
+            ". Re-run with '-verbose' to inspect startup logs, or pass '-no-window' to run "
+            "headless.");
+    LogDeviceHubFailure(absl::LogSeverity::kError, failure_msg, output);
     return {.disposition = ExitDisposition::kUnexpectedFailure,
             .status = absl::InternalError(failure_msg)};
 }
 
-void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress) {
+void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress,
+                     const android::goldfish::OutputBuffer::Contents& output) {
     if (shutdown_in_progress) {
         VLOG(1) << "Embedded Android Device Hub helper exited during shutdown (status "
                 << exit_status << ", signal " << term_signal << ")";
@@ -276,19 +293,12 @@ void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_prog
         return;
     }
 
-    const std::string formatted_status = FormatExitStatus(exit_status);
-    if (term_signal != 0) {
-        LOG(WARNING) << "Embedded Android Device Hub helper terminated unexpectedly with signal "
-                     << term_signal << " (exit status " << formatted_status
-                     << "); emulator continues running, and Extended Controls will remain "
-                        "unavailable until the helper restarts. Re-run with '-verbose' to inspect "
-                        "startup logs.";
-        return;
-    }
-    LOG(WARNING) << "Embedded Android Device Hub helper exited unexpectedly with status "
-                 << formatted_status
-                 << "; emulator continues running, and Extended Controls will remain unavailable "
-                    "until the helper restarts. Re-run with '-verbose' to inspect startup logs.";
+    const std::string failure_msg = absl::StrCat(
+            "Embedded Android Device Hub helper ",
+            FormatUnexpectedTermination(exit_status, term_signal),
+            "; emulator continues running, and Extended Controls will remain unavailable until "
+            "the helper restarts. Re-run with '-verbose' to inspect startup logs.");
+    LogDeviceHubFailure(absl::LogSeverity::kWarning, failure_msg, output);
 }
 
 }  // namespace goldfish::launcher::device_hub
