@@ -248,7 +248,10 @@ cc_library(
         "//emulator/libs/status_macros",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -259,6 +262,7 @@ cc_test(
     deps = [
         ":avd",
         ":avd_session_lock",
+        "//emulator/libs/file",
         "//emulator/libs/file:file_lock",
         "//emulator/libs/fsimage:qcow2",
         "//emulator/libs/host-common",
@@ -268,6 +272,7 @@ cc_test(
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -412,7 +417,10 @@ cc_library(
     hdrs = ["include/android/goldfish/mock_avd.h"],
     includes = ["include/android/goldfish"],
     visibility = ["//visibility:public"],
-    deps = [":avd"],
+    deps = [
+        ":avd",
+        "@abseil-cpp//absl/time",
+    ],
 )
 
 cc_library(
@@ -525,6 +533,7 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
         "@studio_stats//:studio_stats_cc_proto",
         "@vulkan-headers//:vulkan_headers",
     ],
@@ -586,8 +595,11 @@ cc_test(
         ":gpu_selection",
         ":host_info",
         ":mock_avd",
+        "//emulator/libs/file",
+        "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/time",
         "@studio_stats//:studio_stats_cc_proto",
     ],
 )

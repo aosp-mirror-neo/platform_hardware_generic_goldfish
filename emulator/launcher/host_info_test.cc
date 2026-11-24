@@ -21,13 +21,19 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <string>
 #include <vector>
+
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/goldfish/mock_avd.h"
+#include "android/status/status_matcher_macros.h"
 #include "emulator/launcher/gpu_info.h"
 #include "emulator/launcher/gpu_selection.h"
+#include "goldfish/file/file.h"
 #include "studio_stats.pb.h"
 
 using android::base::TestSystem;
@@ -170,6 +176,7 @@ class HostInfoVulkanTest : public ::testing::Test {
                 .WillRepeatedly(Return("google/generic_system_google/generic:17/CE2A.260420.008/"
                                        "15505217:userdebug/dev-keys"));
         EXPECT_CALL(avd_, BuildTimestamp()).WillRepeatedly(Return(1779905333));
+        EXPECT_CALL(avd_, CreationTime()).WillRepeatedly(Return(std::nullopt));
         EXPECT_CALL(avd_, DisplayName()).WillRepeatedly(Return("PIXEL_8"));
         EXPECT_CALL(avd_, GetSystemImagePaths()).WillRepeatedly(ReturnRef(sys_image_paths_));
         EXPECT_CALL(avd_, Hw()).WillRepeatedly(ReturnRef(hw_config_));
@@ -494,6 +501,94 @@ TEST_F(HostInfoVulkanTest, SetsRunningGeneralSessionPhaseOnHostEvent) {
     FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
     EXPECT_EQ(event.emulator_details().session_phase(),
               android_studio::EmulatorDetails::RUNNING_GENERAL);
+}
+
+TEST_F(HostInfoVulkanTest, PopulatesAvdCreationTimestamp) {
+    {
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+        EXPECT_FALSE(event.emulator_details().avd_info().has_creation_timestamp());
+    }
+
+    for (const absl::Time non_positive : {absl::UnixEpoch(), absl::FromUnixSeconds(-1)}) {
+        EXPECT_CALL(avd_, CreationTime()).WillRepeatedly(Return(non_positive));
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+        EXPECT_FALSE(event.emulator_details().avd_info().has_creation_timestamp());
+    }
+
+    constexpr int64_t kExpectedCreationTimestamp = 1763643429;
+    EXPECT_CALL(avd_, CreationTime())
+            .WillRepeatedly(Return(absl::FromUnixSeconds(kExpectedCreationTimestamp)));
+    android_studio::AndroidStudioEvent event;
+    FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+    ASSERT_TRUE(event.emulator_details().avd_info().has_creation_timestamp());
+    EXPECT_EQ(event.emulator_details().avd_info().creation_timestamp(), kExpectedCreationTimestamp);
+}
+
+TEST_F(HostInfoVulkanTest, PopulatesAvdFileMetricsWithNonAsciiPaths) {
+    const fs::path unicode_dir = test_sys_.GetTempRoot()->Path() / "测试_🚀_é";
+    ASSERT_OK(android::base::file::mkdir_recursive(unicode_dir, 0755));
+
+    auto write_sized_file = [](const fs::path& path, size_t bytes) {
+        std::ofstream os(path, std::ios::binary | std::ios::trunc);
+        os << std::string(bytes, 'x');
+        ASSERT_TRUE(os.good()) << path;
+    };
+
+    const int64_t before_sec = absl::ToUnixSeconds(absl::Now());
+    const fs::path kernel_file = unicode_dir / "kernel-ranchu";
+    const fs::path ramdisk_file = unicode_dir / "ramdisk.img";
+    const fs::path system_file = unicode_dir / "system.img";
+    write_sized_file(kernel_file, 123);
+    write_sized_file(ramdisk_file, 456);
+    write_sized_file(system_file, 789);
+    const int64_t after_sec = absl::ToUnixSeconds(absl::Now());
+
+    // Empty paths omit size and creation_timestamp cleanly.
+    {
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+        const auto& files = event.emulator_details().avd_info().files();
+        ASSERT_EQ(files.size(), 3);
+        for (const auto& f : files) {
+            EXPECT_FALSE(f.has_size());
+            EXPECT_FALSE(f.has_creation_timestamp());
+            EXPECT_EQ(f.location(), android_studio::EmulatorAvdFile::STANDARD);
+        }
+    }
+
+    auto verify_file_entry = [&](const android_studio::EmulatorAvdFile& entry,
+                                 android_studio::EmulatorAvdFile::EmulatorAvdFileKind expected_kind,
+                                 const fs::path& path, int64_t expected_size) {
+        EXPECT_EQ(entry.kind(), expected_kind);
+        ASSERT_TRUE(entry.has_size());
+        EXPECT_EQ(entry.size(), expected_size);
+        const auto ctime = android::base::file::creation_time(path);
+#if defined(_WIN32) || defined(__APPLE__)
+        ASSERT_OK(ctime);
+#endif
+        if (ctime.ok()) {
+            ASSERT_TRUE(entry.has_creation_timestamp());
+            EXPECT_EQ(entry.creation_timestamp(), absl::ToUnixSeconds(*ctime));
+            EXPECT_GE(entry.creation_timestamp(), before_sec - 5);
+            EXPECT_LE(entry.creation_timestamp(), after_sec + 5);
+        } else {
+            EXPECT_FALSE(entry.has_creation_timestamp());
+        }
+    };
+
+    sys_image_paths_.kernel_image = kernel_file;
+    sys_image_paths_.ramdisk_image = ramdisk_file;
+    sys_image_paths_.system_image = system_file;
+
+    android_studio::AndroidStudioEvent event;
+    FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, GpuSelection{});
+    const auto& files = event.emulator_details().avd_info().files();
+    ASSERT_EQ(files.size(), 3);
+    verify_file_entry(files[0], android_studio::EmulatorAvdFile::KERNEL, kernel_file, 123);
+    verify_file_entry(files[1], android_studio::EmulatorAvdFile::RAMDISK, ramdisk_file, 456);
+    verify_file_entry(files[2], android_studio::EmulatorAvdFile::SYSTEM, system_file, 789);
 }
 
 }  // namespace android::goldfish

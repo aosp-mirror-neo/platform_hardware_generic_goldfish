@@ -17,10 +17,12 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
 
 #include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
@@ -135,6 +137,12 @@ class Avd {
      * to an ephemeral shallow-copy session directory.
      */
     virtual fs::path GetContentPath() const = 0;
+
+    /**
+     * @brief Returns when the AVD was created, or `std::nullopt` when
+     * unavailable or when launched directly from an Android platform build.
+     */
+    virtual std::optional<absl::Time> CreationTime() const = 0;
 
     /**
      * @brief Performs post-lock writable preparation on the AVD content
@@ -294,10 +302,6 @@ class Avd {
   private:
     static absl::StatusOr<std::unique_ptr<Avd>> FromName(const Options& options);
     static absl::StatusOr<std::unique_ptr<Avd>> FromAndroidBuild(const Options& options);
-    static absl::StatusOr<std::unique_ptr<Avd>> FromSysDirs(
-            const AndroidOptions& opts, const android::goldfish::UserPaths& user_paths,
-            const std::string& name, IniFile config_ini, fs::path content_path,
-            SystemImagePaths system_image_paths);
 };
 
 }  // namespace android::goldfish

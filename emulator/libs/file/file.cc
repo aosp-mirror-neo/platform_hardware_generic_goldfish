@@ -14,6 +14,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 
 #include "absl/algorithm/container.h"
@@ -163,18 +167,90 @@ absl::StatusOr<StorageCapacity> free_space(const fs::path& path) noexcept {
             absl::StrCat("Failed to get free space of: ", path.string(), " - ", ec.message()));
 }
 
+#ifdef _WIN32
+// Seconds between the Win32 FILETIME epoch (1601-01-01T00:00:00Z) and Unix epoch.
+constexpr int64_t kWindowsToUnixEpochSeconds = 11'644'473'600LL;
+#endif
+
 absl::StatusOr<absl::Time> last_write_time(const fs::path& path) noexcept {
     std::error_code ec;
-    if (std::filesystem::file_time_type ftime = std::filesystem::last_write_time(path, ec); !ec) {
-        // TODO (whollins): use c++20 clock_cast when our version of clang supports it:
-        // auto system_time = std::chrono::clock_cast<std::chrono::system_clock>(ftime);
-        auto system_time = std::chrono::system_clock::time_point(
+    if (fs::file_time_type ftime = fs::last_write_time(path, ec); !ec) {
+#ifdef _WIN32
+        // MSVC STL provides `file_clock::to_utc` rather than `to_sys` (and
+        // `clock_cast` loads `icu.dll` via `utc_clock::to_sys`), whereas Apple
+        // libc++ lacks `std::chrono::clock_cast`.
+        const auto sys_time = std::chrono::system_clock::time_point(
                 std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                        ftime.time_since_epoch()));
-        return absl::FromChrono(system_time);
+                        ftime.time_since_epoch() -
+                        std::chrono::seconds(kWindowsToUnixEpochSeconds)));
+#else
+        const auto sys_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                std::chrono::file_clock::to_sys(ftime));
+#endif
+        return absl::FromChrono(sys_time);
     }
     return absl::InternalError(
-            absl::StrCat("Failed to get last_wire_time of: ", path.string(), " - ", ec.message()));
+            absl::StrCat("Failed to get last_write_time of: ", path.string(), " - ", ec.message()));
+}
+
+absl::StatusOr<absl::Time> creation_time(const fs::path& path) noexcept {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return absl::NotFoundError(absl::StrCat("Path does not exist: ", path.string()));
+        }
+        return absl::InternalError(absl::StrCat("Failed to get creation_time of: ", path.string(),
+                                                " (Win32 error ", err, ")"));
+    }
+    constexpr uint64_t kTicks100nsPerSecond = 10'000'000ULL;
+    constexpr uint64_t kWindowsToUnixEpochTicks100ns =
+            static_cast<uint64_t>(kWindowsToUnixEpochSeconds) * kTicks100nsPerSecond;
+    const uint64_t ticks_100ns =
+            (static_cast<uint64_t>(attr.ftCreationTime.dwHighDateTime) << 32U) |
+            static_cast<uint64_t>(attr.ftCreationTime.dwLowDateTime);
+    if (ticks_100ns > kWindowsToUnixEpochTicks100ns) {
+        const uint64_t unix_ticks = ticks_100ns - kWindowsToUnixEpochTicks100ns;
+        return absl::FromUnixSeconds(static_cast<int64_t>(unix_ticks / kTicks100nsPerSecond)) +
+               absl::Nanoseconds(
+                       static_cast<int64_t>((unix_ticks % kTicks100nsPerSecond) * 100ULL));
+    }
+#elif defined(__APPLE__)
+    struct stat st{};
+    if (HANDLE_EINTR(::stat(path.c_str(), &st)) != 0) {
+        const int err = errno;
+        return absl::ErrnoToStatus(err,
+                                   absl::StrCat("Failed to get creation_time of: ", path.string()));
+    }
+    if (st.st_birthtimespec.tv_sec > 0) {
+        return absl::TimeFromTimespec(st.st_birthtimespec);
+    }
+#elif defined(__linux__)
+#if defined(STATX_BTIME)
+    struct statx stx{};
+    if (HANDLE_EINTR(::statx(AT_FDCWD, path.c_str(), AT_STATX_SYNC_AS_STAT, STATX_BTIME, &stx)) ==
+        0) {
+        if ((stx.stx_mask & STATX_BTIME) != 0 && stx.stx_btime.tv_sec > 0) {
+            return absl::FromUnixSeconds(stx.stx_btime.tv_sec) +
+                   absl::Nanoseconds(stx.stx_btime.tv_nsec);
+        }
+        return absl::UnimplementedError(
+                absl::StrCat("Creation time unavailable for: ", path.string()));
+    }
+    if (const int err = errno; err != ENOSYS) {
+        return absl::ErrnoToStatus(err,
+                                   absl::StrCat("Failed to get creation_time of: ", path.string()));
+    }
+#endif
+    struct stat st{};
+    if (HANDLE_EINTR(::stat(path.c_str(), &st)) != 0) {
+        const int err = errno;
+        return absl::ErrnoToStatus(err,
+                                   absl::StrCat("Failed to get creation_time of: ", path.string()));
+    }
+#endif
+    return absl::UnimplementedError(absl::StrCat("Creation time unavailable for: ", path.string()));
 }
 
 namespace {

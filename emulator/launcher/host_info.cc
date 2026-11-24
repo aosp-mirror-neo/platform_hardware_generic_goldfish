@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -12,6 +13,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/time.h"
 
 #include "android/base/system.h"
 #include "android/cpu/cpu_accelerator.h"
@@ -166,10 +168,16 @@ android_studio::EmulatorAvdInfo::EmulatorAvdProperty ToClearcutLogAvdProperty(De
 
 void FillAvdFileInfo(android_studio::EmulatorAvdFile& avd_file,
                      android_studio::EmulatorAvdFile::EmulatorAvdFileKind kind,
-                     const fs::path& /*path*/, bool is_custom) {
+                     const fs::path& path, bool is_custom) {
     avd_file.set_kind(kind);
-    // TODO avd_file.set_size(size);
-    // TODO avd_file.set_creation_timestamp(*creationTime / 1000000);
+    if (const auto size = android::base::file::file_size(path); size.ok()) {
+        avd_file.set_size(static_cast<int64_t>(size->Bytes()));
+    }
+    if (const auto ctime = android::base::file::creation_time(path); ctime.ok()) {
+        if (const int64_t ts = absl::ToUnixSeconds(*ctime); ts > 0) {
+            avd_file.set_creation_timestamp(ts);
+        }
+    }
     avd_file.set_location(is_custom ? android_studio::EmulatorAvdFile::CUSTOM
                                     : android_studio::EmulatorAvdFile::STANDARD);
 }
@@ -184,14 +192,13 @@ void FillAvdInfo(android_studio::EmulatorAvdInfo& avd_info, const Avd& avd) {
 
     avd_info.set_arch(ToClearcutLogGuestArch(hw.hw_cpu_arch));
 
-    // TODO if (inAndroidBuild()) return;
-    // no real AVD, so no creation times or file infos.
-
-    /* TODO if (auto creationTime = getAvdCreationTimeSec(
-                getConsoleAgents()->settings->avdInfo())) {
-        avd_info.set_creation_timestamp(*creationTime);
-        VERBOSE_PRINT(metrics, "AVD creation timestamp %ld", *creationTime);
-    }*/
+    if (const std::optional<absl::Time> creation_time = avd.CreationTime();
+        creation_time.has_value()) {
+        if (const int64_t ts = absl::ToUnixSeconds(*creation_time); ts > 0) {
+            avd_info.set_creation_timestamp(ts);
+            VLOG(1) << "AVD creation timestamp " << ts;
+        }
+    }
 
     if (auto t = avd.BuildTimestamp(); t > 0) {
         avd_info.set_build_timestamp(t);
@@ -200,13 +207,14 @@ void FillAvdInfo(android_studio::EmulatorAvdInfo& avd_info, const Avd& avd) {
 
     SetDeviceNameIfSupported(avd_info, hw.hw_device_name);
 
-    // TODO: populate is_custom based on whether kernel/ramdisk/system paths are overridden.
+    const SystemImagePaths& sys_img_paths = avd.GetSystemImagePaths();
+    // TODO(whollins): Populate is_custom when kernel/ramdisk/system paths are overridden.
     FillAvdFileInfo(*avd_info.add_files(), android_studio::EmulatorAvdFile::KERNEL,
-                    /*path=*/hw.kernel_path, /*is_custom=*/false);
+                    sys_img_paths.kernel_image, /*is_custom=*/false);
     FillAvdFileInfo(*avd_info.add_files(), android_studio::EmulatorAvdFile::RAMDISK,
-                    /*path=*/hw.disk_ramdisk_path, /*is_custom=*/false);
+                    sys_img_paths.ramdisk_image, /*is_custom=*/false);
     FillAvdFileInfo(*avd_info.add_files(), android_studio::EmulatorAvdFile::SYSTEM,
-                    /*path=*/hw.disk_systemPartition_path, /*is_custom=*/false);
+                    sys_img_paths.system_image, /*is_custom=*/false);
 
     avd_info.add_properties(ToClearcutLogAvdProperty(avd.GetDeviceType()));
 }

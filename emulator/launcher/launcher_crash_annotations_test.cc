@@ -42,6 +42,7 @@ using ::goldfish::gpu::GpuSelection;
 using ::goldfish::gpu::VulkanGpuDeviceInfo;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::NiceMock;
 using ::testing::Not;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -67,7 +68,7 @@ TEST(LauncherCrashAnnotationsTest, FormatsDeviceTypesAndUpdateChannels) {
 
 TEST(LauncherCrashAnnotationsTest, PopulatesAndRoundTripsAllSessionFieldsWithoutAvdName) {
     android::base::TestSystem sys("");
-    MockAvd avd;
+    NiceMock<MockAvd> avd;
     HardwareConfig hw;
     hw.hw_cpu_arch = "arm64";
     hw.hw_device_name = "pixel_9";

@@ -435,7 +435,8 @@ class FileBackedAvd : public Avd {
   public:
     FileBackedAvd(std::string name, std::string id, CpuArchitecture arch, DeviceType device_type,
                   SystemImagePaths system_image_paths, IniFile config_ini, BuildProp build,
-                  HardwareConfig hw_cfg, fs::path content_path)
+                  HardwareConfig hw_cfg, fs::path content_path,
+                  std::optional<absl::Time> creation_time)
             : name_(std::move(name))
             , id_(std::move(id))
             , arch_(arch)
@@ -444,11 +445,13 @@ class FileBackedAvd : public Avd {
             , config_ini_(std::move(config_ini))
             , build_ini_(std::move(build))
             , hw_cfg_(std::move(hw_cfg))
-            , content_path_(std::move(content_path)) {}
+            , content_path_(std::move(content_path))
+            , creation_time_(creation_time) {}
 
     std::string Name() const override { return name_; }
     const SystemImagePaths& GetSystemImagePaths() const override { return system_image_paths_; }
     fs::path GetContentPath() const override { return content_path_; }
+    std::optional<absl::Time> CreationTime() const override { return creation_time_; }
     const HardwareConfig& Hw() const override { return hw_cfg_; }
 
     absl::Status PrepareWritableState(const AvdWritableOptions& options) override {
@@ -794,9 +797,25 @@ class FileBackedAvd : public Avd {
     std::optional<ScopedTempDir> read_only_temp_dir_;
     fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/ (or ephemeral -read-only dir in
                              // read_only_temp_dir_)
+    std::optional<absl::Time> creation_time_;
 };
 
 namespace {
+std::optional<absl::Time> ResolveAvdCreationTime(const fs::path& content_path,
+                                                 const fs::path& root_ini_path) {
+    absl::StatusOr<absl::Time> time = base::file::creation_time(content_path);
+    if (!time.ok()) {
+        // When file birth time is unavailable (e.g. Linux glibc 2.17 sysroot),
+        // fall back to `<name>.ini`, which is written at AVD creation and
+        // untouched across boots, `-read-only`, and `-wipe-data`.
+        time = base::file::last_write_time(root_ini_path);
+    }
+    if (!time.ok() || *time <= absl::UnixEpoch()) {
+        return std::nullopt;
+    }
+    return *time;
+}
+
 // Check that an AVD name is valid.
 bool CheckAvdName(const std::string& name) {
     const int len = static_cast<int>(strspn(name.c_str(),
@@ -814,171 +833,6 @@ absl::StatusOr<T> ConvertSysImgStatus(absl::StatusOr<T> s) {
     return s;
 }
 
-}  // namespace
-
-// static
-std::vector<std::string> Avd::List(const fs::path& avd_directory) {
-    std::vector<std::string> avds;
-    auto pattern = std::regex(".*\\.ini");
-
-    for (const auto& entry : base::file::scan_dir(avd_directory)) {
-        const auto& filename = entry.filename().string();
-
-        // Simple pattern matching
-        if (std::regex_match(filename, pattern)) {
-            std::string name = filename;
-            name.erase(name.size() - 4);
-            if (CheckAvdName(name)) {
-                avds.push_back(name);
-            }
-        }
-    }
-    return avds;
-}
-
-// static
-absl::StatusOr<std::unique_ptr<Avd>> Avd::Load(const Options& options) {
-    if (!options.android_build_out.empty()) {
-        return FromAndroidBuild(options);
-    }
-    return FromName(options);
-}
-
-// static
-absl::StatusOr<std::unique_ptr<Avd>> Avd::FromName(const Options& options) {
-    const auto& opts = options.opts;
-    const auto& user_paths = options.user_paths;
-    const auto& name = options.name;
-
-    auto ini_path = user_paths.avd_directory / (name + ".ini");
-
-    if (!base::file::exists(ini_path) || !base::file::can_read(ini_path)) {
-        std::string home_search_dir =
-                (fs::path("$HOME") / ".android" / "avd").make_preferred().string();
-        std::string sdk_home_search_dir =
-                (fs::path("$ANDROID_SDK_HOME") / "avd").make_preferred().string();
-
-        std::string env_name = "HOME";
-        std::string search_dir = home_search_dir;
-        if (!android::base::System::Get()->EnvGet("ANDROID_AVD_HOME").empty()) {
-            env_name = "ANDROID_AVD_HOME";
-            search_dir = "$ANDROID_AVD_HOME";
-        } else if (!android::base::System::Get()->EnvGet("ANDROID_SDK_HOME").empty()) {
-            env_name = "ANDROID_SDK_HOME";
-            search_dir = sdk_home_search_dir;
-        }
-
-        return absl::NotFoundError(absl::StrFormat(
-                "%s is defined but there is no file %s.ini in %s\n"
-                "(Note: Directories are searched in the order $ANDROID_AVD_HOME, %s and %s)",
-                env_name, name, search_dir, sdk_home_search_dir, home_search_dir));
-    }
-
-    LOG(INFO) << "Parsing AVD: " << ini_path.string();
-    auto ini = std::make_unique<IniFile>(ini_path);
-    if (!ini->Read()) {
-        return absl::InternalError(absl::StrCat("Unable to parse ini file: ", ini_path.string()));
-    }
-
-    fs::path original_content_path;
-    if (auto abs_content_path = fs::path(ini->Get<std::string>("path", ""));
-        base::file::exists(abs_content_path)) {
-        original_content_path = abs_content_path;
-    } else if (auto rel_content_path =
-                       user_paths.user_directory / ini->Get<std::string>("path.rel", "");
-               base::file::exists(rel_content_path)) {
-        original_content_path = rel_content_path;
-    } else {
-        return absl::NotFoundError(absl::StrCat("AVD content directory not found: abs - ",
-                                                abs_content_path.string(), " rel - ",
-                                                rel_content_path.string()));
-    }
-
-    if (!base::file::can_read(original_content_path)) {
-        return absl::PermissionDeniedError(
-                absl::StrCat("AVD content directory exists but is not readable: ",
-                             original_content_path.string()));
-    }
-
-    if (!base::file::is_dir(original_content_path)) {
-        return absl::InvalidArgumentError(
-                absl::StrCat("AVD content directory exists but is not a directory: ",
-                             original_content_path.string()));
-    }
-
-    auto config_ini_path = original_content_path / CORE_CONFIG_INI;
-    if (!base::file::exists(config_ini_path) || !base::file::can_read(config_ini_path)) {
-        return absl::NotFoundError(absl::StrCat(
-                "Unable to parse ", name, ", no access to config: ", config_ini_path.string()));
-    }
-
-    IniFile config_ini(config_ini_path);
-    if (!config_ini.Read()) {
-        return absl::InternalError(
-                absl::StrCat("Unable to parse config ini file: ", config_ini_path.string()));
-    }
-
-    fs::path sysdir_override = options.sysdir_override;
-    if (sysdir_override.empty() && opts.sysdir != nullptr) {
-        sysdir_override = fs::path(opts.sysdir);
-    }
-
-    std::vector<fs::path> sys_image_search_paths;
-    if (!sysdir_override.empty()) {
-        sys_image_search_paths.push_back(std::move(sysdir_override));
-    } else {
-        for (int n = 0; n < kMaxSearchPaths; n++) {
-            if (const std::string s = config_ini.GetString(absl::StrCat(kSearchPrefix, n), "");
-                !s.empty()) {
-                sys_image_search_paths.push_back(user_paths.sdk_directory / s);
-            }
-        }
-    }
-
-    ASSIGN_OR_RETURN(auto system_image_paths,
-                     ConvertSysImgStatus(ResolveSystemImagePaths(sys_image_search_paths, opts,
-                                                                 /*android_build=*/false)));
-
-    fs::path content_path = !options.content_override.empty() ? options.content_override
-                                                              : std::move(original_content_path);
-    return FromSysDirs(opts, user_paths, name, std::move(config_ini), std::move(content_path),
-                       std::move(system_image_paths));
-}
-
-// static
-absl::StatusOr<std::unique_ptr<Avd>> Avd::FromAndroidBuild(const Options& options) {
-    const auto& opts = options.opts;
-    const auto& user_paths = options.user_paths;
-    const auto& name = options.name;
-    const auto& android_build_out = options.android_build_out;
-
-    fs::path content_path = !options.content_override.empty() ? options.content_override
-                                                              : (android_build_out / "avd.tmp");
-
-    std::vector<fs::path> sys_image_search_paths{
-        android_build_out,
-        // build.prop is under system dir.
-        android_build_out / "system",
-    };
-    auto config_ini_path = android_build_out / CORE_CONFIG_INI;
-    android::goldfish::IniFile config_ini(config_ini_path);
-    if (!config_ini.Read()) {
-        // It's ok if it's missing.
-        LOG(WARNING) << "Optional config.ini not found for android build at: "
-                     << config_ini_path.string()
-                     << " this means that you now will get an inferred avd config";
-    }
-
-    ASSIGN_OR_RETURN(auto system_image_paths,
-                     ConvertSysImgStatus(ResolveSystemImagePaths(sys_image_search_paths, opts,
-                                                                 /*android_build=*/true)));
-
-    return android::goldfish::Avd::FromSysDirs(opts, user_paths, name, std::move(config_ini),
-                                               std::move(content_path),
-                                               std::move(system_image_paths));
-}
-
-namespace {
 constexpr std::string_view kLcdWidthKey = "hw.lcd.width";
 constexpr std::string_view kLcdHeightKey = "hw.lcd.height";
 constexpr std::string_view kDisplaylessKey = "hw.displayless";
@@ -1224,13 +1078,12 @@ absl::Status ApplyMultiDisplayCliOption(std::string_view spec, HardwareConfig& h
     }
     return absl::OkStatus();
 }
-}  // namespace
-
-// static
-absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
-        const AndroidOptions& opts, const android::goldfish::UserPaths& user_paths,
-        const std::string& name, IniFile config_ini, fs::path content_path,
-        SystemImagePaths system_image_paths) {
+absl::StatusOr<std::unique_ptr<Avd>> FromSysDirs(const AndroidOptions& opts,
+                                                 const android::goldfish::UserPaths& user_paths,
+                                                 const std::string& name, IniFile config_ini,
+                                                 fs::path content_path,
+                                                 SystemImagePaths system_image_paths,
+                                                 std::optional<absl::Time> creation_time) {
     IniFile build_ini(system_image_paths.build_properties);
     if (!build_ini.Read()) {
         return absl::InternalError(absl::StrCat("Unable to parse build properties file: ",
@@ -1251,8 +1104,8 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
     // Will be unknown under android build.
     auto arch = ParseArch(config_ini);
     // Check arch against build.
-    if (auto build_arch = build_wrapper.Arch(); arch == CpuArchitecture::kUnknown) {
-        if (build_arch != CpuArchitecture::kUnknown) {
+    if (auto build_arch = build_wrapper.Arch(); arch == Avd::CpuArchitecture::kUnknown) {
+        if (build_arch != Avd::CpuArchitecture::kUnknown) {
             arch = build_arch;
             VLOG(1) << "avd arch inferred from build.prop";
         } else {
@@ -1317,7 +1170,172 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
 
     return std::make_unique<FileBackedAvd>(
             name, id, arch, device_type, std::move(system_image_paths), std::move(config_ini),
-            std::move(build_wrapper), std::move(hw_cfg), std::move(content_path));
+            std::move(build_wrapper), std::move(hw_cfg), std::move(content_path), creation_time);
+}
+
+}  // namespace
+
+// static
+std::vector<std::string> Avd::List(const fs::path& avd_directory) {
+    std::vector<std::string> avds;
+    auto pattern = std::regex(".*\\.ini");
+
+    for (const auto& entry : base::file::scan_dir(avd_directory)) {
+        const auto& filename = entry.filename().string();
+
+        // Simple pattern matching
+        if (std::regex_match(filename, pattern)) {
+            std::string name = filename;
+            name.erase(name.size() - 4);
+            if (CheckAvdName(name)) {
+                avds.push_back(name);
+            }
+        }
+    }
+    return avds;
+}
+
+// static
+absl::StatusOr<std::unique_ptr<Avd>> Avd::Load(const Options& options) {
+    if (!options.android_build_out.empty()) {
+        return FromAndroidBuild(options);
+    }
+    return FromName(options);
+}
+
+// static
+absl::StatusOr<std::unique_ptr<Avd>> Avd::FromName(const Options& options) {
+    const auto& opts = options.opts;
+    const auto& user_paths = options.user_paths;
+    const auto& name = options.name;
+
+    auto ini_path = user_paths.avd_directory / (name + ".ini");
+
+    if (!base::file::exists(ini_path) || !base::file::can_read(ini_path)) {
+        std::string home_search_dir =
+                (fs::path("$HOME") / ".android" / "avd").make_preferred().string();
+        std::string sdk_home_search_dir =
+                (fs::path("$ANDROID_SDK_HOME") / "avd").make_preferred().string();
+
+        std::string env_name = "HOME";
+        std::string search_dir = home_search_dir;
+        if (!android::base::System::Get()->EnvGet("ANDROID_AVD_HOME").empty()) {
+            env_name = "ANDROID_AVD_HOME";
+            search_dir = "$ANDROID_AVD_HOME";
+        } else if (!android::base::System::Get()->EnvGet("ANDROID_SDK_HOME").empty()) {
+            env_name = "ANDROID_SDK_HOME";
+            search_dir = sdk_home_search_dir;
+        }
+
+        return absl::NotFoundError(absl::StrFormat(
+                "%s is defined but there is no file %s.ini in %s\n"
+                "(Note: Directories are searched in the order $ANDROID_AVD_HOME, %s and %s)",
+                env_name, name, search_dir, sdk_home_search_dir, home_search_dir));
+    }
+
+    LOG(INFO) << "Parsing AVD: " << ini_path.string();
+    auto ini = std::make_unique<IniFile>(ini_path);
+    if (!ini->Read()) {
+        return absl::InternalError(absl::StrCat("Unable to parse ini file: ", ini_path.string()));
+    }
+
+    fs::path original_content_path;
+    if (auto abs_content_path = fs::path(ini->Get<std::string>("path", ""));
+        base::file::exists(abs_content_path)) {
+        original_content_path = abs_content_path;
+    } else if (auto rel_content_path =
+                       user_paths.user_directory / ini->Get<std::string>("path.rel", "");
+               base::file::exists(rel_content_path)) {
+        original_content_path = rel_content_path;
+    } else {
+        return absl::NotFoundError(absl::StrCat("AVD content directory not found: abs - ",
+                                                abs_content_path.string(), " rel - ",
+                                                rel_content_path.string()));
+    }
+
+    if (!base::file::can_read(original_content_path)) {
+        return absl::PermissionDeniedError(
+                absl::StrCat("AVD content directory exists but is not readable: ",
+                             original_content_path.string()));
+    }
+
+    if (!base::file::is_dir(original_content_path)) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("AVD content directory exists but is not a directory: ",
+                             original_content_path.string()));
+    }
+
+    auto config_ini_path = original_content_path / CORE_CONFIG_INI;
+    if (!base::file::exists(config_ini_path) || !base::file::can_read(config_ini_path)) {
+        return absl::NotFoundError(absl::StrCat(
+                "Unable to parse ", name, ", no access to config: ", config_ini_path.string()));
+    }
+
+    IniFile config_ini(config_ini_path);
+    if (!config_ini.Read()) {
+        return absl::InternalError(
+                absl::StrCat("Unable to parse config ini file: ", config_ini_path.string()));
+    }
+
+    fs::path sysdir_override = options.sysdir_override;
+    if (sysdir_override.empty() && opts.sysdir != nullptr) {
+        sysdir_override = fs::path(opts.sysdir);
+    }
+
+    std::vector<fs::path> sys_image_search_paths;
+    if (!sysdir_override.empty()) {
+        sys_image_search_paths.push_back(std::move(sysdir_override));
+    } else {
+        for (int n = 0; n < kMaxSearchPaths; n++) {
+            if (const std::string s = config_ini.GetString(absl::StrCat(kSearchPrefix, n), "");
+                !s.empty()) {
+                sys_image_search_paths.push_back(user_paths.sdk_directory / s);
+            }
+        }
+    }
+
+    ASSIGN_OR_RETURN(auto system_image_paths,
+                     ConvertSysImgStatus(ResolveSystemImagePaths(sys_image_search_paths, opts,
+                                                                 /*android_build=*/false)));
+
+    const std::optional<absl::Time> creation_time =
+            ResolveAvdCreationTime(original_content_path, ini_path);
+    fs::path content_path = !options.content_override.empty() ? options.content_override
+                                                              : std::move(original_content_path);
+    return FromSysDirs(opts, user_paths, name, std::move(config_ini), std::move(content_path),
+                       std::move(system_image_paths), creation_time);
+}
+
+// static
+absl::StatusOr<std::unique_ptr<Avd>> Avd::FromAndroidBuild(const Options& options) {
+    const auto& opts = options.opts;
+    const auto& user_paths = options.user_paths;
+    const auto& name = options.name;
+    const auto& android_build_out = options.android_build_out;
+
+    fs::path content_path = !options.content_override.empty() ? options.content_override
+                                                              : (android_build_out / "avd.tmp");
+
+    std::vector<fs::path> sys_image_search_paths{
+        android_build_out,
+        // build.prop is under system dir.
+        android_build_out / "system",
+    };
+    auto config_ini_path = android_build_out / CORE_CONFIG_INI;
+    android::goldfish::IniFile config_ini(config_ini_path);
+    if (!config_ini.Read()) {
+        // It's ok if it's missing.
+        LOG(WARNING) << "Optional config.ini not found for android build at: "
+                     << config_ini_path.string()
+                     << " this means that you now will get an inferred avd config";
+    }
+
+    ASSIGN_OR_RETURN(auto system_image_paths,
+                     ConvertSysImgStatus(ResolveSystemImagePaths(sys_image_search_paths, opts,
+                                                                 /*android_build=*/true)));
+
+    return FromSysDirs(opts, user_paths, name, std::move(config_ini), std::move(content_path),
+                       std::move(system_image_paths), /*creation_time=*/std::nullopt);
 }
 
 // static
