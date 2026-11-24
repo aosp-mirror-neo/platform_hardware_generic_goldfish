@@ -13,6 +13,7 @@ Before exploring source in one of these areas, read its playbook:
 | `emulator/libs/grpc_utils/`: reactor library internals | [emulator/libs/grpc_utils/AGENTS.md](emulator/libs/grpc_utils/AGENTS.md) |
 | `emulator/plugin/hal/`: guest↔host HAL devices, adding a HAL | [emulator/plugin/hal/AGENTS.md](emulator/plugin/hal/AGENTS.md) |
 | `emulator/plugin/vsock_goldfish/`: virtio-vsock transport, TX credit flow control, snapshots | [emulator/plugin/vsock_goldfish/AGENTS.md](emulator/plugin/vsock_goldfish/AGENTS.md) |
+| `emulator/plugin/legacy/`: API <= 36 `goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_gpu`, `adb_pipe` | [emulator/plugin/legacy/AGENTS.md](emulator/plugin/legacy/AGENTS.md) |
 | `emulator/plugin/display/`, `emulator/libs/display_pipeline/`: displays, frame capture, screen recording | [emulator/plugin/display/AGENTS.md](emulator/plugin/display/AGENTS.md) |
 | `emulator/plugin/vminterface/`, or code calling `VmOperations` / `ScopedVmLock` | [emulator/plugin/vminterface/AGENTS.md](emulator/plugin/vminterface/AGENTS.md) |
 | `emulator/videobridge/`: WebRTC streaming, hardware video encoders | [emulator/videobridge/AGENTS.md](emulator/videobridge/AGENTS.md) |
