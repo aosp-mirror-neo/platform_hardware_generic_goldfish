@@ -27,7 +27,7 @@ INFO: 1 process: 1 internal.
 INFO: Build completed successfully, 1 total action
 ```
 
-The launcher executable is called `goldfish`.
+The launcher executable is called `emulator`.
 
 ### Running a development build
 
@@ -62,9 +62,9 @@ bazel run @goldfish//emulator/launcher:launch_emulator -- -verbose -vmodule "Dis
 
 **Note on Performance:** Debug builds (`-c dbg`) can be very slow as they lack GPU-accelerated scaling. For a smoother experience, use an optimized release build (`-c opt`).
 
-#### Launching the `goldfish` binary directly
+#### Launching the `emulator` binary directly
 
-For more advanced scenarios where you need to specify every parameter manually (like the AVD name), you can run the `goldfish` binary directly:
+For more advanced scenarios where you need to specify every parameter manually (like the AVD name), you can run the `emulator` binary directly:
 
 ```sh
 bazel run --config debug @goldfish//emulator/launcher -- -avd MyAVD
@@ -136,10 +136,10 @@ You'll need to use a symbolizer to decode the stack frames reported by ASAN. A s
 export ASAN_SYMBOLIZER_PATH=/to/clang/llvm-symbolizer
 ```
 
-The pixman-1 library, due to complex initialization logic, leaks a few bytes. The set of known (or acceptable) leaks is defined in [leak_suppressions.txt](./leak_suppressions.txt)
+The pixman-1 library, due to complex initialization logic, leaks a few bytes. The set of known (or acceptable) leaks is defined in [leak_suppressions.txt](emulator/libs/test/leak_suppressions.txt)
 
 ```sh
-export LSAN_OPTIONS=suppressions=$PWD/leak_suppressions.txt
+export LSAN_OPTIONS=suppressions=$PWD/emulator/libs/test/leak_suppressions.txt
 ```
 
 Use the [asan_exports.sh](./asan_exports.sh) shell script to load this configuration into your shell:
