@@ -42,13 +42,20 @@ GpsState locationToProto(const Location& location) {
     proto.set_bearing(location.bearing);
     proto.set_altitude(location.altitude);
     proto.set_satellites(location.satellites);
+    proto.set_signal_enabled(location.signal_enabled);
     return proto;
 }
 
 }  // namespace
 
 Status GpsServiceImpl::setGps(const GpsState& request) {
-    mObservableLocation.SetValue(protoToLocation(request));
+    const absl::MutexLock lock(mSetMutex);
+    Location location = protoToLocation(request);
+    // Requests that leave `signal_enabled` unset keep the current signal.
+    location.signal_enabled = request.has_signal_enabled()
+                                      ? request.signal_enabled()
+                                      : mObservableLocation.GetValue().signal_enabled;
+    mObservableLocation.SetValue(location);
     return Status::OK;
 }
 

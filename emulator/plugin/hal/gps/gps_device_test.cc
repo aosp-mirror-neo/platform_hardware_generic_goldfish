@@ -94,6 +94,26 @@ TEST_F(GpsDeviceTest, zeroSatellitesReportsLossOfFix) {
                     R"(0043\$GPGGA,.*,5222.0560,N,00454.2459,E,0,00,1.0,0.00,M,0.0,M,,.*\s*0044\$GPRMC,.*,V,5222.0560,N,00454.2459,E,0.00,0.00,.*,0.0,W.*\s*)"));
 }
 
+TEST_F(GpsDeviceTest, disabledSignalReportsLossOfFix) {
+    const Location kSignalOff = {
+        .latitude = 52.3676,
+        .longitude = 4.9041,
+        .speed = 0.0,
+        .bearing = 0.0,
+        .altitude = 0.0,
+        .accuracy = 0.0,
+        .satellites = 4,
+        .signal_enabled = false,
+    };
+
+    location.SetValue(kSignalOff);
+    mQemuLoop->RunAll();
+    EXPECT_THAT(
+            test_socket->storage,
+            MatchesRegex(
+                    R"(0043\$GPGGA,.*,5222.0560,N,00454.2459,E,0,00,1.0,0.00,M,0.0,M,,.*\s*0044\$GPRMC,.*,V,5222.0560,N,00454.2459,E,0.00,0.00,.*,0.0,W.*\s*)"));
+}
+
 TEST_F(GpsDeviceTest, accuracyMapsToGpggaHdopField) {
     const Location kDegradedAccuracy = {
         .latitude = 52.3676,

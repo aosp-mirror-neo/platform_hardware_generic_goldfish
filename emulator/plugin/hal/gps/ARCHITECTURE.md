@@ -20,7 +20,8 @@
 - **Behavior:** Broadcasts the current location at 1 Hz while connected and immediately transmits an
   update whenever `ObservableLocation` changes. Encodes `Location::accuracy` into the `$GPGGA`
   HDOP/accuracy field (`1.0` when unset/`0.0`) and reports GNSS fix loss (`$GPGGA` fix quality `0`,
-  `$GPRMC` status `V`) when `Location::satellites == 0`.
+  `$GPRMC` status `V`) when `Location::satellites == 0` or the GPS signal is off
+  (`Location::signal_enabled == false`, which also reports 0 satellites).
 
 ## Dependencies
 
