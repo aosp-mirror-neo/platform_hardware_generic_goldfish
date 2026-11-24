@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -34,6 +35,7 @@
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/base/testing/test_system.h"
@@ -51,8 +53,62 @@ namespace {
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 
-using ::goldfish::legacy::testing::MockRenderLib;
 using ::goldfish::legacy::testing::MockRenderer;
+using ::goldfish::legacy::testing::MockRenderLib;
+
+// Installs a callback via `install` that records entry and blocks until
+// `AllowToFinish()` (or `kSafetyTimeout`). Restores a no-op callback and
+// unblocks any in-flight call on destruction.
+class BlockingHook {
+  public:
+    static constexpr absl::Duration kSafetyTimeout = absl::Seconds(5);
+
+    template <typename Setter>
+    explicit BlockingHook(Setter install)
+            : state_(std::make_shared<State>()), reset_([install]() { install([] {}); }) {
+        install([state = state_]() {
+            absl::MutexLock lock(state->mu);
+            state->started = true;
+            state->mu.AwaitWithTimeout(absl::Condition(&state->allow_finish), kSafetyTimeout);
+        });
+    }
+
+    ~BlockingHook() {
+        Reset();
+        AllowToFinish();
+    }
+
+    BlockingHook(const BlockingHook&) = delete;
+    BlockingHook& operator=(const BlockingHook&) = delete;
+
+    [[nodiscard]] bool WaitUntilStarted(absl::Duration timeout) const {
+        absl::MutexLock lock(state_->mu);
+        return state_->mu.AwaitWithTimeout(absl::Condition(&state_->started), timeout);
+    }
+
+    void AllowToFinish() {
+        absl::MutexLock lock(state_->mu);
+        state_->allow_finish = true;
+    }
+
+    void Reset() {
+        absl::MutexLock lock(reset_mu_);
+        if (reset_) {
+            std::exchange(reset_, nullptr)();
+        }
+    }
+
+  private:
+    struct State {
+        absl::Mutex mu;
+        bool started ABSL_GUARDED_BY(mu) = false;
+        bool allow_finish ABSL_GUARDED_BY(mu) = false;
+    };
+
+    std::shared_ptr<State> state_;
+    absl::Mutex reset_mu_;
+    std::function<void()> reset_ ABSL_GUARDED_BY(reset_mu_);
+};
 
 class GoldfishGpuTest : public ::testing::Test {
   protected:
@@ -264,7 +320,8 @@ TEST_F(GoldfishGpuTest, AsgLifecycleAndSnapshot) {
     EXPECT_EQ(reinterpret_cast<uintptr_t>(blob.external_addr) % 16384U, 0U);
     ASSERT_TRUE(GetGoldfishGpu().StartAsg(blob).ok());
     ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
-    EXPECT_EQ(renderer_->asg_consumers[0]->info.buffer, reinterpret_cast<char*>(blob.external_addr));
+    EXPECT_EQ(renderer_->asg_consumers[0]->info.buffer,
+              reinterpret_cast<char*>(blob.external_addr));
     EXPECT_EQ(renderer_->asg_consumers[0]->info.ring_storage,
               reinterpret_cast<char*>(blob.external_addr + 65536));
     EXPECT_EQ(renderer_->asg_consumers[0]->info.buffer_size, 65536U);
@@ -466,7 +523,8 @@ TEST_F(GoldfishGpuTest, SnapshotOperationFinishedUndoesQuiesceWithoutPostSave) {
                          GetGoldfishGpu().CreateOpenglesPipe([](const uint8_t*, size_t) {},
                                                              /*on_writable=*/nullptr));
 
-    // A save where a later VMState section failed: Quiesce + PreSave + Save ran, PostSave never did.
+    // A save where a later VMState section failed: Quiesce + PreSave + Save ran, PostSave never
+    // did.
     ASSERT_OK(GetGoldfishGpu().Quiesce("snap_a"));
     ASSERT_OK(GetGoldfishGpu().PreSave("snap_a"));
     ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> first_meta, GetGoldfishGpu().Save("snap_a"));
@@ -897,13 +955,9 @@ TEST_F(GoldfishGpuTest, CloseAsgWhileRunningDoesNotBlockCallerUnderBql) {
         render_thread_exited.Notify();
     });
 
-    absl::Notification destroy_started;
-    absl::Notification bql_released;
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = &destroy_started;
-        renderer_->allow_destroy_to_finish = &bql_released;
-    }
+    BlockingHook destroy_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerDestroy(std::move(cb));
+    });
 
     absl::Notification close_asg_returned;
     std::thread call_rcu([&]() {
@@ -911,16 +965,16 @@ TEST_F(GoldfishGpuTest, CloseAsgWhileRunningDoesNotBlockCallerUnderBql) {
         close_asg_returned.Notify();
     });
 
-    // CloseAsg() must return while `bql_released` is still unnotified, and must
+    // CloseAsg() must return while `destroy_gate` is still blocked, and must
     // wake the consumer's onUnavailableRead() with kExit immediately.
     EXPECT_TRUE(close_asg_returned.WaitForNotificationWithTimeout(absl::Seconds(1)));
     EXPECT_TRUE(render_thread_exited.WaitForNotificationWithTimeout(absl::Seconds(1)));
-    EXPECT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    EXPECT_TRUE(destroy_gate.WaitUntilStarted(absl::Seconds(1)));
 
     // Release the simulated BQL while Quiesce() drains the in-flight destroy.
     std::thread releaser([&]() {
         absl::SleepFor(absl::Milliseconds(50));
-        bql_released.Notify();
+        destroy_gate.AllowToFinish();
     });
     ASSERT_OK(GetGoldfishGpu().Quiesce("snap"));
     EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
@@ -931,11 +985,6 @@ TEST_F(GoldfishGpuTest, CloseAsgWhileRunningDoesNotBlockCallerUnderBql) {
     call_rcu.join();
     render_thread.join();
     releaser.join();
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = nullptr;
-        renderer_->allow_destroy_to_finish = nullptr;
-    }
 }
 
 // Runtime CloseAsg() consumer teardown must finish before Stop() calls
@@ -953,16 +1002,12 @@ TEST_F(GoldfishGpuTest, StopDrainsRuntimeClosedAsgBeforeStoppingRenderer) {
     ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
     void* const consumer = renderer_->asg_consumers[0].get();
 
-    absl::Notification destroy_started;
-    absl::Notification allow_destroy;
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = &destroy_started;
-        renderer_->allow_destroy_to_finish = &allow_destroy;
-    }
+    BlockingHook destroy_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerDestroy(std::move(cb));
+    });
 
     GetGoldfishGpu().CloseAsg(blob);
-    ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    ASSERT_TRUE(destroy_gate.WaitUntilStarted(absl::Seconds(1)));
 
     absl::Notification stop_finished;
     std::thread stopper([&]() {
@@ -975,18 +1020,13 @@ TEST_F(GoldfishGpuTest, StopDrainsRuntimeClosedAsgBeforeStoppingRenderer) {
     EXPECT_FALSE(stop_finished.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
     EXPECT_FALSE(renderer_->stopped.load(std::memory_order_acquire));
 
-    allow_destroy.Notify();
+    destroy_gate.AllowToFinish();
     EXPECT_TRUE(stop_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
     stopper.join();
 
     EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
     EXPECT_TRUE(renderer_->stopped.load(std::memory_order_acquire));
     EXPECT_FALSE(renderer_->WasAnyAsgDestroyedAfterStop());
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = nullptr;
-        renderer_->allow_destroy_to_finish = nullptr;
-    }
 }
 
 // Quiesce() must drain runtime-closed ASG consumer teardowns without blocking
@@ -1000,17 +1040,13 @@ TEST_F(GoldfishGpuTest, QuiesceDrainsRuntimeAsgDestroyWithoutBlockingOnProcessCl
     cfg.snapshot_directory = snap_dir_.path.string();
     ASSERT_OK(GetGoldfishGpu().Start(cfg));
 
-    absl::Notification proc_cleanup_started;
-    absl::Notification allow_proc_cleanup;
-    {
-        absl::MutexLock lock(&renderer_->proc_cleanup_mu);
-        renderer_->on_proc_cleanup_started = &proc_cleanup_started;
-        renderer_->allow_proc_cleanup_to_finish = &allow_proc_cleanup;
-    }
+    BlockingHook proc_cleanup_gate([this](std::function<void()> cb) {
+        renderer_->SetOnCleanupProcGLObjects(std::move(cb));
+    });
 
     const uint64_t puid = GetGoldfishGpu().CreateProcessContext();
     GetGoldfishGpu().DestroyProcessContext(puid);
-    ASSERT_TRUE(proc_cleanup_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    ASSERT_TRUE(proc_cleanup_gate.WaitUntilStarted(absl::Seconds(1)));
 
     ASSERT_OK_AND_ASSIGN(
             const AsgBlob blob,
@@ -1032,12 +1068,10 @@ TEST_F(GoldfishGpuTest, QuiesceDrainsRuntimeAsgDestroyWithoutBlockingOnProcessCl
     EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
 
     GetGoldfishGpu().OnSnapshotOperationFinished();
-    allow_proc_cleanup.Notify();
+    proc_cleanup_gate.AllowToFinish();
     WaitForProcessCleanupsForTesting();
     {
         absl::MutexLock lock(&renderer_->proc_cleanup_mu);
-        renderer_->on_proc_cleanup_started = nullptr;
-        renderer_->allow_proc_cleanup_to_finish = nullptr;
         ASSERT_EQ(renderer_->cleaned_puids.size(), 1U);
         EXPECT_EQ(renderer_->cleaned_puids[0], puid);
     }
@@ -1058,16 +1092,12 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsRuntimeClosedAsgBeforePreLoadingRenderer) {
     ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
     void* const consumer = renderer_->asg_consumers[0].get();
 
-    absl::Notification destroy_started;
-    absl::Notification allow_destroy;
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = &destroy_started;
-        renderer_->allow_destroy_to_finish = &allow_destroy;
-    }
+    BlockingHook destroy_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerDestroy(std::move(cb));
+    });
 
     GetGoldfishGpu().CloseAsg(blob);
-    ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    ASSERT_TRUE(destroy_gate.WaitUntilStarted(absl::Seconds(1)));
 
     absl::Notification pre_load_finished;
     std::thread pre_loader([&]() {
@@ -1078,7 +1108,7 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsRuntimeClosedAsgBeforePreLoadingRenderer) {
     EXPECT_FALSE(pre_load_finished.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
     EXPECT_FALSE(renderer_->pre_loaded.load(std::memory_order_acquire));
 
-    allow_destroy.Notify();
+    destroy_gate.AllowToFinish();
     EXPECT_TRUE(pre_load_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
     pre_loader.join();
 
@@ -1086,11 +1116,6 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsRuntimeClosedAsgBeforePreLoadingRenderer) {
     EXPECT_TRUE(renderer_->pre_loaded.load(std::memory_order_acquire));
     GetGoldfishGpu().OnSnapshotOperationFinished();
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = nullptr;
-        renderer_->allow_destroy_to_finish = nullptr;
-    }
 }
 
 // If a concurrent call_rcu CloseAsg() runs after Quiesce() entered kQuiesced
@@ -1118,17 +1143,13 @@ TEST_F(GoldfishGpuTest, QuiescePausesAndWaitsForAsgClosedConcurrentlyWhileDraini
     void* const consumer1 = renderer_->asg_consumers[0].get();
     auto* const consumer2 = renderer_->asg_consumers[1].get();
 
-    absl::Notification destroy1_started;
-    absl::Notification allow_destroy1;
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = &destroy1_started;
-        renderer_->allow_destroy_to_finish = &allow_destroy1;
-    }
+    BlockingHook destroy1_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerDestroy(std::move(cb));
+    });
 
     // Close blob1 while running so its destroy blocks on the worker loop.
     GetGoldfishGpu().CloseAsg(blob1);
-    ASSERT_TRUE(destroy1_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    ASSERT_TRUE(destroy1_gate.WaitUntilStarted(absl::Seconds(1)));
 
     // Start Quiesce(): it transitions phase_ to kQuiesced and blocks waiting
     // for blob1's in-flight destroy before PauseAll()/WaitAllPaused().
@@ -1157,12 +1178,8 @@ TEST_F(GoldfishGpuTest, QuiescePausesAndWaitsForAsgClosedConcurrentlyWhileDraini
     EXPECT_EQ(renderer_->DestroyCount(consumer2), 0);
 
     // Unblock blob1's destroy so Quiesce() proceeds through PauseAll/WaitAllPaused.
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = nullptr;
-        renderer_->allow_destroy_to_finish = nullptr;
-    }
-    allow_destroy1.Notify();
+    destroy1_gate.Reset();
+    destroy1_gate.AllowToFinish();
     EXPECT_TRUE(quiesce_finished.WaitForNotificationWithTimeout(absl::Seconds(1)));
     quiescer.join();
 
@@ -1213,16 +1230,19 @@ TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostSaveRetiresUntilResumeFinish
     ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap"));
     (void)meta;
 
-    absl::Notification post_save_started;
-    absl::Notification allow_post_save;
-    {
-        absl::MutexLock lock(&renderer_->resume_hook_mu);
-        renderer_->on_post_save_started = &post_save_started;
-        renderer_->allow_post_save_to_finish = &allow_post_save;
-    }
+    BlockingHook post_save_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerPostSave(std::move(cb));
+    });
 
     std::thread post_saver([&]() { EXPECT_OK(GetGoldfishGpu().PostSave("snap")); });
-    ASSERT_TRUE(post_save_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    absl::Cleanup join_post_saver = [&] {
+        post_save_gate.Reset();
+        post_save_gate.AllowToFinish();
+        if (post_saver.joinable()) {
+            post_saver.join();
+        }
+    };
+    ASSERT_TRUE(post_save_gate.WaitUntilStarted(absl::Seconds(1)));
 
     // PostSave() is currently inside addressSpaceGraphicsConsumerPostSave(consumer).
     // A concurrent CloseAsg(blob) must retire `blob` instead of destroying
@@ -1231,13 +1251,7 @@ TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostSaveRetiresUntilResumeFinish
     WaitForAsgDestroysForTesting();
     EXPECT_EQ(renderer_->DestroyCount(consumer), 0);
 
-    allow_post_save.Notify();
-    post_saver.join();
-    {
-        absl::MutexLock lock(&renderer_->resume_hook_mu);
-        renderer_->on_post_save_started = nullptr;
-        renderer_->allow_post_save_to_finish = nullptr;
-    }
+    std::move(join_post_saver).Invoke();
 
     EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
     EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
@@ -1276,29 +1290,26 @@ TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostLoadRetiresUntilReloadFinish
     ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
     void* const restored_consumer = renderer_->asg_consumers[0].get();
 
-    absl::Notification reload_started;
-    absl::Notification allow_reload;
-    {
-        absl::MutexLock lock(&renderer_->resume_hook_mu);
-        renderer_->on_reload_ring_started = &reload_started;
-        renderer_->allow_reload_ring_to_finish = &allow_reload;
-    }
+    BlockingHook reload_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerReloadRingConfig(std::move(cb));
+    });
 
     std::thread post_loader([&]() { EXPECT_OK(GetGoldfishGpu().PostLoad("snap")); });
-    ASSERT_TRUE(reload_started.WaitForNotificationWithTimeout(absl::Seconds(1)));
+    absl::Cleanup join_post_loader = [&] {
+        reload_gate.Reset();
+        reload_gate.AllowToFinish();
+        if (post_loader.joinable()) {
+            post_loader.join();
+        }
+    };
+    ASSERT_TRUE(reload_gate.WaitUntilStarted(absl::Seconds(1)));
 
     // PostLoad() is currently inside addressSpaceGraphicsConsumerReloadRingConfig().
     GetGoldfishGpu().CloseAsg(restored_blob);
     WaitForAsgDestroysForTesting();
     EXPECT_EQ(renderer_->DestroyCount(restored_consumer), 0);
 
-    allow_reload.Notify();
-    post_loader.join();
-    {
-        absl::MutexLock lock(&renderer_->resume_hook_mu);
-        renderer_->on_reload_ring_started = nullptr;
-        renderer_->allow_reload_ring_to_finish = nullptr;
-    }
+    std::move(join_post_loader).Invoke();
 
     EXPECT_FALSE(renderer_->WasAnyAsgUsedAfterDestroy());
     EXPECT_EQ(renderer_->DestroyCount(restored_consumer), 1);
@@ -1307,10 +1318,9 @@ TEST_F(GoldfishGpuTest, ConcurrentCloseAsgDuringPostLoadRetiresUntilReloadFinish
 
 // An RCU-deferred CloseAsg() (BQL held) racing a PreLoad() that dropped the
 // BQL must destroy the consumer exactly once. Interleaving forced: PreLoad()
-// snapshots the entry and is inside addressSpaceGraphicsConsumerDestroy()
-// (held open by `destroy_delay`) when CloseAsg() unlinks the same entry.
-// Fails without the entry->mu guard on `consumer`: CloseAsg() also saw the
-// live pointer and destroyed it a second time.
+// snapshots the entry and is held inside addressSpaceGraphicsConsumerDestroy()
+// when CloseAsg() unlinks the same entry. Fails without the entry->mu guard on
+// `consumer`: CloseAsg() also saw the live pointer and destroyed it a second time.
 TEST_F(GoldfishGpuTest, ConcurrentDestroyAsgAndPreLoadDestroyConsumerOnce) {
     GoldfishGpuConfig cfg;
     cfg.width = 2;
@@ -1324,29 +1334,32 @@ TEST_F(GoldfishGpuTest, ConcurrentDestroyAsgAndPreLoadDestroyConsumerOnce) {
     ASSERT_EQ(renderer_->asg_consumers.size(), 1U);
     void* const consumer = renderer_->asg_consumers[0].get();
 
-    absl::Notification destroy_started;
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = &destroy_started;
-    }
-    renderer_->destroy_delay = absl::Milliseconds(200);
+    BlockingHook destroy_gate([this](std::function<void()> cb) {
+        renderer_->SetOnAsgConsumerDestroy(std::move(cb));
+    });
 
     std::thread pre_loader([&]() { EXPECT_OK(GetGoldfishGpu().PreLoad("snap")); });
-    ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    absl::Cleanup join_pre_loader = [&] {
+        destroy_gate.Reset();
+        destroy_gate.AllowToFinish();
+        if (pre_loader.joinable()) {
+            pre_loader.join();
+        }
+    };
+    ASSERT_TRUE(destroy_gate.WaitUntilStarted(absl::Seconds(5)));
+    // Disarm the hook before running CloseAsg() so a broken second destroy
+    // increments DestroyCount without blocking on `destroy_gate`.
+    destroy_gate.Reset();
     // PreLoad() is now blocked inside the (first) destroy of `consumer`.
     GetGoldfishGpu().CloseAsg(blob);
-    pre_loader.join();
-    {
-        absl::MutexLock lock(&renderer_->destroy_mu);
-        renderer_->on_destroy_started = nullptr;
-    }
-    renderer_->destroy_delay = absl::ZeroDuration();
+    std::move(join_pre_loader).Invoke();
     EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
     EXPECT_TRUE(renderer_->asg_consumers.empty());
 
     // The blob was unlinked while PreLoad() was in progress, so its deferred
     // destroy (a no-op: the consumer is gone) drains when the load is abandoned.
     GetGoldfishGpu().OnSnapshotOperationFinished();
+    EXPECT_EQ(renderer_->DestroyCount(consumer), 1);
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
 }
 
@@ -1513,7 +1526,8 @@ TEST_F(GoldfishGpuTest, DisplayConfigsCachedBeforeStartAndReappliedOnPostLoad) {
     // Snapshot save and load re-applies cached display configs on PostLoad.
     ASSERT_OK(GetGoldfishGpu().Quiesce("snap_display_cfg"));
     ASSERT_OK(GetGoldfishGpu().PreSave("snap_display_cfg"));
-    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_display_cfg"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta,
+                         GetGoldfishGpu().Save("snap_display_cfg"));
     ASSERT_OK(GetGoldfishGpu().PostSave("snap_display_cfg"));
 
     renderer_->display_configs.clear();
@@ -1895,25 +1909,17 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsProcessCleanupsFromSystemResetBeforeLoad) {
     // Simulate load_snapshot(): vm_stop quiesces the GPU, then qemu_system_reset
     // closes pre-load GLProcessPipes (enqueuing DestroyProcessContext) before PreLoad.
     ASSERT_TRUE(GoldfishGpuCoreQuiesce(nullptr));
-    absl::Notification cleanup_started;
-    absl::Notification allow_cleanup_finish;
-    {
-        absl::MutexLock lock(renderer_->proc_cleanup_mu);
-        renderer_->on_proc_cleanup_started = &cleanup_started;
-        renderer_->allow_proc_cleanup_to_finish = &allow_cleanup_finish;
-    }
-    absl::Cleanup hook_reset = [&] {
-        if (!allow_cleanup_finish.HasBeenNotified()) {
-            allow_cleanup_finish.Notify();
-        }
+    BlockingHook cleanup_gate([this](std::function<void()> cb) {
+        renderer_->SetOnCleanupProcGLObjects(std::move(cb));
+    });
+    absl::Cleanup drain_cleanups = [&] {
+        cleanup_gate.Reset();
+        cleanup_gate.AllowToFinish();
         WaitForProcessCleanupsForTesting();
-        absl::MutexLock lock(renderer_->proc_cleanup_mu);
-        renderer_->on_proc_cleanup_started = nullptr;
-        renderer_->allow_proc_cleanup_to_finish = nullptr;
     };
 
     GetGoldfishGpu().DestroyProcessContext(puid);
-    ASSERT_TRUE(cleanup_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    ASSERT_TRUE(cleanup_gate.WaitUntilStarted(absl::Seconds(5)));
 
     // PreLoad must block until the in-flight cleanup finishes so it cannot race Load().
     absl::Notification preload_finished;
@@ -1924,7 +1930,7 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsProcessCleanupsFromSystemResetBeforeLoad) {
     });
     EXPECT_FALSE(preload_finished.WaitForNotificationWithTimeout(absl::Milliseconds(25)));
 
-    allow_cleanup_finish.Notify();
+    cleanup_gate.AllowToFinish();
     const bool preload_done = preload_finished.WaitForNotificationWithTimeout(absl::Seconds(5));
     preload_thread.join();
     ASSERT_TRUE(preload_done);

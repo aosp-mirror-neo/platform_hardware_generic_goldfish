@@ -20,8 +20,10 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -106,8 +108,7 @@ TEST(AsgBlobTableTest, PageAlignmentPaddingDoesNotChangeThePowerOfTwoBufferSize)
 
 TEST(AsgBlobTableTest, RestoreRejectsHandleZeroAndTinyBlobs) {
     AsgBlobTable table = MakeTable();
-    EXPECT_THAT(table.Restore(0, kBlobSize).status(),
-                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(table.Restore(0, kBlobSize).status(), StatusIs(absl::StatusCode::kInvalidArgument));
     EXPECT_THAT(table.Restore(5, kAsgRingRegionSize).status(),
                 StatusIs(absl::StatusCode::kInvalidArgument));
     ASSERT_OK_AND_ASSIGN(const AsgBlob blob, table.Restore(5, kBlobSize));
@@ -368,9 +369,9 @@ TEST(AsgBlobTableTest, PauseWaitAndResumeIncludeRetiredEntries) {
 
 // An RCU-deferred Close() (BQL held) racing a PreLoad that dropped the BQL
 // must destroy the consumer exactly once. Interleaving forced: the pre-load
-// path is inside addressSpaceGraphicsConsumerDestroy() (held open by
-// `destroy_delay`) when Close() hands the same entry to a second destroyer.
-// Fails without TakeConsumerForDestroy(): both see the live pointer.
+// path is held inside addressSpaceGraphicsConsumerDestroy() when Close() hands
+// the same entry to a second destroyer. Fails without TakeConsumerForDestroy():
+// both see the live pointer.
 TEST(AsgBlobTableTest, ConcurrentCloseAndPreLoadDestroyConsumerOnce) {
     MockRenderer renderer;
     AsgBlobTable table = MakeTable();
@@ -379,26 +380,35 @@ TEST(AsgBlobTableTest, ConcurrentCloseAndPreLoadDestroyConsumerOnce) {
     void* const consumer = renderer.asg_consumers[0].get();
 
     absl::Notification destroy_started;
-    {
-        absl::MutexLock lock(&renderer.destroy_mu);
-        renderer.on_destroy_started = &destroy_started;
-    }
-    renderer.destroy_delay = absl::Milliseconds(200);
+    absl::Notification allow_destroy;
+    renderer.SetOnAsgConsumerDestroy([&] {
+        destroy_started.Notify();
+        allow_destroy.WaitForNotificationWithTimeout(absl::Seconds(5));
+    });
 
     std::thread pre_loader([&] {
         table.MarkAllExiting();
         table.StopAll(&renderer);
     });
+    absl::Cleanup join_pre_loader = [&] {
+        renderer.SetOnAsgConsumerDestroy([] {});
+        if (!allow_destroy.HasBeenNotified()) {
+            allow_destroy.Notify();
+        }
+        if (pre_loader.joinable()) {
+            pre_loader.join();
+        }
+    };
     ASSERT_TRUE(destroy_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    // Disarm the hook before running the racing DestroyConsumers() so a broken
+    // second destroy increments DestroyCount without blocking on allow_destroy.
+    renderer.SetOnAsgConsumerDestroy([] {});
+
     // The pre-loader is blocked inside the (first) destroy of `consumer`.
     std::shared_ptr<AsgConsumerEntry> entry = table.Close(blob, /*retire=*/false);
     ASSERT_NE(entry, nullptr);
     AsgBlobTable::DestroyConsumers(&renderer, {entry});
-    pre_loader.join();
-    {
-        absl::MutexLock lock(&renderer.destroy_mu);
-        renderer.on_destroy_started = nullptr;
-    }
+    std::move(join_pre_loader).Invoke();
     EXPECT_EQ(renderer.DestroyCount(consumer), 1);
     EXPECT_TRUE(renderer.asg_consumers.empty());
 }
