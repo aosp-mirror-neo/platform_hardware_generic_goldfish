@@ -25,6 +25,7 @@
 #include "goldfish/fsimage/exfat.h"
 #include "goldfish/fsimage/ext4.h"
 #include "goldfish/fsimage/qcow2.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "user_data_drive.h"
 
 namespace android::goldfish::internal {
@@ -72,14 +73,46 @@ absl::Status DeleteInvalidUserdataImg(const fs::path& userdata_path) {
     return absl::OkStatus();
 }
 
+absl::Status DeleteStubUserdataImg(const fs::path& userdata_path,
+                                   const android::base::StorageCapacity size) {
+    LOG(WARNING) << "Deleting small uninitialized userdata image '" << userdata_path.string()
+                 << "' (" << size
+                 << ", < 1 GiB, with no qcow2 overlay) so a fresh userdata image can be created.";
+    if (const absl::Status status = base::file::rm(userdata_path); !status.ok()) {
+        return absl::InternalError(absl::StrCat(
+                "Failed to delete small uninitialized userdata image '", userdata_path.string(),
+                "': ", status.message(), ". Check file permissions or remove the file manually."));
+    }
+    return absl::OkStatus();
+}
+
 absl::Status DeleteInvalidUserdataImgs(const Avd& avd) {
+    // Device Manager copies a small prebuilt ext4 userdata.img (e.g., 550 MiB on API 24-27)
+    // without ADB keys into the AVD directory. QEMU-now never uses userdata.img (it uses
+    // userdata-qemu.img), and QEMU-next always creates userdata.img at >= 6 GiB (see
+    // getDataSize()). When no qcow2 overlay exists yet, delete such a small ext4 userdata.img so
+    // we recreate it with ADB keys and full partition size.
+    constexpr android::base::StorageCapacity kMinUserdataImgSize(
+            1, android::base::StorageCapacity::Unit::kGiB);
     constexpr std::array<Avd::ImageType, 2> kUserdataImageTypes = {
         Avd::ImageType::USERDATA_OLD,
         Avd::ImageType::USERDATA,
     };
     for (const Avd::ImageType image_type : kUserdataImageTypes) {
         const fs::path img_path = getWritableImgPath(avd, image_type);
-        if (base::file::is_file(img_path) && !IsValidUserdataImage(img_path)) {
+        if (!base::file::is_file(img_path)) {
+            continue;
+        }
+        if (::goldfish::fsimage::IsExt4FileImage(img_path)) {
+            if (image_type == Avd::ImageType::USERDATA && !base::file::exists(to_qcow2(img_path))) {
+                const absl::StatusOr<android::base::StorageCapacity> size =
+                        base::file::file_size(img_path);
+                if (size.ok() && *size < kMinUserdataImgSize) {
+                    RETURN_IF_ERROR(DeleteStubUserdataImg(img_path, *size));
+                }
+            }
+        } else if (!::goldfish::fsimage::IsValidQcow2Image(img_path,
+                                                           /*allow_empty_backing_path=*/true)) {
             RETURN_IF_ERROR(DeleteInvalidUserdataImg(img_path));
         }
     }

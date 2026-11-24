@@ -660,6 +660,7 @@ cc_library(
         "//emulator/libs/fsimage:exfat",
         "//emulator/libs/fsimage:ext4",
         "//emulator/libs/fsimage:qcow2",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
     ],
