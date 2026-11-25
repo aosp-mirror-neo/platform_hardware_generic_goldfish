@@ -62,6 +62,15 @@ bool IsSafeUserSegment(std::string_view user) {
 }
 #endif
 
+// Returns the explicitly configured or shared Android user directory without
+// falling back to the temporary directory.
+fs::path GetConfiguredUserDirectory() {
+    if (fs::path home = System::Get()->EnvGet("ANDROID_EMULATOR_HOME"); !home.empty()) {
+        return home;
+    }
+    return ConfigDirs::GetSharedUserDirectory();
+}
+
 }  // namespace
 
 // static
@@ -92,13 +101,14 @@ auto ConfigDirs::GetSharedUserDirectory() -> fs::path {
 
 // static
 auto ConfigDirs::GetUserDirectory() -> fs::path {
-    if (fs::path home = System::Get()->EnvGet("ANDROID_EMULATOR_HOME"); !home.empty()) {
-        return home;
+    if (fs::path user_dir = GetConfiguredUserDirectory(); !user_dir.empty()) {
+        return user_dir;
     }
-    if (fs::path shared = GetSharedUserDirectory(); !shared.empty()) {
-        return shared;
-    }
-    return fs::temp_directory_path();
+    fs::path fallback = GetTempDirectory();
+    LOG(WARNING) << "Cannot determine user home directory; falling back to temporary directory '"
+                 << fallback.string()
+                 << "' (set ANDROID_EMULATOR_HOME, ANDROID_PREFS_ROOT, or HOME to override).";
+    return fallback;
 }
 
 // static
@@ -133,9 +143,11 @@ auto ConfigDirs::GetAvdRootDirectory() -> fs::path {
         }
     }
 
-    // No luck with ANDROID_AVD_HOME, ANDROID_SDK_HOME,
-    // TEST_TMPDIR, USER_HOME, or HOME. Try even more.
-    return GetUserDirectory() / kAvdSubDir;
+    // No luck with ANDROID_AVD_HOME, ANDROID_PREFS_ROOT, ANDROID_SDK_HOME,
+    // TEST_TMPDIR, USER_HOME, or HOME. Fall back to a subdirectory of the user
+    // directory.
+    const fs::path user_dir = GetUserDirectory();
+    return user_dir.empty() ? fs::path{} : (user_dir / kAvdSubDir);
 }
 
 // static
@@ -253,6 +265,38 @@ auto ConfigDirs::GetTempDirectory() -> fs::path {
         user = absl::StrCat(static_cast<unsigned int>(::geteuid()));
     }
     return fs::path(absl::StrCat("/tmp/android-", user));
+#endif
+}
+
+namespace {
+
+fs::path GetEnvDiscoveryDir(std::string_view env_var, std::string_view subdir) {
+    fs::path base = System::Get()->EnvGet(env_var);
+    if (base.empty()) {
+        const fs::path fallback = subdir.empty() ? fs::path("/tmp") : (fs::path("/tmp") / subdir);
+        LOG(WARNING) << "No netsim discovery env for " << env_var << "; falling back to '"
+                     << fallback.string() << "' (set TMPDIR or " << env_var << " to override).";
+        return fallback;
+    }
+    return subdir.empty() ? base : (base / subdir);
+}
+
+}  // namespace
+
+// static
+auto ConfigDirs::GetNetsimDiscoveryDirectory() -> fs::path {
+    // $TMPDIR is the temp directory on buildbots (and Mac).
+    if (std::string tmpdir = System::Get()->EnvGet("TMPDIR"); !tmpdir.empty()) {
+        return fs::path(std::move(tmpdir));
+    }
+#if defined(_WIN32)
+    return GetEnvDiscoveryDir("LOCALAPPDATA", "Temp");
+#elif defined(__linux__)
+    return GetEnvDiscoveryDir("XDG_RUNTIME_DIR", "");
+#elif defined(__APPLE__)
+    return GetEnvDiscoveryDir("HOME", "Library/Caches/TemporaryItems");
+#else
+#error This platform is not supported.
 #endif
 }
 

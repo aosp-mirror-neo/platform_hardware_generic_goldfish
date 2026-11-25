@@ -106,15 +106,22 @@ int main(int argc, char** argv) {
     }
 
     auto config = android::crashreport::CrashSystem::Config::FromEnv(parsed_process_type);
-    if (const std::string session_id = absl::GetFlag(FLAGS_session_id); !session_id.empty()) {
-        config.session_id = session_id;
-    }
-    if (const std::string upload_consent = absl::GetFlag(FLAGS_upload_consent);
-        !upload_consent.empty()) {
-        config.upload_consent = android::crashreport::ParseConsent(upload_consent);
-    }
-    if (auto status = android::crashreport::CrashSystem::Get().Initialize(config); !status.ok()) {
-        LOG(WARNING) << "Failed to initialize crash reporting: " << status.message();
+    if (!config.ok()) {
+        // Callers such as command_test invoke crash-me without crash reporting
+        // env vars; CrashReporter::Get() remains safe without an active handler.
+        LOG(WARNING) << "Failed to resolve crash reporting config: " << config.status().message();
+    } else {
+        if (const std::string session_id = absl::GetFlag(FLAGS_session_id); !session_id.empty()) {
+            config->session_id = session_id;
+        }
+        if (const std::string upload_consent = absl::GetFlag(FLAGS_upload_consent);
+            !upload_consent.empty()) {
+            config->upload_consent = android::crashreport::ParseConsent(upload_consent);
+        }
+        if (auto status = android::crashreport::CrashSystem::Get().Initialize(*config);
+            !status.ok()) {
+            LOG(WARNING) << "Failed to initialize crash reporting: " << status.message();
+        }
     }
 
     if (attach_test_annotations) {

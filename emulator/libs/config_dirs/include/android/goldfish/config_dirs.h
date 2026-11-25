@@ -27,13 +27,12 @@ struct ConfigDirs {
      *
      * @details This function prioritizes the following locations:
      *   1. The value of the `ANDROID_EMULATOR_HOME` environment variable, if
-     * defined.
-     *   2. A sub-directory of the `ANDROID_SDK_HOME` environment variable, if
-     * defined.
-     *   3. A subdirectory of the user's home directory.
+     *      defined.
+     *   2. The shared Android configuration directory (`GetSharedUserDirectory()`).
+     *   3. `GetTempDirectory()` (logging a warning when falling back).
      *
      * @return fs::path The path to the user-specific Android configuration
-     * directory.
+     *         directory.
      */
     static fs::path GetUserDirectory();
 
@@ -53,14 +52,11 @@ struct ConfigDirs {
      *
      * @details This function follows a hierarchical search order:
      *   1. `$ANDROID_AVD_HOME`, if defined and valid.
-     *   2. `$ANDROID_SDK_HOME/.android/avd`, if valid.
-     *   3. If `$ANDROID_SDK_HOME` is defined but doesn't contain a valid AVD
-     * root:
-     *      - `$TEST_TMPDIR/.android/avd`, if valid.
-     *      - `$USER_HOME/.android/avd`, if valid.
-     *      - `$HOME/.android/avd`, if valid.
-     *   4. Otherwise, a sub-directory 'avd' of the output of
-     * `getUserDirectory()`.
+     *   2. `$ANDROID_PREFS_ROOT/avd` or `$ANDROID_PREFS_ROOT/.android/avd` (then
+     *      `$ANDROID_SDK_HOME`), if valid.
+     *   3. `$TEST_TMPDIR/.android/avd`, `$USER_HOME/.android/avd`, or
+     *      `$HOME/.android/avd`, if valid.
+     *   4. Otherwise, `GetUserDirectory() / "avd"`.
      *
      * @return fs::path The path to the AVD root directory.
      */
@@ -121,6 +117,12 @@ struct ConfigDirs {
      *      - Windows: `<GetTempPathA()>\AndroidEmulator`.
      */
     static fs::path GetTempDirectory();
+
+    /**
+     * @brief Returns the discovery directory where `netsimd` writes `netsim.ini`
+     *        (matching `netsimd`'s `src/common/src/util/os_utils.rs`).
+     */
+    static fs::path GetNetsimDiscoveryDirectory();
 
   private:
     // Check if the specified path is a valid AVD root path.

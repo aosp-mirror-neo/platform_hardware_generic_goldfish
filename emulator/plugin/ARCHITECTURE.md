@@ -36,3 +36,7 @@
 | **grpc** | Emulator Controller gRPC service. | [Architecture](grpc/ARCHITECTURE.md) |
 | **vminterface** | VM Control API (`VmOperations`). | [Architecture](vminterface/ARCHITECTURE.md) |
 | **system** | System abstractions (Time). | [Architecture](system/ARCHITECTURE.md) |
+
+## Temporary Directory Policy
+
+All temporary files created by emulator plugins must live under `AvdProperties::tmp_dir` (passed by the launcher via the `avdstart` device's `tmp_dir` QOM property). Do not read `ANDROID_TMP`, depend on `//emulator/libs/config_dirs`, or call OS temporary-directory APIs directly from plugin code. The launcher also sets `TMPDIR`, `TEMP`, and `TMP` in QEMU's child environment to the same private directory for upstream QEMU and third-party libraries.

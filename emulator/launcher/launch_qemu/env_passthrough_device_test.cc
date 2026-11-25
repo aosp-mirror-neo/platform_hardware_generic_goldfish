@@ -45,6 +45,9 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
     sys.EnvSet("PULSE_RUNTIME_PATH", "/run/user/cat/audio");
     sys.EnvSet("HOME", "/home/user");
     sys.EnvSet("AEMU_UPLOAD_CONSENT", "never");
+    sys.EnvSet("TMPDIR", "/host/tmpdir");
+    sys.EnvSet("TEMP", "/host/temp");
+    sys.EnvSet("TMP", "/host/tmp");
     sys.EnvSet("UNALLOWED_SECRET_VAR", "should_not_be_passed");
 
     FakeEmulator emu;

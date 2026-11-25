@@ -53,6 +53,7 @@ struct UserPaths {
     fs::path avd_directory;
     fs::path sdk_directory;
     fs::path discovery_directory;
+    fs::path netsim_discovery_directory;
     fs::path tmp_directory;
     // True when `user_directory` resolves to the shared Android user directory
     // (`$ANDROID_PREFS_ROOT`, `$ANDROID_SDK_HOME`, or `$HOME/.android`) rather

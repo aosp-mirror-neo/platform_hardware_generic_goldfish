@@ -14,6 +14,7 @@
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
+#include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
 #include "android/status/status_matcher_macros.h"
@@ -232,6 +233,20 @@ TEST(AvdInfoDeviceTest, EscapesCommasInAvdDir) {
                             HasSubstr(",avd_dir=/home/Doe,, Jane/.android/avd/test.avd,")));
 }
 
+TEST(AvdInfoDeviceTest, EscapesCommasAndNonAsciiInTmpDir) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    FakeEmulator emu;
+    emu.user_paths().tmp_directory = "/home/Doe, Jane/测试_🚀_é/tmp";
+
+    AvdInfoDevice dev(/*factory_boot=*/false);
+    EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ElementsAre(Eq("-device"),
+                            HasSubstr(",tmp_dir=/home/Doe,, Jane/测试_🚀_é/tmp,")));
+}
+
 namespace {
 
 using ::goldfish::metrics::MetricsWriterType;
@@ -243,7 +258,7 @@ std::vector<std::string> GetQemuParametersWithMetrics(MetricsConfig metrics_conf
     FakeEmulator emu;
     const EmulatorPorts ports{};
     const ChardevEndpoints chardev_endpoints{};
-    const UserPaths user_paths{};
+    const UserPaths user_paths{.tmp_directory = "/tmp/fake-emulator-tmp"};
     const AndroidOptions opts{};
     const EmulatorConfig config(ports, chardev_endpoints, std::move(metrics_config), user_paths,
                                 emu.emulator_paths(), emu.mock_avd(), opts, emu.feature_flags(),
@@ -293,7 +308,7 @@ std::string GetAvdStartProperties(const AndroidOptions& opts,
     FakeEmulator emu;
     const EmulatorPorts ports{};
     const ChardevEndpoints chardev_endpoints{};
-    const UserPaths user_paths{};
+    const UserPaths user_paths{.tmp_directory = "/tmp/fake-emulator-tmp"};
     const EmulatorConfig config(ports, chardev_endpoints, MetricsConfig{}, user_paths,
                                 emu.emulator_paths(), emu.mock_avd(), opts, emu.feature_flags(),
                                 emu.gpu_selection(), std::move(host_timezone), {});

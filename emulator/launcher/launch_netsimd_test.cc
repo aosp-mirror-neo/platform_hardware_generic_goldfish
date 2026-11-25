@@ -82,6 +82,7 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointSuccess) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/"localhost:1234",
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [&](const std::string& endpoint, absl::Duration connect_deadline,
                 absl::Duration probe_deadline) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -91,7 +92,9 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointSuccess) {
                 return CreateDummyConnection(endpoint);
             },
             /*ini_reader_fn=*/
-            []() { return NetsimIniEndpoints{.ws_endpoint = "localhost:9999"}; });
+            [](const std::filesystem::path&) {
+                return NetsimIniEndpoints{.ws_endpoint = "localhost:9999"};
+            });
 
     auto result = connector.Run();
     ASSERT_TRUE(result.ok());
@@ -113,12 +116,13 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointFailure) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/"localhost:1234",
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [](const std::string&, absl::Duration,
                absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::UnavailableError("connection failed");
             },
-            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
+            /*ini_reader_fn=*/[](const std::filesystem::path&) { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -140,6 +144,7 @@ TEST_F(NetsimConnectorTest, ExistingPortConnectSuccess) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [&](const std::string& endpoint, absl::Duration connect_deadline,
                 absl::Duration probe_deadline) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -149,7 +154,7 @@ TEST_F(NetsimConnectorTest, ExistingPortConnectSuccess) {
                 return CreateDummyConnection(endpoint);
             },
             /*ini_reader_fn=*/
-            []() {
+            [](const std::filesystem::path&) {
                 return NetsimIniEndpoints{
                     .grpc_endpoint = "localhost:8554",
                     .ws_endpoint = "localhost:8888",
@@ -167,7 +172,7 @@ TEST_F(NetsimConnectorTest, ExistingPortConnectSuccess) {
 
 TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
     int read_count = 0;
-    auto ini_reader = [&]() -> NetsimIniEndpoints {
+    auto ini_reader = [&](const std::filesystem::path&) -> NetsimIniEndpoints {
         ++read_count;
         if (read_count == 1) {
             return {.grpc_endpoint = "localhost:8554", .ws_endpoint = "localhost:8881"};
@@ -186,6 +191,7 @@ TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [&](const std::string& endpoint, absl::Duration,
                 absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -208,7 +214,7 @@ TEST_F(NetsimConnectorTest, ExistingPortDeadRetryAndLaunchNewInstance) {
 
 TEST_F(NetsimConnectorTest, FreshLaunchSuccessWhenNoExistingPort) {
     int read_count = 0;
-    auto ini_reader = [&]() -> NetsimIniEndpoints {
+    auto ini_reader = [&](const std::filesystem::path&) -> NetsimIniEndpoints {
         ++read_count;
         if (read_count <= 2) {
             return {};  // Port not yet written
@@ -226,6 +232,7 @@ TEST_F(NetsimConnectorTest, FreshLaunchSuccessWhenNoExistingPort) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [&](const std::string& endpoint, absl::Duration connect_deadline,
                 absl::Duration probe_deadline) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -253,12 +260,13 @@ TEST_F(NetsimConnectorTest, ProcessLaunchFailureReturnsError) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [](const std::string&, absl::Duration,
                absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::InternalError("Should not be called");
             },
-            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
+            /*ini_reader_fn=*/[](const std::filesystem::path&) { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -269,7 +277,7 @@ TEST_F(NetsimConnectorTest, ProcessLaunchFailureReturnsError) {
 TEST_F(NetsimConnectorTest, NewlyLaunchedConnectionFailureReturnsError) {
     int launch_count = 0;
     int read_count = 0;
-    auto ini_reader = [&]() -> NetsimIniEndpoints {
+    auto ini_reader = [&](const std::filesystem::path&) -> NetsimIniEndpoints {
         ++read_count;
         if (read_count == 1) {
             return {.grpc_endpoint = "localhost:8554"};
@@ -285,6 +293,7 @@ TEST_F(NetsimConnectorTest, NewlyLaunchedConnectionFailureReturnsError) {
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [](const std::string& endpoint, absl::Duration,
                absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -303,7 +312,7 @@ TEST_F(NetsimConnectorTest, WaitForNewPortSkipsStalePortStillInIniAfterRelaunch)
     int read_count = 0;
     // Read 1 is the existing port. Reads 2 and 3 come after the launch, before
     // the new netsimd has rewritten netsim.ini.
-    auto ini_reader = [&]() -> NetsimIniEndpoints {
+    auto ini_reader = [&](const std::filesystem::path&) -> NetsimIniEndpoints {
         return {.grpc_endpoint = (++read_count <= 3 ? "localhost:8554" : "localhost:8556")};
     };
 
@@ -317,6 +326,7 @@ TEST_F(NetsimConnectorTest, WaitForNewPortSkipsStalePortStillInIniAfterRelaunch)
             },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [&](const std::string& endpoint, absl::Duration,
                 absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -342,12 +352,13 @@ TEST_F(NetsimConnectorTest, ShuttingDownAbortsCleanly) {
             /*launch_netsimd_on_loop=*/[]() { return absl::InternalError("Should not be called"); },
             shutting_down_,
             /*force_existing_netsimd_endpoint=*/std::nullopt,
+            /*discovery_dir=*/{},
             /*connect_fn=*/
             [](const std::string&, absl::Duration,
                absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
                 return absl::InternalError("Should not be called");
             },
-            /*ini_reader_fn=*/[]() { return NetsimIniEndpoints{}; });
+            /*ini_reader_fn=*/[](const std::filesystem::path&) { return NetsimIniEndpoints{}; });
 
     auto result = connector.Run();
     EXPECT_FALSE(result.ok());
@@ -752,7 +763,8 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointRejectsUnrelatedGrpcServerWithoutLau
                 return absl::InternalError("Should not launch for explicit endpoint");
             },
             shutting_down_,
-            /*force_existing_netsimd_endpoint=*/unrelated_server.Endpoint(), ConnectWithTestBudget);
+            /*force_existing_netsimd_endpoint=*/unrelated_server.Endpoint(),
+            /*discovery_dir=*/{}, ConnectWithTestBudget);
     auto conn = connector.Run();
     EXPECT_FALSE(launch_called);
     EXPECT_THAT(conn, IsProbeFailure(absl::StatusCode::kUnimplemented, unrelated_server.Endpoint(),
@@ -774,7 +786,8 @@ TEST_F(NetsimConnectorTest, ExplicitEndpointVerifiesResponsiveNetsimdWithoutLaun
                 return absl::InternalError("Should not launch for explicit endpoint");
             },
             shutting_down_,
-            /*force_existing_netsimd_endpoint=*/netsim_server.Endpoint(), ConnectWithTestBudget);
+            /*force_existing_netsimd_endpoint=*/netsim_server.Endpoint(),
+            /*discovery_dir=*/{}, ConnectWithTestBudget);
     auto conn = connector.Run();
     ASSERT_OK(conn);
     EXPECT_NE(conn->grpc_client, nullptr);
@@ -869,7 +882,6 @@ class NetsimIniDiscoveryTest : public ::testing::Test {
     void SetUp() override {
         discovery_dir_ = test_system_.GetTempRoot()->Path() / "discovery";
         ASSERT_OK(android::base::file::mkdir_recursive(discovery_dir_, 0755));
-        test_system_.EnvSet("TMPDIR", discovery_dir_.string());
         ini_path_ = discovery_dir_ / "netsim.ini";
     }
 
@@ -885,7 +897,7 @@ class NetsimIniDiscoveryTest : public ::testing::Test {
                     return launch_fn();
                 },
                 shutting_down,
-                /*force_existing_netsimd_endpoint=*/std::nullopt,
+                /*force_existing_netsimd_endpoint=*/std::nullopt, discovery_dir_,
                 /*connect_fn=*/
                 [&](const std::string& endpoint, absl::Duration,
                     absl::Duration) -> absl::StatusOr<NetsimConnection_ptr> {
@@ -1025,7 +1037,7 @@ TEST_F(NetsimIniDiscoveryTest,
                 }
                 return absl::OkStatus();
             },
-            shutting_down, std::nullopt, ConnectWithTestBudget, ReadNetsimIni);
+            shutting_down, std::nullopt, discovery_dir_, ConnectWithTestBudget, ReadNetsimIni);
 
     auto conn = connector.Run();
     ASSERT_OK(conn);
@@ -1052,7 +1064,7 @@ TEST_F(NetsimIniDiscoveryTest, PostLaunchUnrelatedGrpcServerFailsWithoutSecondLa
                 }
                 return absl::OkStatus();
             },
-            shutting_down, std::nullopt, ConnectWithTestBudget, ReadNetsimIni);
+            shutting_down, std::nullopt, discovery_dir_, ConnectWithTestBudget, ReadNetsimIni);
 
     auto conn = connector.Run();
     EXPECT_THAT(conn,
@@ -1076,7 +1088,7 @@ TEST_F(NetsimIniDiscoveryTest, ReusesResponsiveNetsimdOnIniPortWithoutRelaunchin
                 ++launch_count;
                 return absl::InternalError("Should not launch when netsimd is alive");
             },
-            shutting_down, std::nullopt, ConnectWithTestBudget, ReadNetsimIni);
+            shutting_down, std::nullopt, discovery_dir_, ConnectWithTestBudget, ReadNetsimIni);
 
     auto conn = connector.Run();
     ASSERT_OK(conn);
@@ -1091,47 +1103,15 @@ TEST_F(NetsimIniDiscoveryTest, HandlesNonAsciiDiscoveryPath) {
         GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
     }
 
-    const std::filesystem::path non_ascii_dir =
-            test_system_.GetTempRoot()->Path() / std::u8string_view(u8"测试_🚀_é");
-    ASSERT_OK(android::base::file::mkdir_recursive(non_ascii_dir, 0755));
-    test_system_.EnvSet("TMPDIR", non_ascii_dir.string());
-    ini_path_ = non_ascii_dir / "netsim.ini";
+    discovery_dir_ = test_system_.GetTempRoot()->Path() / std::u8string_view(u8"测试_🚀_é");
+    ASSERT_OK(android::base::file::mkdir_recursive(discovery_dir_, 0755));
+    ini_path_ = discovery_dir_ / "netsim.ini";
     ASSERT_TRUE(WriteNetsimIni(ini_path_, "8554"));
 
     const ConnectorRunResult result = RunExpectingNoLaunch();
     ASSERT_OK(result.status);
     EXPECT_EQ(result.launch_count, 0);
     EXPECT_THAT(result.connected_endpoints, testing::ElementsAre("localhost:8554"));
-}
-
-TEST_F(NetsimIniDiscoveryTest,
-       ResolvesDiscoveryDirMatchingNetsimdWithoutAndroidEmulatorDiscoveryDir) {
-    // 1. TMPDIR overrides OS discovery root without appending an OS subdir.
-    test_system_.EnvSet("TMPDIR", "/custom/tmpdir");
-    test_system_.EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", "/ignored/discovery_dir");
-    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/custom/tmpdir"));
-
-    // 2. When TMPDIR is unset, matches netsimd (src/common/src/util/os_utils.rs)
-    // and ignores ANDROID_EMULATOR_DISCOVERY_DIR.
-    test_system_.EnvSet("TMPDIR", "");
-#if defined(_WIN32)
-    test_system_.EnvSet("LOCALAPPDATA", "C:/Users/Test/AppData/Local");
-    EXPECT_EQ(GetNetsimDiscoveryDir(),
-              std::filesystem::path("C:/Users/Test/AppData/Local") / "Temp");
-    test_system_.EnvSet("LOCALAPPDATA", "");
-    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp") / "Temp");
-#elif defined(__APPLE__)
-    test_system_.EnvSet("HOME", "/Users/tester");
-    EXPECT_EQ(GetNetsimDiscoveryDir(),
-              std::filesystem::path("/Users/tester/Library/Caches/TemporaryItems"));
-    test_system_.EnvSet("HOME", "");
-    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp/Library/Caches/TemporaryItems"));
-#elif defined(__linux__)
-    test_system_.EnvSet("XDG_RUNTIME_DIR", "/run/user/1000");
-    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/run/user/1000"));
-    test_system_.EnvSet("XDG_RUNTIME_DIR", "");
-    EXPECT_EQ(GetNetsimDiscoveryDir(), std::filesystem::path("/tmp"));
-#endif
 }
 
 TEST_F(NetsimIniDiscoveryTest, ReadsGrpcAndWebSocketEndpointsFromIni) {
@@ -1141,7 +1121,7 @@ TEST_F(NetsimIniDiscoveryTest, ReadsGrpcAndWebSocketEndpointsFromIni) {
         ini.SetString("grpc.port", "8554");
         ini.SetString("http.port", "5678");
         ASSERT_TRUE(ini.Write());
-        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        const NetsimIniEndpoints endpoints = ReadNetsimIni(discovery_dir_);
         EXPECT_EQ(endpoints.grpc_endpoint, "localhost:8554");
         EXPECT_TRUE(endpoints.ws_endpoint.empty());
     }
@@ -1150,7 +1130,7 @@ TEST_F(NetsimIniDiscoveryTest, ReadsGrpcAndWebSocketEndpointsFromIni) {
         ini.SetString("grpc.port", "127.0.0.1:8554");
         ini.SetString("ws.port", "[::1]:9012");
         ASSERT_TRUE(ini.Write());
-        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        const NetsimIniEndpoints endpoints = ReadNetsimIni(discovery_dir_);
         EXPECT_EQ(endpoints.grpc_endpoint, "127.0.0.1:8554");
         EXPECT_EQ(endpoints.ws_endpoint, "[::1]:9012");
     }
@@ -1159,7 +1139,7 @@ TEST_F(NetsimIniDiscoveryTest, ReadsGrpcAndWebSocketEndpointsFromIni) {
         ini.SetString("grpc.port", "8554");
         ini.SetString("ws.port", "localhost.attacker.example:9012");
         ASSERT_TRUE(ini.Write());
-        const NetsimIniEndpoints endpoints = ReadNetsimIni();
+        const NetsimIniEndpoints endpoints = ReadNetsimIni(discovery_dir_);
         EXPECT_EQ(endpoints.grpc_endpoint, "localhost:8554");
         EXPECT_TRUE(endpoints.ws_endpoint.empty());
     }
@@ -1171,7 +1151,7 @@ TEST_F(NetsimIniDiscoveryTest, RejectsSymlinkNetsimIni) {
     ASSERT_TRUE(WriteNetsimIni(target_ini, "8554"));
     ASSERT_EQ(::symlink(target_ini.c_str(), ini_path_.c_str()), 0);
 
-    const NetsimIniEndpoints endpoints = ReadNetsimIni();
+    const NetsimIniEndpoints endpoints = ReadNetsimIni(discovery_dir_);
     EXPECT_TRUE(endpoints.grpc_endpoint.empty());
     EXPECT_TRUE(endpoints.ws_endpoint.empty());
 }

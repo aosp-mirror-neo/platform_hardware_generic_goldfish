@@ -41,6 +41,7 @@
 #include "android/crashreport/breadcrumbs/breadcrumb_processor.h"
 #include "android/crashreport/breadcrumbs/trace_renderer_factory.h"
 #include "android/crashreport/crash_system.h"
+#include "android/goldfish/config_dirs.h"
 #include "base/files/file_path.h"
 #include "client/settings.h"
 #include "emulator/crashreport/tool/annotation_extractor.h"
@@ -281,7 +282,8 @@ int main(int argc, char* argv[]) {
             "reports.\n\n"
             "The local crash database is located at:\n"
             "%v",
-            android::crashreport::CrashSystem::DatabaseDirectory()));
+            android::crashreport::CrashSystem::ResolveDatabaseDirectory(
+                    android::goldfish::ConfigDirs::GetTempDirectory())));
     absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
     if (!ValidateMinidumpOptionFlag("format", absl::GetFlag(FLAGS_format), "summary",

@@ -46,8 +46,7 @@ struct NetsimConnectionResult {
     std::string ws_endpoint;
 };
 
-std::filesystem::path GetNetsimDiscoveryDir();
-NetsimIniEndpoints ReadNetsimIni();
+NetsimIniEndpoints ReadNetsimIni(const std::filesystem::path& discovery_dir);
 
 absl::StatusOr<::goldfish::async::LaunchConfig> netsimd_launch_config(
         const std::filesystem::path& netsim_binary, const AndroidOptions& opts,
@@ -59,10 +58,11 @@ class NetsimConnector {
     using ConnectFn = std::function<absl::StatusOr<NetsimConnection_ptr>(
             const std::string& endpoint, absl::Duration connect_deadline,
             absl::Duration probe_deadline)>;
-    using IniReaderFn = std::function<NetsimIniEndpoints()>;
+    using IniReaderFn = std::function<NetsimIniEndpoints(const std::filesystem::path&)>;
 
     NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop, const std::atomic<bool>& shutting_down,
                     std::optional<std::string> force_existing_netsimd_endpoint,
+                    std::filesystem::path discovery_dir,
                     ConnectFn connect_fn = ConnectToNetsim,
                     IniReaderFn ini_reader_fn = ReadNetsimIni);
 
@@ -79,6 +79,7 @@ class NetsimConnector {
     LaunchNetsimdFn launch_netsimd_fn_;
     const std::atomic<bool>& shutting_down_;
     std::optional<std::string> force_existing_netsimd_endpoint_;
+    std::filesystem::path discovery_dir_;
     ConnectFn connect_fn_;
     IniReaderFn read_netsimd_ini_fn_;
 };

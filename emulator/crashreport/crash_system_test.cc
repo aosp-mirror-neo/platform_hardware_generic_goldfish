@@ -51,6 +51,7 @@
 #include "android/crashreport/crash_reporter.h"
 #include "android/status/status_matcher_macros.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 
 namespace android::crashreport {
 namespace {
@@ -72,71 +73,103 @@ class DisabledCrashReportingSystem : public TestSystem {
     bool GetEnableCrashReporting() const override { return false; }
 };
 
-TEST(CrashSystemTest, EnsureDatabaseDirectoryCreatesMissingParents) {
+TEST(CrashSystemTest, CheckDatabaseDirectoryAcceptsExistingNonAsciiDirectory) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
     TestTempDir temp_dir("crash_system_test");
-    // Like /tmp/crash-report.db on a Windows drive without C:\tmp, under a non-ASCII directory.
-    const fs::path missing_parent =
-            temp_dir.Path() / fs::path(std::u8string_view(u8"täst_中文_🚀"));
-    const fs::path database_path = missing_parent / "tmp" / "crash-report.db";
+    const fs::path database_path = temp_dir.Path() / "täst_中文_🚀" / "crash-report.db";
+    ASSERT_OK(file::EnsurePrivateDir(database_path));
 
-    ASSERT_OK_AND_ASSIGN(fs::path created, CrashSystem::EnsureDatabaseDirectory(database_path));
-
-    EXPECT_TRUE(created.is_absolute());
-    EXPECT_TRUE(file::is_dir(created));
-    EXPECT_TRUE(file::is_dir(database_path));
-#ifndef _WIN32
-    ASSERT_OK_AND_ASSIGN(unsigned parent_mode, file::mode(missing_parent));
-    EXPECT_EQ(parent_mode & 0777U, 0700U);
-    ASSERT_OK_AND_ASSIGN(unsigned database_mode, file::mode(database_path));
-    EXPECT_EQ(database_mode & 0777U, 0700U);
-#endif
+    ASSERT_OK_AND_ASSIGN(fs::path checked, CrashSystem::CheckDatabaseDirectory(database_path));
+    EXPECT_TRUE(checked.is_absolute());
+    EXPECT_TRUE(file::is_dir(checked));
 }
 
-TEST(CrashSystemTest, EnsureDatabaseDirectoryAcceptsExistingDirectory) {
+TEST(CrashSystemTest, CheckDatabaseDirectoryRejectsEmptyOrMissingPathWithoutCreating) {
     TestTempDir temp_dir("crash_system_test");
-    const fs::path database_path = temp_dir.Path() / "crash-report.db";
-    ASSERT_TRUE(temp_dir.MakeSubDir("crash-report.db"));
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(fs::path{}),
+                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(kCrashDatabaseEnvVar)));
 
-    EXPECT_OK(CrashSystem::EnsureDatabaseDirectory(database_path));
-    EXPECT_OK(CrashSystem::EnsureDatabaseDirectory(database_path));
-    EXPECT_TRUE(file::is_dir(database_path));
+    const fs::path missing_path = temp_dir.Path() / "missing_parent" / "crash-report.db";
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(missing_path),
+                StatusIs(absl::StatusCode::kNotFound,
+                         AllOf(HasSubstr(missing_path.string()), HasSubstr("does not exist"))));
+    EXPECT_FALSE(file::exists(missing_path));
+    EXPECT_FALSE(file::exists(missing_path.parent_path()));
 }
 
-TEST(CrashSystemTest, EnsureDatabaseDirectoryRejectsRegularFile) {
+TEST(CrashSystemTest, CheckDatabaseDirectoryRejectsRegularFile) {
     TestTempDir temp_dir("crash_system_test");
     const fs::path database_path = temp_dir.Path() / "crash-report.db";
     ASSERT_TRUE(temp_dir.MakeSubFile("crash-report.db"));
 
-    EXPECT_THAT(CrashSystem::EnsureDatabaseDirectory(database_path),
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(database_path),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          AllOf(HasSubstr(database_path.string()),
                                HasSubstr("exists but is not a directory"))));
     EXPECT_TRUE(file::is_file(database_path));
 }
 
-TEST(CrashSystemTest, EnsureDatabaseDirectoryReportsPathItCannotCreate) {
-#ifdef _WIN32
-    // mkdir_recursive() calls the throwing fs::exists(), which recent Windows
-    // versions can make throw for a path below a regular file.
-    GTEST_SKIP() << "Runs on POSIX only.";
-#endif
-    TestTempDir temp_dir("crash_system_test");
-    ASSERT_TRUE(temp_dir.MakeSubFile("not-a-directory"));
-    const fs::path database_path = temp_dir.Path() / "not-a-directory" / "crash-report.db";
+TEST(CrashSystemTest, CheckDatabaseDirectoryRejectsSymlink) {
+    TestTempDir temp_dir("crash_system_symlink");
+    const fs::path real_dir = temp_dir.Path() / "real_db";
+    const fs::path link_dir = temp_dir.Path() / "link_db";
+    ASSERT_OK(file::EnsurePrivateDir(real_dir));
+    std::error_code ec;
+    fs::create_directory_symlink(real_dir, link_dir, ec);
+    if (ec) {
+        GTEST_SKIP() << "Cannot create directory symlink: " << ec.message();
+    }
 
-    auto created = CrashSystem::EnsureDatabaseDirectory(database_path);
-
-    ASSERT_FALSE(created.ok());
-    EXPECT_THAT(created.status().message(),
-                AllOf(HasSubstr("Cannot create crash report database directory"),
-                      HasSubstr(database_path.string()), HasSubstr(kCrashDatabaseEnvVar)));
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(link_dir),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("symlink")));
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(link_dir / ""),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("symlink")));
+    EXPECT_THAT(CrashSystem::CheckDatabaseDirectory(link_dir / "."),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("symlink")));
 }
 
-TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidConsent) {
+TEST(CrashSystemTest, ResolveDatabaseDirectoryHonorsEnvAndEmptyTempDir) {
+    TestSystem sys("");
+    EXPECT_TRUE(CrashSystem::ResolveDatabaseDirectory(fs::path{}).empty());
+
+    const fs::path ascii_temp = fs::path("/tmp/custom_tmp");
+    const fs::path ascii_resolved = CrashSystem::ResolveDatabaseDirectory(ascii_temp);
+    EXPECT_EQ(ascii_resolved.parent_path(), ascii_temp);
+    EXPECT_THAT(ascii_resolved.filename().string(), ::testing::StartsWith("emu-dev-crash-"));
+
+    sys.EnvSet(std::string(kCrashDatabaseEnvVar), "/explicit/crash.db");
+    EXPECT_EQ(CrashSystem::ResolveDatabaseDirectory(ascii_temp), fs::path("/explicit/crash.db"));
+    sys.EnvSet(std::string(kCrashDatabaseEnvVar), "");
+
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    const fs::path utf8_temp = fs::path("/tmp") / "täst_中文_🚀";
+    const fs::path utf8_resolved = CrashSystem::ResolveDatabaseDirectory(utf8_temp);
+    EXPECT_EQ(utf8_resolved.parent_path(), utf8_temp);
+    EXPECT_THAT(utf8_resolved.filename().string(), ::testing::StartsWith("emu-dev-crash-"));
+}
+
+TEST(CrashSystemTest, ConfigFromEnvAllowsUnsetDatabaseWhenCrashReportingDisabled) {
+    DisabledCrashReportingSystem sys;
+    ASSERT_OK_AND_ASSIGN(const CrashSystem::Config config,
+                         CrashSystem::Config::FromEnv(ProcessType::kQemu));
+    EXPECT_TRUE(config.database_directory.empty());
+    auto crash_system = CrashSystem::Create();
+    EXPECT_OK(crash_system->Initialize(config));
+    EXPECT_FALSE(crash_system->Active());
+}
+
+TEST(CrashSystemTest, ConfigFromEnvRequiresDatabaseEnvVarAndWarnsOnInvalidConsent) {
     TestSystem sys("");
     const fs::path ascii_or_latin_handler = fs::path("/sdk/Télévision/crashpad_handler");
     const fs::path ascii_or_latin_db = fs::path("/tmp/Télévision/crash.db");
     sys.EnvSet(std::string(kCrashpadHandlerEnvVar), ascii_or_latin_handler.string());
+    EXPECT_THAT(CrashSystem::Config::FromEnv(ProcessType::kQemu),
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr(kCrashDatabaseEnvVar)));
+
     sys.EnvSet(std::string(kCrashDatabaseEnvVar), ascii_or_latin_db.string());
     sys.EnvSet(std::string(kMetricsSessionIdEnvVar), "11111111-2222-3333-4444-555555555555");
 
@@ -145,7 +178,8 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidCo
         EXPECT_CALL(mock_log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
         mock_log.StartCapturingLogs();
 
-        const CrashSystem::Config config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
+        ASSERT_OK_AND_ASSIGN(const CrashSystem::Config config,
+                             CrashSystem::Config::FromEnv(ProcessType::kQemu));
         EXPECT_EQ(config.handler_path, ascii_or_latin_handler);
         EXPECT_EQ(config.database_directory, ascii_or_latin_db);
         EXPECT_EQ(config.process_type, ProcessType::kQemu);
@@ -154,11 +188,17 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidCo
     }
 
     sys.EnvSet(std::string(kUploadConsentEnvVar), "NEVER");
-    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::NEVER);
+    ASSERT_OK_AND_ASSIGN(CrashSystem::Config never_cfg,
+                         CrashSystem::Config::FromEnv(ProcessType::kQemu));
+    EXPECT_EQ(never_cfg.upload_consent, Consent::NEVER);
     sys.EnvSet(std::string(kUploadConsentEnvVar), "always");
-    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::ALWAYS);
+    ASSERT_OK_AND_ASSIGN(CrashSystem::Config always_cfg,
+                         CrashSystem::Config::FromEnv(ProcessType::kQemu));
+    EXPECT_EQ(always_cfg.upload_consent, Consent::ALWAYS);
     sys.EnvSet(std::string(kUploadConsentEnvVar), "Ask");
-    EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, Consent::ASK);
+    ASSERT_OK_AND_ASSIGN(CrashSystem::Config ask_cfg,
+                         CrashSystem::Config::FromEnv(ProcessType::kQemu));
+    EXPECT_EQ(ask_cfg.upload_consent, Consent::ASK);
 
     // Garbled AEMU_UPLOAD_CONSENT logs a warning and returns std::nullopt (failing closed).
     sys.EnvSet(std::string(kUploadConsentEnvVar), "bogus_consent");
@@ -169,7 +209,9 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidCo
                                         HasSubstr("'always', 'ask', or 'never'"))))
                 .Times(1);
         mock_log.StartCapturingLogs();
-        EXPECT_EQ(CrashSystem::Config::FromEnv(ProcessType::kQemu).upload_consent, std::nullopt);
+        ASSERT_OK_AND_ASSIGN(CrashSystem::Config bogus_cfg,
+                             CrashSystem::Config::FromEnv(ProcessType::kQemu));
+        EXPECT_EQ(bogus_cfg.upload_consent, std::nullopt);
     }
 
     // Some Windows CI bots still run Windows Server 2019 (build 10.0.17763),
@@ -184,7 +226,8 @@ TEST(CrashSystemTest, ConfigFromEnvReadsChildProcessVariablesAndWarnsOnInvalidCo
         sys.EnvSet(std::string(kCrashDatabaseEnvVar), utf8_db.string());
         sys.EnvSet(std::string(kUploadConsentEnvVar), "always");
 
-        const CrashSystem::Config config = CrashSystem::Config::FromEnv(ProcessType::kQemu);
+        ASSERT_OK_AND_ASSIGN(const CrashSystem::Config config,
+                             CrashSystem::Config::FromEnv(ProcessType::kQemu));
         EXPECT_EQ(config.handler_path, utf8_handler);
         EXPECT_EQ(config.database_directory, utf8_db);
     }
@@ -255,6 +298,7 @@ TEST(CrashSystemTest, UploadEntriesSettlesIneligibleDumpsProtectsActiveSessionsA
     TestSystem sys("");
     TestTempDir temp_dir("crash_system_upload_entries");
     const fs::path db_dir = temp_dir.Path() / "Télévision" / "crash.db";
+    ASSERT_OK(file::EnsurePrivateDir(db_dir));
 #ifdef _WIN32
     const fs::path handler_path(
             android::base::Bazel::RunfilesPath("crashpad+/handler/crashpad_handler.exe"));

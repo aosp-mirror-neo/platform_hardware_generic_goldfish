@@ -7,7 +7,7 @@
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `ConfigDirs` | `@goldfish//emulator/libs/config_dirs` | `include/android/goldfish/config_dirs.h` | Resolves host user/AVD/SDK roots (`GetUserDirectory`, `GetSharedUserDirectory`, `GetAvdRootDirectory`, `GetSdkRootDirectory`) and ephemeral temporary root (`GetTempDirectory`). |
+| `ConfigDirs` | `@goldfish//emulator/libs/config_dirs` | `include/android/goldfish/config_dirs.h` | Resolves host user/AVD/SDK roots (`GetUserDirectory`, `GetSharedUserDirectory`, `GetAvdRootDirectory`, `GetSdkRootDirectory`), netsim discovery root (`GetNetsimDiscoveryDirectory`), and ephemeral temporary root (`GetTempDirectory`). |
 
 ## Critical Infrastructure
 * **Launcher & Host CLI Boundary:** Visibility on `//emulator/libs/config_dirs` is restricted to the launcher, standalone host tools, and host gRPC client discovery; it is intentionally excluded from `//emulator/plugin/...` so QEMU plugins always consume explicit paths passed from the launcher.

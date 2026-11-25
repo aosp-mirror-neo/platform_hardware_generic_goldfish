@@ -24,6 +24,7 @@
 
 #include "android/crashreport/crash_system.h"
 #include "android/crashreport/crash_uploader.h"
+#include "android/goldfish/config_dirs.h"
 
 namespace android {
 namespace crashreport {
@@ -41,14 +42,19 @@ void PrintIneligibleSkipNotice(const crashpad::UUID& uuid) {
 bool CrashReportManager::Initialize() {
     if (mDb) return true;  // Already initialized
 
-    auto database_path = android::crashreport::CrashSystem::EnsureDatabaseDirectory(
-            android::crashreport::CrashSystem::DatabaseDirectory());
+    const std::filesystem::path raw_db_dir =
+            android::crashreport::CrashSystem::ResolveDatabaseDirectory(
+                    android::goldfish::ConfigDirs::GetTempDirectory());
+    auto database_path = android::crashreport::CrashSystem::CheckDatabaseDirectory(raw_db_dir);
     if (!database_path.ok()) {
-        LOG(ERROR) << "Failed to prepare crash database directory: " << database_path.status();
+        LOG(ERROR) << "Failed to locate crash database directory: " << database_path.status()
+                   << ". Set " << kCrashDatabaseEnvVar
+                   << " to an existing crash report database directory.";
         return false;
     }
     for (int i = 0; !mDb && i < 5; i++) {
-        mDb = crashpad::CrashReportDatabase::Initialize(::base::FilePath(*database_path));
+        mDb = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(*database_path));
         if (!mDb) {
             LOG(ERROR) << "Failed to initialize crash database, retrying in 1 second...";
             std::this_thread::sleep_for(std::chrono::seconds(1));

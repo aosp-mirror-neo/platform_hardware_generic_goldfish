@@ -79,7 +79,7 @@ class FakeEmulator {
     };
 
     EmulatorPaths mEmulatorPaths;
-    UserPaths mUserPaths;
+    UserPaths mUserPaths{.tmp_directory = "/tmp/fake-emulator-tmp"};
     SystemImagePaths mSystemImagePaths;
     std::unique_ptr<MockAvd> mMockAvd;
 

@@ -235,6 +235,17 @@ void avd_info_set_avd_dir(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).avd_content_path = dir;
 }
 
+void avd_info_set_tmp_dir(Object* obj, const char* value, Error** errp) {
+    fs::path dir(value != nullptr ? value : "");
+    if (dir.empty() || !android::base::file::is_dir(dir)) {
+        error_setg(errp, "tmp_dir specified is not a valid directory: %s",
+                   value != nullptr ? value : "");
+        return;
+    }
+
+    toMutableAvdProperties(obj).tmp_dir = std::move(dir);
+}
+
 void avd_info_set_build_sdk(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).build_sdk = value;
 }
@@ -449,6 +460,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add(oc, "avd_type", "int", nullptr, avd_info_set_avd_type, nullptr,
                               nullptr);
     object_class_property_add_str(oc, "avd_dir", nullptr, avd_info_set_avd_dir);
+    object_class_property_add_str(oc, "tmp_dir", nullptr, avd_info_set_tmp_dir);
 
     object_class_property_add_str(oc, "build_sdk", nullptr, avd_info_set_build_sdk);
     object_class_property_add_str(oc, "build_id", nullptr, avd_info_set_build_id);

@@ -47,12 +47,6 @@ constexpr std::string_view kAllowedEnvVars[] = {
     "SystemRoot",
     "WINDIR",
 
-    // Used by std::filesystem::temp_directory_path(), GLib (g_get_tmp_dir()),
-    // and QEMU (get_tmp_filename()) for temporary backing files.
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-
     // Used by CrashSystem::Config::FromEnv() in the QEMU plugin to tag
     // child-process minidumps with the resolved crash upload consent.
     "AEMU_UPLOAD_CONSENT",

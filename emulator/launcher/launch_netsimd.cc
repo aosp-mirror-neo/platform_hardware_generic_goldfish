@@ -36,7 +36,6 @@
 #include "absl/time/time.h"
 #include "google/protobuf/empty.pb.h"
 
-#include "android/base/system.h"
 #include "android/cmdline_option.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/goldfish/ini_file.h"
@@ -49,35 +48,6 @@
 namespace android::goldfish::netsim {
 
 namespace fs = std::filesystem;
-
-namespace {
-
-fs::path getEnvDir(std::string_view envvar, std::string_view subdir) {
-    if (std::string env_p = android::base::System::Get()->EnvGet(envvar); !env_p.empty()) {
-        return subdir.empty() ? fs::path(env_p) : (fs::path(env_p) / subdir);
-    }
-    LOG(WARNING) << "No discovery env for " << envvar << ", using tmp/";
-    return subdir.empty() ? fs::path("/tmp") : (fs::path("/tmp") / subdir);
-}
-
-}  // namespace
-
-fs::path GetNetsimDiscoveryDir() {
-    // $TMPDIR is the temp directory on buildbots (and Mac).
-    if (std::string test_env_p = android::base::System::Get()->EnvGet("TMPDIR");
-        !test_env_p.empty()) {
-        return fs::path(test_env_p);
-    }
-#if defined(_WIN32)
-    return getEnvDir("LOCALAPPDATA", "Temp");
-#elif defined(__linux__)
-    return getEnvDir("XDG_RUNTIME_DIR", "");
-#elif defined(__APPLE__)
-    return getEnvDir("HOME", "Library/Caches/TemporaryItems");
-#else
-#error This platform is not supported.
-#endif
-}
 
 namespace {
 
@@ -197,8 +167,11 @@ absl::Status VerifyNetsimdGrpcServer(
 
 }  // namespace
 
-NetsimIniEndpoints ReadNetsimIni() {
-    const fs::path ini_path = GetNetsimDiscoveryDir() / "netsim.ini";
+NetsimIniEndpoints ReadNetsimIni(const fs::path& discovery_dir) {
+    if (discovery_dir.empty()) {
+        return {};
+    }
+    const fs::path ini_path = discovery_dir / "netsim.ini";
     IniFile netsim_ini(ini_path);
     if (!ReadOwnedNetsimIni(ini_path, netsim_ini)) {
         VLOG(1) << "Failed to read netsim.ini";
@@ -314,10 +287,12 @@ absl::StatusOr<::goldfish::async::LaunchConfig> netsimd_launch_config(
 NetsimConnector::NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop,
                                  const std::atomic<bool>& shutting_down,
                                  std::optional<std::string> force_existing_netsimd_endpoint,
-                                 ConnectFn connect_fn, IniReaderFn ini_reader_fn)
+                                 std::filesystem::path discovery_dir, ConnectFn connect_fn,
+                                 IniReaderFn ini_reader_fn)
         : launch_netsimd_fn_(std::move(launch_netsimd_on_loop))
         , shutting_down_(shutting_down)
         , force_existing_netsimd_endpoint_(std::move(force_existing_netsimd_endpoint))
+        , discovery_dir_(std::move(discovery_dir))
         , connect_fn_(std::move(connect_fn))
         , read_netsimd_ini_fn_(std::move(ini_reader_fn)) {}
 
@@ -335,7 +310,7 @@ absl::StatusOr<NetsimConnectionResult> NetsimConnector::Run() {
         return NetsimConnectionResult{.grpc_client = std::move(conn)};
     }
 
-    NetsimIniEndpoints existing = read_netsimd_ini_fn_();
+    NetsimIniEndpoints existing = read_netsimd_ini_fn_(discovery_dir_);
     if (!existing.grpc_endpoint.empty()) {
         // Already running netsimd (or discovery file not cleaned up)
         VLOG(1) << "Found existing netsim.ini with gRPC endpoint: " << existing.grpc_endpoint;
@@ -385,7 +360,7 @@ absl::StatusOr<NetsimIniEndpoints> NetsimConnector::WaitForNewEndpoints(
     constexpr auto kPollInterval = std::chrono::milliseconds(50);
 
     while (absl::Now() < deadline && !shutting_down_) {
-        NetsimIniEndpoints fresh = read_netsimd_ini_fn_();
+        NetsimIniEndpoints fresh = read_netsimd_ini_fn_(discovery_dir_);
         if (!fresh.grpc_endpoint.empty() && fresh.grpc_endpoint != stale_grpc_endpoint) {
             VLOG(1) << "netsim.ini updated with new grpc.port: " << fresh.grpc_endpoint;
             return fresh;

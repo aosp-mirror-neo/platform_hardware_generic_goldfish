@@ -68,6 +68,7 @@ constexpr auto kSensitiveKeys = std::to_array<std::string_view>({
     "tls-ca",
     "tls-cer",
     "tls-key",
+    "tmp-dir",
     "token",
     "user-id",
 });

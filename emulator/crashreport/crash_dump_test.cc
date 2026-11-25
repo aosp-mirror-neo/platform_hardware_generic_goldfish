@@ -46,15 +46,48 @@ using android::crashreport::CrashSystem;
 
 class CrashTest : public ::testing::Test {
   protected:
+    static void SetUpTestSuite() {
+#ifndef _WIN32
+        absl::SetVLogLevel("*", 1);
+        sTempDir = std::make_unique<TestTempDir>("crash_test_db");
+        sDbPath = sTempDir->Path() / "测试_🚀_é" / "db";
+        std::filesystem::create_directories(sDbPath);
+        if (Bazel::InBazel()) {
+            const std::string crashpad_handler =
+                    Bazel::RunfilesPath("crashpad+/handler/crashpad_handler");
+            LOG(INFO) << "Using " << android::crashreport::kCrashpadHandlerEnvVar << ":"
+                      << crashpad_handler;
+            System::Get()->EnvSet(std::string(android::crashreport::kCrashpadHandlerEnvVar),
+                                  crashpad_handler);
+            System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar),
+                                  sDbPath.string());
+            const absl::Status status = CrashSystem::Get().Initialize({
+                .handler_path = crashpad_handler,
+                .database_directory = sDbPath,
+                .process_type = android::crashreport::ProcessType::kLauncher,
+            });
+            ASSERT_TRUE(status.ok()) << status;
+        }
+#endif
+    }
+
+    static void TearDownTestSuite() {
+#ifndef _WIN32
+        sTempDir.reset();
+        sDbPath.clear();
+        System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar), "");
+#endif
+    }
+
     void SetUp() override {
 #ifdef _WIN32
         // TODO(whollins,b/449212254): Fix this.
         GTEST_SKIP() << "crash report generation is currently broken on windows";
 #endif
-        absl::SetVLogLevel("*", 1);
-        mTempDir = std::make_unique<TestTempDir>("crash_test_db");
-        mDbPath = mTempDir->Path() / "测试_🚀_é" / "db";
-        std::filesystem::create_directories(mDbPath);
+        if (!Bazel::InBazel()) {
+            GTEST_SKIP() << "This test can only be run under Bazel";
+        }
+        mDbPath = sDbPath;
         System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar),
                               mDbPath.string());
         mCrashdatabase = InitializeCrashDatabase();
@@ -65,8 +98,6 @@ class CrashTest : public ::testing::Test {
     void TearDown() override {
         deleteReports();
         mCrashdatabase.reset();
-        mTempDir.reset();
-        System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar), "");
         System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), "");
         System::Get()->EnvSet(std::string(android::crashreport::kUploadConsentEnvVar), "");
     }
@@ -99,9 +130,8 @@ class CrashTest : public ::testing::Test {
                                   crashpad_handler);
         }
 
-        auto database_path = CrashSystem::DatabaseDirectory();
         auto crashDatabase =
-                crashpad::CrashReportDatabase::Initialize(base::FilePath(database_path));
+                crashpad::CrashReportDatabase::Initialize(base::FilePath(mDbPath.native()));
         if (crashDatabase && crashDatabase->GetSettings()) {
             crashDatabase->GetSettings()->SetUploadsEnabled(false);
         }
@@ -135,7 +165,8 @@ class CrashTest : public ::testing::Test {
         return false;
     }
 
-    std::unique_ptr<TestTempDir> mTempDir;
+    inline static std::unique_ptr<TestTempDir> sTempDir;
+    inline static fs::path sDbPath;
     fs::path mDbPath;
     std::unique_ptr<CrashReportDatabase> mCrashdatabase;
 };
