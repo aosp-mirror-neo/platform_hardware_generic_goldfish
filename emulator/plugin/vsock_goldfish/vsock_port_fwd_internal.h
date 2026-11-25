@@ -49,6 +49,11 @@ inline bool IsUnixForwarderAddress(std::string_view address) {
     return address.starts_with(kUnixForwarderPrefix);
 }
 
+template <typename IsBootCompletedFn>
+inline bool ShouldProbeGuestPort(bool wait_for_boot, IsBootCompletedFn&& is_boot_completed) {
+    return !wait_for_boot || std::forward<IsBootCompletedFn>(is_boot_completed)();
+}
+
 inline std::string BuildForwarderServerAddress(const char* address, int host_port) {
     const std::string_view host =
             (address != nullptr && address[0] != '\0') ? std::string_view(address) : "localhost";

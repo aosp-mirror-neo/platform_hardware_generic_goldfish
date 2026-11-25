@@ -320,7 +320,9 @@ class VSockProxyImpl {
                     if (!alive.lock()) {
                         return SocketPtr{};
                     }
-                    if (mGuestStatus.IsBootCompleted()) {
+                    if (goldfish::vsock::ShouldProbeGuestPort(mDevice->wait_for_boot, [this] {
+                            return mGuestStatus.IsBootCompleted();
+                        })) {
                         return goldfish::vsock::Connect(mDevice->guest_port, plug);
                     }
                     return SocketPtr{};
@@ -461,6 +463,14 @@ static void vsock_fwd_set_address(Object* obj, const char* value, Error** errp) 
     vsock_fwd_device->address = g_strdup(value);
 }
 
+static void vsock_fwd_set_wait_for_boot(Object* obj, bool value, Error** /*errp*/) {
+    VSOCK_FWD_DEV(obj)->wait_for_boot = value;
+}
+
+static void vsock_fwd_instance_init(Object* obj) {
+    VSOCK_FWD_DEV(obj)->wait_for_boot = true;
+}
+
 static void vsock_fwd_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add(oc, "host_port", "int", NULL, vsock_fwd_set_host_port, NULL, NULL);
     object_class_property_set_description(oc, "host_port", "The host side port.");
@@ -477,6 +487,11 @@ static void vsock_fwd_class_init(ObjectClass* oc, const void* data) {
             "The host endpoint to bind to: a hostname/IP (like localhost or 0.0.0.0) paired with "
             "host_port, or a unix:<path> socket address (unix:@<name> for Linux abstract sockets)");
 
+    object_class_property_add_bool(oc, "wait_for_boot", NULL, vsock_fwd_set_wait_for_boot);
+    object_class_property_set_description(
+            oc, "wait_for_boot",
+            "If true (default), delay probing the guest vsock port until boot completes.");
+
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = vsock_fwd_realize;
     dc->unrealize = vsock_fwd_unrealize;
@@ -486,6 +501,7 @@ static const TypeInfo vsock_fwd_type_info = {
     .name = TYPE_VSOCK_FWD,
     .parent = TYPE_DEVICE,
     .instance_size = sizeof(VSockFwdDev),
+    .instance_init = vsock_fwd_instance_init,
     .class_init = vsock_fwd_class_init,
 };
 

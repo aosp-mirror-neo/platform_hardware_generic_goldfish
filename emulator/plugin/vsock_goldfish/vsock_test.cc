@@ -822,6 +822,27 @@ TEST(VsockPortFwdTest, BindForwarderServerRejectsEmptyEndpoints) {
     EXPECT_EQ(bound.status().code(), absl::StatusCode::kInvalidArgument);
 }
 
+TEST(VsockPortFwdTest, ShouldProbeGuestPortRespectsWaitForBoot) {
+    int boot_checks = 0;
+    EXPECT_FALSE(ShouldProbeGuestPort(/*wait_for_boot=*/true, [&] {
+        ++boot_checks;
+        return false;
+    }));
+    EXPECT_EQ(boot_checks, 1);
+
+    EXPECT_TRUE(ShouldProbeGuestPort(/*wait_for_boot=*/true, [&] {
+        ++boot_checks;
+        return true;
+    }));
+    EXPECT_EQ(boot_checks, 2);
+
+    EXPECT_TRUE(ShouldProbeGuestPort(/*wait_for_boot=*/false, [&] {
+        ++boot_checks;
+        return false;
+    }));
+    EXPECT_EQ(boot_checks, 2);
+}
+
 TEST(VsockPortFwdTest, BuildForwarderServerAddressFormatsTcpAndUnix) {
     EXPECT_EQ(BuildForwarderServerAddress(nullptr, 5555), "localhost:5555");
     EXPECT_EQ(BuildForwarderServerAddress("", 5555), "localhost:5555");
