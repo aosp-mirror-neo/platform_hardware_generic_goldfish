@@ -57,7 +57,8 @@ class NetsimConnector {
   public:
     using LaunchNetsimdFn = std::function<absl::Status()>;
     using ConnectFn = std::function<absl::StatusOr<NetsimConnection_ptr>(
-            const std::string& endpoint, absl::Duration deadline)>;
+            const std::string& endpoint, absl::Duration connect_deadline,
+            absl::Duration probe_deadline)>;
     using IniReaderFn = std::function<NetsimIniEndpoints()>;
 
     NetsimConnector(LaunchNetsimdFn launch_netsimd_on_loop, const std::atomic<bool>& shutting_down,
@@ -68,7 +69,8 @@ class NetsimConnector {
     absl::StatusOr<NetsimConnectionResult> Run();
 
     static absl::StatusOr<NetsimConnection_ptr> ConnectToNetsim(const std::string& endpoint,
-                                                                absl::Duration connection_deadline);
+                                                                absl::Duration connect_deadline,
+                                                                absl::Duration probe_deadline);
 
   private:
     absl::StatusOr<NetsimIniEndpoints> WaitForNewEndpoints(std::string_view stale_grpc_endpoint,

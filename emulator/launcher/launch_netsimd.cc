@@ -32,6 +32,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "google/protobuf/empty.pb.h"
 
@@ -210,17 +211,21 @@ NetsimIniEndpoints ReadNetsimIni() {
 }
 
 absl::StatusOr<NetsimConnection_ptr> NetsimConnector::ConnectToNetsim(
-        const std::string& endpoint, absl::Duration connection_deadline) {
+        const std::string& endpoint, absl::Duration connect_deadline,
+        absl::Duration probe_deadline) {
     VLOG(1) << "Trying to connect to netsimd at: " << endpoint;
-    const auto rpc_deadline =
-            std::chrono::system_clock::now() + absl::ToChronoMilliseconds(connection_deadline);
     android::emulation::control::Endpoint endpoint_config;
     endpoint_config.set_target(endpoint);
 
     ASSIGN_OR_RETURN(auto client, android::emulation::control::EmulatorGrpcClientBuilder()
                                           .WithEndpoint(endpoint_config)
                                           .BuildBlocking());
-    RETURN_IF_ERROR(client->Connect(connection_deadline));
+    RETURN_IF_ERROR(client->Connect(connect_deadline));
+    // Start the probe RPC deadline after Connect() returns OK so gRPC channel
+    // creation and transport connection do not starve VerifyNetsimdGrpcServer().
+    // Both probe RPCs still share this single RPC deadline.
+    const auto rpc_deadline =
+            std::chrono::system_clock::now() + absl::ToChronoMilliseconds(probe_deadline);
     if (absl::Status probe = VerifyNetsimdGrpcServer(*client, rpc_deadline); !probe.ok()) {
         const std::string detail = probe.message().empty() ? absl::StatusCodeToString(probe.code())
                                                            : std::string(probe.message());
@@ -324,8 +329,9 @@ absl::StatusOr<NetsimConnectionResult> NetsimConnector::Run() {
     if (force_existing_netsimd_endpoint_ && !force_existing_netsimd_endpoint_->empty()) {
         VLOG(1) << "Trying to connect to existing netsimd at: "
                 << *force_existing_netsimd_endpoint_;
-        ASSIGN_OR_RETURN(auto conn,
-                         connect_fn_(*force_existing_netsimd_endpoint_, absl::Seconds(5)));
+        ASSIGN_OR_RETURN(auto conn, connect_fn_(*force_existing_netsimd_endpoint_,
+                                                /*connect_deadline=*/absl::Seconds(5),
+                                                /*probe_deadline=*/absl::Seconds(5)));
         return NetsimConnectionResult{.grpc_client = std::move(conn)};
     }
 
@@ -333,7 +339,8 @@ absl::StatusOr<NetsimConnectionResult> NetsimConnector::Run() {
     if (!existing.grpc_endpoint.empty()) {
         // Already running netsimd (or discovery file not cleaned up)
         VLOG(1) << "Found existing netsim.ini with gRPC endpoint: " << existing.grpc_endpoint;
-        auto conn = connect_fn_(existing.grpc_endpoint, absl::Seconds(5));
+        auto conn = connect_fn_(existing.grpc_endpoint, /*connect_deadline=*/absl::Seconds(5),
+                                /*probe_deadline=*/absl::Seconds(5));
         if (conn.ok()) {
             VLOG(1) << "Launcher connection to existing netsimd established at: "
                     << existing.grpc_endpoint;
@@ -358,7 +365,8 @@ absl::StatusOr<NetsimConnectionResult> NetsimConnector::Run() {
         LOG(WARNING) << "Failed to detect new netsimd port within 15s: " << fresh.status();
         return fresh.status();
     }
-    auto conn = connect_fn_(fresh->grpc_endpoint, absl::Seconds(5));
+    auto conn = connect_fn_(fresh->grpc_endpoint, /*connect_deadline=*/absl::Seconds(5),
+                            /*probe_deadline=*/absl::Seconds(5));
     if (conn.ok()) {
         VLOG(1) << "Launcher connection to netsim established at: " << fresh->grpc_endpoint;
         return NetsimConnectionResult{
