@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
@@ -32,6 +34,7 @@
 #include "absl/time/time.h"
 
 #include "android/emulation/control/absl_status_translate.h"
+#include "android/emulation/control/simple_async_grpc.h"
 #include "android/status/status_macros.h"
 #include "emulator/telnet/netsim_connection_provider.h"
 #include "goldfish/parsing/hexbin.h"
@@ -54,6 +57,8 @@ using SignalStrength = IModemSimulatorClient::SignalStrength;
 using SimStatus = IModemSimulatorClient::SimStatus;
 
 constexpr absl::Duration kDefaultRpcTimeout = absl::Seconds(2);
+// How often ~NetsimModemClient warns while it waits for in-flight async RPCs to finish.
+constexpr absl::Duration kAsyncShutdownWarningInterval = absl::Seconds(5);
 constexpr uint32_t kUnknownBer = 99U;
 
 class GrpcNetsimTransport final : public NetsimModemClient::Transport {
@@ -396,6 +401,38 @@ absl::Status VerifyCanTerminateSms(const ::netsim::cell::Cell& cell) {
     return absl::OkStatus();
 }
 
+std::optional<uint32_t> FindCellularChipInDevices(
+        const ::netsim::frontend::ListDeviceResponse& resp, const std::string_view avd_name) {
+    for (const auto& device : resp.devices()) {
+        if (device.name() != avd_name) {
+            continue;
+        }
+        for (const auto& chip : device.chips()) {
+            if (chip.kind() == ::netsim::common::ChipKind::CELLULAR) {
+                return chip.id();
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<uint32_t> FindCellularChipInCellList(const ::netsim::cell::ListCellsResponse& resp,
+                                                   const std::string_view avd_name) {
+    if (resp.cells_size() == 1 || (avd_name.empty() && resp.cells_size() > 0)) {
+        return resp.cells(0).id();
+    }
+    return std::nullopt;
+}
+
+std::vector<Call> ExtractCallsFromCell(const ::netsim::cell::Cell& cell) {
+    std::vector<Call> calls;
+    calls.reserve(static_cast<size_t>(cell.active_calls_size()));
+    for (const auto& active : cell.active_calls()) {
+        calls.push_back(FromNetsimCall(active));
+    }
+    return calls;
+}
+
 absl::StatusOr<uint32_t> DiscoverCellularChipId(NetsimModemClient::Transport& transport,
                                                 const std::string_view avd_name) {
     std::optional<uint32_t> discovered_id;
@@ -413,20 +450,7 @@ absl::StatusOr<uint32_t> DiscoverCellularChipId(NetsimModemClient::Transport& tr
         } else if (!status.ok()) {
             return status;
         } else {
-            for (const auto& device : resp.devices()) {
-                if (device.name() != avd_name) {
-                    continue;
-                }
-                for (const auto& chip : device.chips()) {
-                    if (chip.kind() == ::netsim::common::ChipKind::CELLULAR) {
-                        discovered_id = chip.id();
-                        break;
-                    }
-                }
-                if (discovered_id.has_value()) {
-                    break;
-                }
-            }
+            discovered_id = FindCellularChipInDevices(resp, avd_name);
         }
     }
 
@@ -436,9 +460,7 @@ absl::StatusOr<uint32_t> DiscoverCellularChipId(NetsimModemClient::Transport& tr
         const ::netsim::cell::ListCellsRequest req;
         ::netsim::cell::ListCellsResponse resp;
         RETURN_IF_ERROR(GrpcStatusToAbslStatus(cell_stub->List(context.get(), req, &resp)));
-        if (resp.cells_size() == 1 || (avd_name.empty() && resp.cells_size() > 0)) {
-            discovered_id = resp.cells(0).id();
-        }
+        discovered_id = FindCellularChipInCellList(resp, avd_name);
     }
 
     if (!discovered_id.has_value()) {
@@ -458,6 +480,21 @@ NetsimModemClient::NetsimModemClient(std::string avd_name, std::unique_ptr<Trans
         , transport_(std::move(transport))
         , cell_info_(DefaultCellInfo()) {}
 
+NetsimModemClient::~NetsimModemClient() {
+    CancelPendingCalls();
+    // In-flight gRPC callbacks use `this`, and the context deleters use active_async_contexts_,
+    // so returning before they finish would be a use-after-free. Wait without a deadline:
+    // cancelled RPCs complete promptly, and the periodic warning surfaces a stalled callback
+    // (or self-destruction from inside a callback) in the logs.
+    while (!active_async_contexts_.WaitUntilLibraryIsClear(
+            absl::ToChronoMilliseconds(kAsyncShutdownWarningInterval))) {
+        LOG(WARNING) << "Still waiting for cancelled netsimd RPCs of AVD '" << avd_name_
+                     << "' to finish before destroying NetsimModemClient. A ListCallsAsync "
+                        "callback is either blocked or destroying the client from inside itself; "
+                        "check which lock or call it waits on.";
+    }
+}
+
 absl::Status NetsimModemClient::ExecuteAction(const uint32_t chip_id,
                                               ::netsim::cell::ExecuteCellRequest request) {
     request.set_id(chip_id);
@@ -475,6 +512,15 @@ absl::StatusOr<::netsim::cell::Cell> NetsimModemClient::FetchCell(const uint32_t
     ::netsim::cell::Cell response;
     RETURN_IF_ERROR(GrpcStatusToAbslStatus(stub->Get(context.get(), request, &response)));
     return response;
+}
+
+void NetsimModemClient::EvictCachedChipId(const uint32_t chip_id) {
+    const absl::MutexLock lock(mutex_);
+    if (cached_chip_id_ == chip_id) {
+        cached_chip_id_ = std::nullopt;
+        pending_cell_info_sync_ = true;
+        ++cell_info_generation_;
+    }
 }
 
 absl::Status NetsimModemClient::ApplyCellInfoActions(const uint32_t chip_id,
@@ -608,12 +654,7 @@ absl::Status NetsimModemClient::WithCellularChip(
             }
         }
         if (absl::IsNotFound(status)) {
-            const absl::MutexLock lock(mutex_);
-            if (cached_chip_id_ == chip_id) {
-                cached_chip_id_ = std::nullopt;
-                pending_cell_info_sync_ = true;
-                ++cell_info_generation_;
-            }
+            EvictCachedChipId(chip_id);
         }
         return status;
     };
@@ -939,12 +980,7 @@ absl::StatusOr<std::vector<Call>> NetsimModemClient::ListCalls() {
     if (chip_id.has_value()) {
         live_cell = FetchCell(*chip_id);
         if (absl::IsNotFound(live_cell.status())) {
-            const absl::MutexLock lock(mutex_);
-            if (cached_chip_id_ == *chip_id) {
-                cached_chip_id_ = std::nullopt;
-                pending_cell_info_sync_ = true;
-                ++cell_info_generation_;
-            }
+            EvictCachedChipId(*chip_id);
             chip_id = std::nullopt;
         } else if (!live_cell.ok()) {
             return live_cell.status();
@@ -970,12 +1006,173 @@ absl::StatusOr<std::vector<Call>> NetsimModemClient::ListCalls() {
         }
     }
 
-    std::vector<Call> calls;
-    calls.reserve(static_cast<size_t>(live_cell->active_calls_size()));
-    for (const auto& active : live_cell->active_calls()) {
-        calls.push_back(FromNetsimCall(active));
+    return ExtractCallsFromCell(*live_cell);
+}
+
+template <typename Response, typename StubInterfaceT, typename Request>
+void NetsimModemClient::InvokeAsync(
+        absl::StatusOr<std::unique_ptr<StubInterfaceT>> stub, const Request& request,
+        void (StubInterfaceT::async_interface::*async_method)(::grpc::ClientContext*,
+                                                              const Request*, Response*,
+                                                              ::grpc::ClientUnaryReactor*),
+        absl::AnyInvocable<void(absl::StatusOr<Response>) &&> callback) {
+    if (!stub.ok()) {
+        std::move(callback)(stub.status());
+        return;
     }
-    return calls;
+    auto raw_context = transport_->NewContext(kDefaultRpcTimeout);
+    if (!raw_context.ok()) {
+        std::move(callback)(raw_context.status());
+        return;
+    }
+    if (*raw_context == nullptr) {
+        std::move(callback)(absl::InternalError(
+                "Failed to execute async netsimd RPC: Transport::NewContext() returned a null "
+                "ClientContext."));
+        return;
+    }
+    std::shared_ptr<::grpc::ClientContext> context;
+    bool cancelled = false;
+    {
+        const absl::MutexLock lock(mutex_);
+        cancelled = async_calls_cancelled_;
+        if (!cancelled) {
+            context = active_async_contexts_.Acquire(*std::move(raw_context));
+        }
+    }
+    if (cancelled) {
+        // Invoked after releasing mutex_: the callback takes caller locks (such as
+        // ModemServiceImpl::calls_mutex_) and may call back into this client.
+        std::move(callback)(absl::CancelledError(
+                "Failed to execute async netsimd RPC: CancelPendingCalls() cancelled all "
+                "asynchronous calls because the client is shutting down."));
+        return;
+    }
+    ::SimpleClientUnaryCall(
+            *std::move(stub), std::move(context), request, async_method,
+            [cb = std::move(callback)](const ::grpc::Status& status, Response&& resp) mutable {
+                const absl::Status absl_status = GrpcStatusToAbslStatus(status);
+                if (!absl_status.ok()) {
+                    std::move(cb)(absl_status);
+                    return;
+                }
+                std::move(cb)(std::move(resp));
+            });
+}
+
+void NetsimModemClient::ListCallsAsync(ListCallsCallback callback) {
+    std::optional<uint32_t> chip_id;
+    {
+        const absl::MutexLock lock(mutex_);
+        chip_id = cached_chip_id_;
+    }
+    if (!chip_id.has_value()) {
+        DiscoverAndFetchCallsAsync(std::move(callback));
+        return;
+    }
+    const uint32_t cached_id = *chip_id;
+    FetchCellAsync(cached_id, [this, cached_id, cb = std::move(callback)](
+                                      absl::StatusOr<::netsim::cell::Cell> live_cell) mutable {
+        if (absl::IsNotFound(live_cell.status())) {
+            EvictCachedChipId(cached_id);
+            DiscoverAndFetchCallsAsync(std::move(cb));
+            return;
+        }
+        if (!live_cell.ok()) {
+            std::move(cb)(live_cell.status());
+            return;
+        }
+        std::move(cb)(ExtractCallsFromCell(*live_cell));
+    });
+}
+
+void NetsimModemClient::DiscoverAndFetchCallsAsync(ListCallsCallback callback) {
+    if (avd_name_.empty()) {
+        ListCellsForCallsAsync(std::move(callback));
+        return;
+    }
+    InvokeAsync<::netsim::frontend::ListDeviceResponse>(
+            transport_->FrontendStub(), ::google::protobuf::Empty{},
+            &::netsim::frontend::FrontendService::StubInterface::async_interface::ListDevice,
+            [this, cb = std::move(callback)](
+                    absl::StatusOr<::netsim::frontend::ListDeviceResponse> resp) mutable {
+                if (absl::IsUnimplemented(resp.status())) {
+                    ListCellsForCallsAsync(std::move(cb));
+                    return;
+                }
+                if (!resp.ok()) {
+                    std::move(cb)(resp.status());
+                    return;
+                }
+                const auto id = FindCellularChipInDevices(*resp, avd_name_);
+                if (!id.has_value()) {
+                    std::move(cb)(std::vector<Call>{});
+                    return;
+                }
+                FinalFetchAndCacheAsync(*id, std::move(cb));
+            });
+}
+
+void NetsimModemClient::ListCellsForCallsAsync(ListCallsCallback callback) {
+    InvokeAsync<::netsim::cell::ListCellsResponse>(
+            transport_->CellStub(), ::netsim::cell::ListCellsRequest{},
+            &::netsim::cell::CellService::StubInterface::async_interface::List,
+            [this, cb = std::move(callback)](
+                    absl::StatusOr<::netsim::cell::ListCellsResponse> resp) mutable {
+                if (!resp.ok()) {
+                    std::move(cb)(resp.status());
+                    return;
+                }
+                const auto id = FindCellularChipInCellList(*resp, avd_name_);
+                if (!id.has_value()) {
+                    std::move(cb)(std::vector<Call>{});
+                    return;
+                }
+                FinalFetchAndCacheAsync(*id, std::move(cb));
+            });
+}
+
+void NetsimModemClient::FinalFetchAndCacheAsync(const uint32_t chip_id,
+                                                ListCallsCallback callback) {
+    FetchCellAsync(chip_id, [this, chip_id, final_cb = std::move(callback)](
+                                    absl::StatusOr<::netsim::cell::Cell> live_cell) mutable {
+        if (absl::IsNotFound(live_cell.status())) {
+            std::move(final_cb)(std::vector<Call>{});
+            return;
+        }
+        if (!live_cell.ok()) {
+            std::move(final_cb)(live_cell.status());
+            return;
+        }
+        {
+            const absl::MutexLock lock(mutex_);
+            if (!cached_chip_id_.has_value() && !cell_info_sync_in_progress_) {
+                cached_chip_id_ = chip_id;
+            }
+        }
+        std::move(final_cb)(ExtractCallsFromCell(*live_cell));
+    });
+}
+
+void NetsimModemClient::FetchCellAsync(
+        const uint32_t chip_id,
+        absl::AnyInvocable<void(absl::StatusOr<::netsim::cell::Cell>) &&> callback) {
+    ::netsim::cell::GetCellRequest request;
+    request.set_id(chip_id);
+    InvokeAsync<::netsim::cell::Cell>(
+            transport_->CellStub(), request,
+            &::netsim::cell::CellService::StubInterface::async_interface::Get, std::move(callback));
+}
+
+void NetsimModemClient::CancelPendingCalls() {
+    {
+        // Sticky, and set before cancelling: InvokeAsync() registers its context under mutex_, so
+        // every RPC is either cancelled below or never started. Without the flag, later hops of
+        // a discovery chain would start uncancelled RPCs and run into their deadlines.
+        const absl::MutexLock lock(mutex_);
+        async_calls_cancelled_ = true;
+    }
+    active_async_contexts_.ForEach([](::grpc::ClientContext* context) { context->TryCancel(); });
 }
 
 absl::Status NetsimModemClient::ReceiveSmsUtf8(const std::string_view sender,
