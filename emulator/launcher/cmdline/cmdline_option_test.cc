@@ -14,7 +14,11 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
+#include <string>
 #include <vector>
+
+#include "android/help.h"
+#include "android/utils/stralloc.h"
 
 TEST(CmdLineOptions, parsePort) {
     struct {
@@ -310,4 +314,32 @@ TEST(CmdLineOptions, describeUnparsedOption) {
               android_describe_unparsed_option("-no-window=yes"));
     EXPECT_EQ("option -grpc does not accept '=<value>', use '-grpc <value>' instead",
               android_describe_unparsed_option("-grpc=8554"));
+}
+
+TEST(CmdLineOptions, portsSearchRangeOptionIsParsed) {
+    AndroidOptions opts;
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.ports_search_range);
+    EXPECT_EQ(0, remaining);
+
+    EXPECT_EQ(0, parseOptions({"-ports-search-range", "5558,5590"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.ports_search_range);
+    EXPECT_STREQ("5558,5590", opts.ports_search_range);
+    free(opts.ports_search_range);
+
+    EXPECT_EQ(0, parseOptions({"-ports-search-range=5558,5590"}, &opts, &remaining));
+    EXPECT_EQ(1, remaining);
+    EXPECT_EQ(nullptr, opts.ports_search_range);
+    EXPECT_EQ(
+            "option -ports-search-range does not accept '=<value>', use '-ports-search-range "
+            "<value>' instead",
+            android_describe_unparsed_option("-ports-search-range=5558,5590"));
+
+    STRALLOC_DEFINE(help);
+    EXPECT_EQ(0, android_help_for_option("ports-search-range", help));
+    EXPECT_NE(std::string(stralloc_cstr(help)).find("5554,5585"), std::string::npos);
+    stralloc_reset(help);
 }

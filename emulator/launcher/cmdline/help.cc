@@ -751,6 +751,15 @@ static void help_ports(stralloc_t* out) {
            "  If both ports aren't available on startup, the emulator will exit.\n\n");
 }
 
+static void help_ports_search_range(stralloc_t* out) {  // NOLINT(readability-identifier-naming)
+    PRINTF("  the '-ports-search-range <start>,<end>' option sets the half-open TCP port\n"
+           "  range [start, end) searched for a free console/ADB port pair when\n"
+           "  neither '-port' nor '-ports' is specified (default 5554,5585).\n"
+           "  The emulator tries console ports starting from <start> in increments of\n"
+           "  two while strictly less than <end>, reserving the chosen port (<console>)\n"
+           "  for the console and <console>+1 for ADB.\n\n");
+}
+
 static void help_modem_simulator_port(stralloc_t* out) {
     PRINTF("  by default the emulator tries to bind a free port for modem simulator.\n\n"
 
