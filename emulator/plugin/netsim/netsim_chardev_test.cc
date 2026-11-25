@@ -16,10 +16,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -120,6 +122,9 @@ namespace {
 
 class NetsimChardevTest : public ::testing::Test {
   protected:
+    static constexpr std::string_view kExpectedResetAt =
+            "AT+CREG=0;+CGREG=0;+CEREG=0;+CFUN=0;+CREG=2;+CGREG=2;+CEREG=2;+CMEE=1;+CMEE=?\r\n";
+
     void SetUp() override {
         GetFakeEnv() = FakeChardevEnv{};
         fake_qemu_reset();
@@ -155,6 +160,29 @@ class NetsimChardevTest : public ::testing::Test {
         progress.operation = QEMU_SNAPSHOT_OP_LOAD;
         progress.phase = phase;
         fake_qemu_fire_snapshot_progress(&progress);
+    }
+
+    void DeliverFromNetsim(std::string_view payload) {
+        Packet pkt(payload.begin(), payload.end());
+        EXPECT_FALSE(GetFakeEnv().recv_cb(pkt));
+        fake_qemu_advance_ms(1);
+    }
+
+    void ExpectGuestCommandRoundTrip() {
+        auto& env = GetFakeEnv();
+        const size_t prior_sent = env.sent_packets.size();
+        const size_t prior_writes = env.guest_writes.size();
+
+        static constexpr std::string_view kGuestAt = "AT+CFUN=1\r";
+        chr_class_.chr_write(chr_, reinterpret_cast<const uint8_t*>(kGuestAt.data()),
+                             kGuestAt.size());
+        ASSERT_EQ(env.sent_packets.size(), prior_sent + 1);
+        EXPECT_EQ(std::string(env.sent_packets.back().begin(), env.sent_packets.back().end()),
+                  kGuestAt);
+
+        DeliverFromNetsim("OK\r\n");
+        ASSERT_EQ(env.guest_writes.size(), prior_writes + 1);
+        EXPECT_EQ(env.guest_writes.back(), "OK\r\n");
     }
 
     ::goldfish::avd::FakeAvdUniverse fake_avd_;
@@ -220,10 +248,19 @@ TEST_F(NetsimChardevTest, SnapshotLoadResetsGuestOnNextOpenOnly) {
     chr_class_.chr_set_fe_open(chr_, 1);
     ASSERT_EQ(env.guest_writes.size(), 1);
     EXPECT_EQ(env.guest_writes[0], "+CFUN: 0\r\n");
+    ASSERT_EQ(env.sent_packets.size(), 1);
+    EXPECT_EQ(std::string(env.sent_packets[0].begin(), env.sent_packets[0].end()),
+              kExpectedResetAt);
+
+    DeliverFromNetsim("+CMEE: (0-2)\r\nOK\r\n");
+    EXPECT_EQ(env.guest_writes.size(), 1);
 
     chr_class_.chr_set_fe_open(chr_, 0);
     chr_class_.chr_set_fe_open(chr_, 1);
     EXPECT_EQ(env.guest_writes.size(), 1);
+    EXPECT_EQ(env.sent_packets.size(), 1);
+
+    ExpectGuestCommandRoundTrip();
 }
 
 TEST_F(NetsimChardevTest, FailedSnapshotLoadDoesNotResetGuest) {
@@ -234,6 +271,92 @@ TEST_F(NetsimChardevTest, FailedSnapshotLoadDoesNotResetGuest) {
     FireLoad(QEMU_SNAPSHOT_PHASE_FAILED);
     chr_class_.chr_set_fe_open(chr_, 1);
     EXPECT_TRUE(env.guest_writes.empty());
+    EXPECT_TRUE(env.sent_packets.empty());
+}
+
+TEST_F(NetsimChardevTest, RuntimeSnapshotLoadResetsNetsimAndSwallowsCmeeAck) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
+
+    // Cold boot sends no reset to guest or netsimd.
+    chr_class_.chr_set_fe_open(chr_, 1);
+    EXPECT_EQ(env.transport_create_count, 1);
+    EXPECT_TRUE(env.guest_writes.empty());
+    EXPECT_TRUE(env.sent_packets.empty());
+
+    // Runtime snapshot load reuses transport and resets both guest and netsimd.
+    FireLoad(QEMU_SNAPSHOT_PHASE_PREPARING);
+    chr_class_.chr_set_fe_open(chr_, 0);
+    FireLoad(QEMU_SNAPSHOT_PHASE_COMPLETED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+
+    EXPECT_EQ(env.transport_create_count, 1);
+    EXPECT_EQ(env.transport_destroy_count, 0);
+    ASSERT_EQ(env.guest_writes.size(), 1);
+    EXPECT_EQ(env.guest_writes[0], "+CFUN: 0\r\n");
+    ASSERT_EQ(env.sent_packets.size(), 1);
+    EXPECT_EQ(std::string(env.sent_packets[0].begin(), env.sent_packets[0].end()),
+              kExpectedResetAt);
+
+    // Coalesced reset response with leading/trailing CRLF is swallowed.
+    DeliverFromNetsim("\r\n+CMEE: (0-2)\r\nOK\r\n");
+    EXPECT_EQ(env.guest_writes.size(), 1);
+
+    ExpectGuestCommandRoundTrip();
+}
+
+TEST_F(NetsimChardevTest, InFlightPacketsAndUrcsDoNotConsumePendingResetAck) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
+
+    FireLoad(QEMU_SNAPSHOT_PHASE_PREPARING);
+    FireLoad(QEMU_SNAPSHOT_PHASE_COMPLETED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    ASSERT_EQ(env.guest_writes.size(), 1);
+    ASSERT_EQ(env.sent_packets.size(), 1);
+
+    // Earlier in-flight OK/ERROR replies and intervening URCs pass through to guest
+    // without clearing pending_reset_ack_.
+    DeliverFromNetsim("OK\r\n");
+    DeliverFromNetsim("ERROR\r\n");
+    DeliverFromNetsim("+CREG: 1\r\n");
+    ASSERT_EQ(env.guest_writes.size(), 4);
+    EXPECT_EQ(env.guest_writes[1], "OK\r\n");
+    EXPECT_EQ(env.guest_writes[2], "ERROR\r\n");
+    EXPECT_EQ(env.guest_writes[3], "+CREG: 1\r\n");
+
+    // Only the reset command's +CMEE: (0-2) reply is swallowed and clears the flag.
+    DeliverFromNetsim("+CMEE: (0-2)\r\nOK\r\n");
+    EXPECT_EQ(env.guest_writes.size(), 4);
+
+    DeliverFromNetsim("+CMEE: (0-2)\r\nOK\r\n");
+    ASSERT_EQ(env.guest_writes.size(), 5);
+    EXPECT_EQ(env.guest_writes[4], "+CMEE: (0-2)\r\nOK\r\n");
+
+    ExpectGuestCommandRoundTrip();
+}
+
+TEST_F(NetsimChardevTest, FeOpenToggleKeepsPendingResetAckArmed) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
+
+    FireLoad(QEMU_SNAPSHOT_PHASE_PREPARING);
+    FireLoad(QEMU_SNAPSHOT_PHASE_COMPLETED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    ASSERT_EQ(env.guest_writes.size(), 1);
+    ASSERT_EQ(env.sent_packets.size(), 1);
+
+    // Reopening the chardev before netsimd replies preserves pending_reset_ack_
+    // on the persistent transport so the delayed +CMEE: (0-2) reply does not leak.
+    chr_class_.chr_set_fe_open(chr_, 0);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    EXPECT_EQ(env.guest_writes.size(), 1);
+    EXPECT_EQ(env.sent_packets.size(), 1);
+
+    DeliverFromNetsim("+CMEE: (0-2)\r\nOK\r\n");
+    EXPECT_EQ(env.guest_writes.size(), 1);
+
+    ExpectGuestCommandRoundTrip();
 }
 
 TEST_F(NetsimChardevTest, SnapshotLoadSendsUwbDeviceStateError) {
