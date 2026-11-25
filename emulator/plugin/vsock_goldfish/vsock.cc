@@ -327,7 +327,14 @@ struct GoldfishVirtioVsockDevice {
 
     void unplugFromDevice(VsockStream& stream) {
         const absl::MutexLock lock(mStateMutex);
-        recycleStreamLocked(stream, false, VIRTIO_VSOCK_OP_SHUTDOWN);
+        // If OP_REQUEST was never transmitted (e.g. before DRIVER_OK or while
+        // the host-to-guest virtqueue was full), the guest never learned about
+        // this stream, so skip queuing an orphan OP_SHUTDOWN.
+        const enum virtio_vsock_op shutdownOp =
+                (stream.sendOpMask & (1U << VIRTIO_VSOCK_OP_REQUEST)) != 0
+                        ? VIRTIO_VSOCK_OP_INVALID
+                        : VIRTIO_VSOCK_OP_SHUTDOWN;
+        recycleStreamLocked(stream, false, shutdownOp);
         EraseStreamLocked(stream);
         sendPacketsAndNotifyLocked();
     }

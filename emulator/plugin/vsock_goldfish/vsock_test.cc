@@ -343,6 +343,33 @@ TEST_F(VsockSnapshotFlagsTest, SaveDoesNotHoldStateLockWhileWritingToQemuFile) {
     EXPECT_TRUE(SnapshottablePlug::RestoredPlugs().count(401));
 }
 
+TEST_F(VsockSnapshotFlagsTest, UnplugBeforeRequestTransmittedDoesNotQueueOrphanShutdown) {
+    // Simulate host-to-guest VQ unavailable (e.g. before DRIVER_OK).
+    vq_full_ = true;
+    for (uint32_t i = 0; i < 5; ++i) {
+        SocketPtr sock = Connect(kGuestPort, std::make_shared<SnapshottablePlug>(500 + i));
+        sock.reset();
+    }
+    EXPECT_TRUE(packets_.empty());
+
+    // Once the VQ becomes ready, no orphan OP_SHUTDOWN packets should flush.
+    vq_full_ = false;
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // Once OP_REQUEST has been transmitted, unplugging still emits OP_SHUTDOWN.
+    SocketPtr sock = Connect(kGuestPort, std::make_shared<SnapshottablePlug>(505));
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_REQUEST);
+    const uint32_t host_port = packets_[0].hdr.src_port;
+    packets_.clear();
+
+    sock.reset();
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_SHUTDOWN);
+    EXPECT_EQ(packets_[0].hdr.src_port, host_port);
+}
+
 TEST_F(VsockSnapshotFlagsTest, CorruptedSnapshotRejectedGracefully) {
     auto plug = std::make_shared<SnapshottablePlug>(/*tag=*/301);
     SocketPtr sock = Connect(kGuestPort, plug);
