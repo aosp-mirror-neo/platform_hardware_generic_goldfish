@@ -660,6 +660,7 @@ TEST(BootProperties, LegacyGraphicsPropertiesBelowApi37) {
     base::TestSystem sys("");
     FakeEmulator emu;
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
 
     auto hw = HardwareConfig();
     hw.hw_gltransport = "virtio-gpu-pipe";
@@ -684,18 +685,60 @@ TEST(BootProperties, LegacyGraphicsPropertiesBelowApi37) {
             props,
             testing::Not(testing::Contains(testing::Pair("androidboot.hardwareegl", testing::_))));
 
+    // With GuestAngle enabled (e.g. XR API 34 legacy image), API 31..36 selects angle and skiavk.
+    FakeEmulator angle_emu;
+    angle_emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    EXPECT_CALL(angle_emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(angle_emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    EXPECT_CALL(angle_emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(34));
+    EXPECT_CALL(angle_emu.mock_avd(), Arch())
+            .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+    const auto angle_props = getBootProperties(angle_emu.config(), "lavapipe");
+    EXPECT_THAT(angle_props,
+                testing::IsSupersetOf(std::vector{
+                    std::pair{"androidboot.hardwareegl", "angle"},
+                    std::pair{"androidboot.hardware.vulkan", "ranchu"},
+                    std::pair{"androidboot.debug.hwui.renderer", "skiavk"},
+                    std::pair{"androidboot.debug.renderengine.backend", "skiavkthreaded"},
+                }));
+    EXPECT_THAT(angle_props, testing::Not(testing::Contains(
+                                     testing::Pair("androidboot.hardware.gralloc", testing::_))));
+
+    // Disabling GuestAngle disables angle and falls back to skiagl/skiaglthreaded on goldfish_pipe.
+    FakeEmulator no_angle_emu;
+    no_angle_emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    no_angle_emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+    EXPECT_CALL(no_angle_emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(no_angle_emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    EXPECT_CALL(no_angle_emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(34));
+    EXPECT_CALL(no_angle_emu.mock_avd(), Arch())
+            .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+    const auto no_angle_props = getBootProperties(no_angle_emu.config(), "lavapipe");
+    EXPECT_THAT(
+            no_angle_props,
+            testing::Not(testing::Contains(testing::Pair("androidboot.hardwareegl", testing::_))));
+    EXPECT_THAT(no_angle_props,
+                testing::IsSupersetOf(std::vector{
+                    std::pair{"androidboot.debug.hwui.renderer", "skiagl"},
+                    std::pair{"androidboot.debug.renderengine.backend", "skiaglthreaded"},
+                }));
+
     // API 31 (minimum legacy Vulkan API level) still advertises ranchu Vulkan.
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(31));
     EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
                 testing::Contains(std::pair{"androidboot.hardware.vulkan", "ranchu"}));
 
-    // API 30 and below do not enable Vulkan on goldfish_pipe.
-    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(30));
-    EXPECT_THAT(getBootProperties(emu.config(), "lavapipe"),
-                testing::Not(testing::Contains(
-                        testing::Pair("androidboot.hardware.vulkan", testing::_))));
+    // API 30 and below do not enable Vulkan or GuestAngle on goldfish_pipe.
+    EXPECT_CALL(angle_emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(30));
+    const auto api30_props = getBootProperties(angle_emu.config(), "lavapipe");
+    EXPECT_THAT(api30_props, testing::Not(testing::Contains(
+                                     testing::Pair("androidboot.hardware.vulkan", testing::_))));
+    EXPECT_THAT(
+            api30_props,
+            testing::Not(testing::Contains(testing::Pair("androidboot.hardwareegl", testing::_))));
 
-    // Explicit -renderer-features Vulkan:disabled suppresses ranchu Vulkan on API 31..36.
+    // Explicit -renderer-features Vulkan:disabled suppresses ranchu Vulkan and GuestAngle on
+    // API 31..36.
     char vk_disabled[] = "Vulkan:disabled";
     AndroidOptions disabled_opts{.renderer_features = vk_disabled};
     FakeEmulator disabled_emu(std::move(disabled_opts));
@@ -705,9 +748,17 @@ TEST(BootProperties, LegacyGraphicsPropertiesBelowApi37) {
     EXPECT_CALL(disabled_emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
     EXPECT_CALL(disabled_emu.mock_avd(), Arch())
             .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
-    EXPECT_THAT(getBootProperties(disabled_emu.config(), "lavapipe"),
-                testing::Not(testing::Contains(
-                        testing::Pair("androidboot.hardware.vulkan", testing::_))));
+    const auto disabled_props = getBootProperties(disabled_emu.config(), "lavapipe");
+    EXPECT_THAT(disabled_props, testing::Not(testing::Contains(
+                                        testing::Pair("androidboot.hardware.vulkan", testing::_))));
+    EXPECT_THAT(
+            disabled_props,
+            testing::Not(testing::Contains(testing::Pair("androidboot.hardwareegl", testing::_))));
+    EXPECT_THAT(disabled_props,
+                testing::IsSupersetOf(std::vector{
+                    std::pair{"androidboot.debug.hwui.renderer", "skiagl"},
+                    std::pair{"androidboot.debug.renderengine.backend", "skiaglthreaded"},
+                }));
 }
 
 TEST(BootProperties, ModernGraphicsPropertiesBelowApi37WithMinigbmFeature) {
@@ -767,6 +818,7 @@ TEST(BootProperties, SystemUiRendererGraphiteBelowApi37UsesPreviousDefaults) {
     AndroidOptions opts{.systemui_renderer = renderer};
     FakeEmulator emu(std::move(opts));
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
 
     auto hw = HardwareConfig();
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));

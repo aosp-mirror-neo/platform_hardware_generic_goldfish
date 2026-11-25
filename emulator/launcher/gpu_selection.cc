@@ -184,8 +184,7 @@ bool UsesVirtioGpu(const ::android::goldfish::Avd& avd,
 HostVulkanDriverEvalOptions MakeHostVulkanDriverEvalOptions(
         const AndroidOptions& opts, const ::android::goldfish::FeatureFlags& feature_flags) {
     using S = android_studio::EmulatorFeatureFlagState;
-    const bool guest_angle_enabled =
-            !opts.no_guest_angle && feature_flags.IsEnabled(S::GUEST_ANGLE);
+    const bool guest_angle_enabled = feature_flags.IsEnabled(S::GUEST_ANGLE);
     return {
         .guest_angle_enabled = guest_angle_enabled,
         .vulkan_swapchain_enabled = guest_angle_enabled && !opts.no_vulkan_composition,

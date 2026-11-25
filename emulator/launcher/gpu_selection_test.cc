@@ -679,7 +679,7 @@ TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDr
                       .status,
               HostGpuDriverStatus::kUnsupportedDriverOrApi);
 
-    // Missing extensions / features and -no-vulkan-composition / -no-guest-angle overrides.
+    // Missing extensions / features and -no-vulkan-composition / -feature -GuestAngle overrides.
     VulkanGpuDeviceInfo missing_caps = MakeCapableNvidiaDevice(553U, 35U);
     missing_caps.has_sampler_ycbcr_conversion = false;
     EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
@@ -705,10 +705,12 @@ TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDr
                       .status,
               HostGpuDriverStatus::kMissingExternalMemory);
 
-    AndroidOptions no_guest_angle_opts{.no_guest_angle = true};
+    ::android::goldfish::FeatureFlags no_guest_angle_flags = feature_flags_;
+    no_guest_angle_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+                                            false);
     EXPECT_EQ(EvaluateHostVulkanDriver(
                       missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                      MakeHostVulkanDriverEvalOptions(no_guest_angle_opts, feature_flags_))
+                      MakeHostVulkanDriverEvalOptions(default_opts, no_guest_angle_flags))
                       .status,
               HostGpuDriverStatus::kSupported);
 }

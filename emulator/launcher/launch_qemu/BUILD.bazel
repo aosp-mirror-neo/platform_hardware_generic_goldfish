@@ -274,6 +274,7 @@ cc_library(
         "//emulator/launcher:avd",
         "//emulator/launcher:constants",
         "//emulator/launcher:feature_flags",
+        "//emulator/launcher/cmdline",
         "//emulator/libs/file",
         "//emulator/libs/hardware_config",
         "//emulator/libs/parsing:resizable_display_config",
