@@ -62,9 +62,10 @@
 #include "qemu/osdep.h"
 extern "C" {
 #include "hw/core/qdev.h"
+#include "qemu/main-loop.h"
+#include "qemu/notify.h"
 #include "system/reset.h"
 #include "system/runstate.h"
-#include "qemu/main-loop.h"
 #include "ui/console.h"
 }
 #undef listen
@@ -78,6 +79,16 @@ using devices::boot::EventLoop;
 using namespace goldfish::archive;
 
 namespace {
+
+void SetExitCrashAnnotations() {
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "EXIT_GENERAL");
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "true");
+}
+
+void OnQemuShutdown(Notifier* /*notifier*/, void* /*data*/) {
+    SetExitCrashAnnotations();
+}
 
 void BqlSafeUnregisterEmulatorReset(QEMUResetHandler* func, void* opaque) {
     if (bql_locked()) {
@@ -128,6 +139,7 @@ std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
                 *universe->qemu_event_loop, *universe->touch_devices_, /*keyboard=*/nullptr,
                 android::emulation::control::keyboard::ResolveEvdevKeyCode);
     }
+    universe->RegisterShutdownNotifier();
     universe->UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
     return universe;
 }
@@ -316,6 +328,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
                 }
             });
     avd_universe.vm_state_entry_ = qemu_add_vm_change_state_handler(OnVmStateChanged, this);
+    avd_universe.RegisterShutdownNotifier();
 
     // Initialize the battery to a default state and register it.
     avd_universe.battery_subscription = DEVS::battery::RegisterBattery(
@@ -324,10 +337,22 @@ absl::Status AvdExtendedUniverse::Initialize() {
     return absl::OkStatus();
 }
 
+void AvdExtendedUniverse::RegisterShutdownNotifier() {
+    auto shutdown_notifier = std::make_unique<Notifier>();
+    shutdown_notifier->notify = OnQemuShutdown;
+    qemu_register_shutdown_notifier(shutdown_notifier.get());
+    shutdown_notifier_.reset(shutdown_notifier.release());
+}
+
+void AvdExtendedUniverse::ShutdownNotifierDeleter::operator()(Notifier* notifier) const {
+    if (notifier != nullptr) {
+        notifier_remove(notifier);
+        delete notifier;
+    }
+}
+
 AvdExtendedUniverse::~AvdExtendedUniverse() {
-    auto& crash_reporter = android::crashreport::CrashReporter::Get();
-    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "EXIT_GENERAL");
-    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "true");
+    SetExitCrashAnnotations();
 
     metrics_ping_timer.reset();
     perf_stat_reporter_task.reset();
@@ -354,6 +379,7 @@ AvdExtendedUniverse::~AvdExtendedUniverse() {
     if (vm_state_entry_ != nullptr) {
         qemu_del_vm_change_state_handler(vm_state_entry_);
     }
+    shutdown_notifier_.reset();
     input_display_subscription_.reset();
 
     if (qemu_event_loop) {
@@ -415,6 +441,7 @@ void AvdExtendedUniverse::ShutdownQemuLoop() {
 }
 
 void AvdExtendedUniverse::OnPreGrpcShutdown() {
+    SetExitCrashAnnotations();
     DCHECK(bql_locked()) << "OnPreGrpcShutdown() needs the BQL to run the tasks still queued on "
                             "the QEMU loop; call it from a QEMU main loop exit notifier";
     // Runs the queued tasks and fails later posts, so RPCs waiting on the loop return instead of

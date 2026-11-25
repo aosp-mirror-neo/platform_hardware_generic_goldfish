@@ -279,6 +279,7 @@ class Launcher {
             return;
         }
         qemu_shutdown_requested_ = true;
+        SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
         device_hub_discovery_timer_.reset();
         if (quickboot_save_enabled_ && !shutdown_snapshot_lock_.has_value()) {
             shutdown_snapshot_lock_ = config_.avd_session_lock.AcquireShutdownSnapshotLock();
@@ -311,7 +312,6 @@ class Launcher {
             return;
         }
         if (auto* p = emulator_process_.get()) {
-            SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
             if (qemu_shutdown_requested_) {
                 // If the user has sent another signal, e.g. another INT or TERM, then they
                 // must really want us to exit immediately so don't wait any longer.

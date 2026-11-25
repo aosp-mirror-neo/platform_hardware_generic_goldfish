@@ -26,6 +26,7 @@
 
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
+#include "fake_qemu_callbacks.h"
 #include "goldfish/archive/deque_reader.h"
 #include "goldfish/archive/deque_writer.h"
 #include "goldfish/async/libuv_event_loop.h"
@@ -34,6 +35,24 @@
 #include "goldfish/avd/global_event_loop.h"
 #include "goldfish/display/test/fake_multi_display.h"
 #include "goldfish/vsock/clear.h"
+
+// clang-format off
+// IWYU pragma: begin_keep
+#include "qemu/osdep.h"
+extern "C" {
+#include "qemu/main-loop.h"
+}
+#undef listen
+#undef shutdown
+#undef close
+// IWYU pragma: end_keep
+// clang-format on
+
+extern "C" {
+void ResetTestShutdownNotifierState(void);
+bool FireTestShutdownNotifier(void);
+int GetTestShutdownNotifierRemoveCount(void);
+}
 
 namespace goldfish::vsock {
 void clear() {}
@@ -80,6 +99,7 @@ std::unique_ptr<AvdProperties> MakeTestAvdProps(bool snapshots_enabled, int32_t 
 class AvdExtendedUniverseTest : public ::testing::Test {
   protected:
     void SetUp() override {
+        ResetTestShutdownNotifierState();
         auto& reporter = CrashReporter::Get();
         reporter.SetAnnotation(kAnnotationSnapshots, "");
         reporter.SetAnnotation(kAnnotationSessionPhase, "");
@@ -212,6 +232,46 @@ TEST_F(AvdExtendedUniverseTest, OnLoadAndOnPostLoadUpdateSnapshotsCrashAnnotatio
         EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSnapshots),
                   "enabled=1 snapshot_version=3 last_op=load ok=1");
     }
+}
+
+TEST_F(AvdExtendedUniverseTest,
+       ShutdownNotifierSetsExitCrashAnnotationsAndUnregistersOnDestruction) {
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr);
+    CrashReporter::Get().SetAnnotation(kAnnotationSessionPhase, "RUNNING_GENERAL");
+    CrashReporter::Get().SetAnnotation(kAnnotationExitStarted, "false");
+    EXPECT_EQ(GetTestShutdownNotifierRemoveCount(), 0);
+
+    EXPECT_TRUE(FireTestShutdownNotifier());
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSessionPhase), "EXIT_GENERAL");
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationExitStarted), "true");
+
+    universe.reset();
+    EXPECT_EQ(GetTestShutdownNotifierRemoveCount(), 1);
+    EXPECT_FALSE(FireTestShutdownNotifier());
+}
+
+TEST_F(AvdExtendedUniverseTest, OnPreGrpcShutdownSetsExitCrashAnnotationsBeforeDestruction) {
+    auto qemu_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoop"));
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            std::move(qemu_loop));
+    CrashReporter::Get().SetAnnotation(kAnnotationSessionPhase, "RUNNING_GENERAL");
+    CrashReporter::Get().SetAnnotation(kAnnotationExitStarted, "false");
+
+    fake_qemu_reset();
+    fake_qemu_set_bql_tracking(true);
+    bql_lock();
+    universe->OnPreGrpcShutdown();
+    bql_unlock();
+    fake_qemu_set_bql_tracking(false);
+
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSessionPhase), "EXIT_GENERAL");
+    EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationExitStarted), "true");
 }
 
 TEST_F(AvdExtendedUniverseTest, DestructorSetsExitSessionPhaseAndExitStartedAnnotations) {

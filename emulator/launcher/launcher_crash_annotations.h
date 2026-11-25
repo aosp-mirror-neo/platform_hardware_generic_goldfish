@@ -43,6 +43,8 @@ std::string_view FormatUpdateChannelForCrashAnnotation(
 std::string_view FormatDeviceTypeForCrashAnnotation(DeviceType type);
 std::string FormatAvdSummaryForCrashAnnotation(const Avd& avd);
 std::string FormatSystemImageBuildForCrashAnnotation(const Avd& avd);
+// Formats the active GPU mode, renderer, and enabled flag. Unrecognized GPU
+// modes from CLI or AVD config are mapped to "custom".
 std::string FormatGpuModeForCrashAnnotation(const Avd& avd,
                                             const ::goldfish::gpu::GpuSelection& gpu_selection);
 std::string FormatVulkanGpuForCrashAnnotation(const ::goldfish::gpu::VulkanGpuDeviceInfo& gpu);

@@ -21,6 +21,7 @@
 #include "migration/snapshot.h"
 #include "qapi/error.h"
 #include "qemu/accel.h"
+#include "qemu/notify.h"
 #include "system/cpus.h"
 #include "system/reset.h"
 #include "system/runstate.h"
@@ -123,6 +124,39 @@ int vm_shutdown(void) {
 
 void qemu_system_shutdown_request(ShutdownCause reason) {
     (void)reason;
+}
+
+static Notifier* g_registered_shutdown_notifier = NULL;
+static int g_shutdown_notifier_remove_count = 0;
+
+void qemu_register_shutdown_notifier(Notifier* notifier) {
+    g_registered_shutdown_notifier = notifier;
+}
+
+void notifier_remove(Notifier* notifier) {
+    if (notifier != NULL) {
+        ++g_shutdown_notifier_remove_count;
+        if (notifier == g_registered_shutdown_notifier) {
+            g_registered_shutdown_notifier = NULL;
+        }
+    }
+}
+
+void ResetTestShutdownNotifierState(void) {
+    g_registered_shutdown_notifier = NULL;
+    g_shutdown_notifier_remove_count = 0;
+}
+
+bool FireTestShutdownNotifier(void) {
+    if (g_registered_shutdown_notifier == NULL || g_registered_shutdown_notifier->notify == NULL) {
+        return false;
+    }
+    g_registered_shutdown_notifier->notify(g_registered_shutdown_notifier, NULL);
+    return true;
+}
+
+int GetTestShutdownNotifierRemoveCount(void) {
+    return g_shutdown_notifier_remove_count;
 }
 
 bool save_snapshot(const char* name, bool overwrite, const char* vmstate, bool has_devices,

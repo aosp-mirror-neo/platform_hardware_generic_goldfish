@@ -79,8 +79,9 @@ struct SessionCrashAnnotations {
     std::string host_gpus;
 
     // Reads populated `AEMU_CRASH_*` fields from `System::Get()->EnvGet()`.
-    // When `AEMU_CRASH_VULKAN_ICD` is unset, falls back to formatting
-    // `ANDROID_EMU_VK_ICD` if non-empty.
+    // Normalizes `vulkan_icd` via `FormatVulkanIcdForCrashAnnotation()`,
+    // falling back to `ANDROID_EMU_VK_ICD` when `AEMU_CRASH_VULKAN_ICD` is
+    // unset.
     static SessionCrashAnnotations FromEnv();
 
     // Attaches all non-empty fields to `crash_reporter` (defaulting to
@@ -95,7 +96,9 @@ struct SessionCrashAnnotations {
                            const SessionCrashAnnotations&) = default;
 };
 
-// Normalizes the active Vulkan ICD name ("host_default" when empty).
+// Normalizes the active Vulkan ICD name ("host_default" when empty or
+// "host_default", built-in ICD names preserved, and unrecognized values mapped
+// to "custom").
 std::string FormatVulkanIcdForCrashAnnotation(std::string_view vk_icd);
 
 struct SnapshotsCrashAnnotation {
