@@ -189,8 +189,8 @@ TEST(LauncherCrashAnnotationsTest, RedactsUnrecognizedGpuModeValues) {
     hw.hw_gpu_enabled = true;
     EXPECT_CALL(avd, Hw()).WillRepeatedly(ReturnRef(hw));
 
-    for (const std::string& known :
-         {"auto", "host", "lavapipe", "angle_indirect", "swiftshader_indirect", "guest", "off"}) {
+    for (const std::string& known : {"auto", "host", "software", "lavapipe", "angle_indirect",
+                                     "swiftshader_indirect", "guest", "off"}) {
         EXPECT_EQ(FormatGpuModeForCrashAnnotation(
                           avd, GpuSelection{.chosen_gpu_mode = known, .emu_renderer = "lavapipe"}),
                   known + " (renderer=lavapipe enabled=true)");

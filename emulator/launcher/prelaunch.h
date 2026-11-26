@@ -70,10 +70,11 @@ struct PrelaunchInputs {
 //    is not set, before selecting a GPU, running compatibility checks, or
 //    mutating AVD files.
 // 3. Applies host GPU feature patterns (`FeatureFlags::ApplyGpuFeaturePatterns`)
-//    for the preferred device from `SelectVulkanGpuDevice`, selects the
-//    emulator GPU mode, applies the Vulkan memory workarounds
-//    (`ApplyVulkanMemoryWorkarounds`: vendor rules and the Windows host memory
-//    alignment rule), and runs
+//    for the preferred device from `SelectVulkanGpuDevice`, applies post-pattern
+//    GPU feature defaults/overrides (`ApplyCliGpuModeOverrides` and
+//    `ApplyMinigbmVulkanSnapshotsDefault`), selects the emulator GPU mode,
+//    applies the Vulkan memory workarounds (`ApplyVulkanMemoryWorkarounds`:
+//    vendor rules and the Windows host memory alignment rule), and runs
 //    `EvaluateAvdCompatibility` + `ReportCompatibilityIssues` BEFORE acquiring
 //    session locks or mutating AVD files.
 // 4. Acquires `AvdSessionLock` BEFORE calling `Avd::PrepareWritableState` and

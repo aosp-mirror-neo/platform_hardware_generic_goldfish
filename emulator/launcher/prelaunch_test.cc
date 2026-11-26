@@ -573,7 +573,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
         pattern {
           hwconfig { hostgpuinfo { make: "0x8086" device_id: "0x0412" } }
           hwconfig { hostgpuinfo { make: "1414" device_id: "008c" } }
-          featureaction { feature: ForceSwiftshader enable: true }
+          featureaction { feature: ForceGpuSoftware enable: true }
         })pb";
     const std::filesystem::path patterns_file = temp_dir_.path / "gpu_patterns.protobuf";
     ASSERT_OK(android::base::file::CreatePrivateFileExclusive(patterns_file, kGpuPatternsProto));
@@ -606,12 +606,12 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
             VK_MAKE_API_VERSION(0, 1, 3, 280), (560U << 22) | (94U << 14), (16_GiB).Bytes(), true);
 
     sys_.SetOsType(android::base::OsType::kWindows);
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
+    hw_.hw_gpu_mode = "host";
+    AndroidOptions opts{};
     opts.read_only = true;
 
     // 1. Unselected fallback adapters (Windows Microsoft Basic Render Driver, 1414:008c)
-    // enumerated alongside a preferred discrete GPU must not trigger ForceSwiftshader.
+    // enumerated alongside a preferred discrete GPU must not trigger ForceGpuSoftware.
     {
         ASSERT_OK_AND_ASSIGN(FeatureFlags dual_flags,
                              FeatureFlags::Create({.default_patterns_path = patterns_file}));
@@ -627,7 +627,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
 
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(dual_result));
         const auto& dual_session = std::get<PrelaunchSession>(dual_result);
-        EXPECT_FALSE(dual_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+        EXPECT_FALSE(dual_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
         EXPECT_EQ(dual_session.gpu_selection.chosen_gpu_mode, "host");
         EXPECT_EQ(dual_session.gpu_selection.emu_renderer, "host");
         ASSERT_TRUE(dual_session.gpu_selection.selected_gpu.has_value());
@@ -635,7 +635,8 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
     }
 
     // 2. Explicitly selecting the 1414:008c adapter via ANDROID_EMU_VK_SELECT_GPU applies its
-    // matching ForceSwiftshader pattern before SelectGpu runs, unless ForceGpuHost is enabled.
+    // matching ForceGpuSoftware pattern before SelectGpu runs (overriding hw.gpu.mode=host),
+    // unless explicit `-gpu host` or `-feature ForceGpuHost` overrides it.
     {
         ASSERT_OK_AND_ASSIGN(FeatureFlags forced_adapter_flags,
                              FeatureFlags::Create({.default_patterns_path = patterns_file}));
@@ -652,10 +653,34 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
 
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(forced_result));
         const auto& forced_session = std::get<PrelaunchSession>(forced_result);
-        EXPECT_TRUE(forced_adapter_flags.IsEnabled(S::FORCE_SWIFTSHADER));
-        EXPECT_EQ(forced_session.gpu_selection.chosen_gpu_mode, "lavapipe");
+        EXPECT_TRUE(forced_adapter_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
+        EXPECT_EQ(forced_session.gpu_selection.chosen_gpu_mode, "software");
         EXPECT_EQ(forced_session.gpu_selection.emu_renderer, "lavapipe");
 
+        // Explicit `-gpu host` overrides the server ForceGpuSoftware pattern while preserving
+        // server attempted baseline reporting.
+        ASSERT_OK_AND_ASSIGN(FeatureFlags cli_host_flags,
+                             FeatureFlags::Create({.default_patterns_path = patterns_file}));
+        cli_host_flags.SetEnabledOverride(S::GUEST_ANGLE, true);
+        char gpu_host[] = "host";
+        AndroidOptions cli_host_opts = opts;
+        cli_host_opts.gpu = gpu_host;
+        PrelaunchResult cli_host_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = cli_host_opts,
+            .feature_flags = cli_host_flags,
+            .reporter = reporter_,
+            .host_gpus = {basic_render, nvidia_gpu},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(cli_host_result));
+        EXPECT_TRUE(cli_host_flags.IsEnabled(S::FORCE_GPU_HOST));
+        EXPECT_FALSE(cli_host_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(cli_host_flags.GetEnabledNonOverride(),
+                    ::testing::Contains(S::FORCE_GPU_SOFTWARE));
+        EXPECT_EQ(std::get<PrelaunchSession>(cli_host_result).gpu_selection.emu_renderer, "host");
+
+        // Explicit `-feature ForceGpuHost` override also wins over server ForceGpuSoftware
+        // and leaves at most one ForceGpu* flag active.
         forced_adapter_flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
         PrelaunchResult forced_host_result = PreparePrelaunchSession({
             .avd = avd_,
@@ -665,6 +690,8 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
             .host_gpus = {basic_render, nvidia_gpu},
         });
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(forced_host_result));
+        EXPECT_TRUE(forced_adapter_flags.IsEnabled(S::FORCE_GPU_HOST));
+        EXPECT_FALSE(forced_adapter_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
         EXPECT_EQ(std::get<PrelaunchSession>(forced_host_result).gpu_selection.emu_renderer,
                   "host");
         sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "");
@@ -677,6 +704,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
                 VK_MAKE_API_VERSION(0, 1, 2, 0), 1U, 0ULL, /*has_graphics_queue=*/false);
         ASSERT_OK_AND_ASSIGN(FeatureFlags compute_only_flags,
                              FeatureFlags::Create({.default_patterns_path = patterns_file}));
+        hw_.hw_gpu_mode.clear();
         AndroidOptions auto_opts{};
         auto_opts.read_only = true;
 
@@ -688,7 +716,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
             .host_gpus = {compute_only_basic_render},
         });
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(compute_only_result));
-        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
         PrelaunchResult empty_result = PreparePrelaunchSession({
             .avd = avd_,
@@ -698,7 +726,167 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
             .host_gpus = {},
         });
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(empty_result));
-        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+        EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
+    }
+}
+
+TEST_F(PrelaunchTest, DefaultsVulkanSnapshotsForMinigbmAfterHostAndGpuPatterns) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillRepeatedly(Return(absl::OkStatus()));
+
+    const std::filesystem::path host_ini_off = temp_dir_.path / "host_off.ini";
+    const std::filesystem::path host_ini_on = temp_dir_.path / "host_on.ini";
+    const std::filesystem::path guest_ini = temp_dir_.path / "guest.ini";
+    const std::filesystem::path user_ini_off = temp_dir_.path / "user_off.ini";
+    const std::filesystem::path disable_host_pattern = temp_dir_.path / "disable_host.protobuf";
+    const std::filesystem::path disable_gpu_pattern = temp_dir_.path / "disable_gpu.protobuf";
+    const std::filesystem::path enable_host_pattern = temp_dir_.path / "enable_host.protobuf";
+
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            host_ini_off, "Minigbm = on\nGuestAngle = on\nVulkanSnapshots = off\n"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            host_ini_on, "Minigbm = on\nGuestAngle = on\nVulkanSnapshots = on\n"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            guest_ini, "Minigbm = on\nGuestAngle = on\nVulkanSnapshots = off\n"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(user_ini_off,
+                                                              "VulkanSnapshots = off\n"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            disable_host_pattern,
+            R"pb(pattern {
+                   hwconfig { hostinfo { os_platform: "Linux" } }
+                   featureaction { feature: Minigbm enable: false }
+                 })pb"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            disable_gpu_pattern,
+            R"pb(pattern {
+                   hwconfig { hostgpuinfo { make: "8086" } }
+                   featureaction { feature: Minigbm enable: false }
+                 })pb"));
+    ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+            enable_host_pattern,
+            R"pb(pattern {
+                   hwconfig { hostinfo { os_platform: "Linux" } }
+                   featureaction { feature: Minigbm enable: true }
+                 })pb"));
+
+    ::goldfish::gpu::VulkanGpuDeviceInfo intel_gpu{};
+    intel_gpu.properties.vendorID = 0x8086U;
+    intel_gpu.properties.deviceID = 0x1234U;
+    intel_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    intel_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 250);
+    intel_gpu.has_graphics_queue_family = true;
+
+    AndroidOptions opts{};
+    opts.read_only = true;
+
+    // 1. Minigbm enabled -> PreparePrelaunchSession defaults VulkanSnapshots on (not overridden).
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                 }));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        PrelaunchResult res = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(res));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_FALSE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
+    }
+
+    // 2. Host pattern disabling Minigbm leaves VulkanSnapshots off when host INI set it off.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_host_pattern,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        PrelaunchResult res = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(res));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_THAT(flags.GetEnabledNonOverride(),
+                    ::testing::Not(::testing::Contains(S::VULKAN_SNAPSHOTS)));
+    }
+
+    // 3. GPU pattern disabling Minigbm leaves VulkanSnapshots off when host INI set it off.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_gpu_pattern,
+                                                 }));
+        PrelaunchResult res = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .host_gpus = {intel_gpu},
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(res));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_THAT(flags.GetEnabledNonOverride(),
+                    ::testing::Not(::testing::Contains(S::VULKAN_SNAPSHOTS)));
+    }
+
+    // 4. Host INI VulkanSnapshots = on stays on when a pattern disables Minigbm.
+    {
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_ini_on,
+                                                     .guest_ini_path = guest_ini,
+                                                     .default_patterns_path = disable_host_pattern,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        PrelaunchResult res = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(res));
+        EXPECT_FALSE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_TRUE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+    }
+
+    // 5. Explicit user INI override (VulkanSnapshots = off) stays honored even when a host pattern
+    // enables Minigbm.
+    {
+        const std::filesystem::path host_minigbm_off = temp_dir_.path / "host_minigbm_off.ini";
+        ASSERT_OK(android::base::file::CreatePrivateFileExclusive(
+                host_minigbm_off, "Minigbm = off\nGuestAngle = on\nVulkanSnapshots = off\n"));
+        ASSERT_OK_AND_ASSIGN(FeatureFlags flags, FeatureFlags::Create({
+                                                     .host_ini_path = host_minigbm_off,
+                                                     .guest_ini_path = guest_ini,
+                                                     .user_ini_path = user_ini_off,
+                                                     .default_patterns_path = enable_host_pattern,
+                                                 }));
+        flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
+        PrelaunchResult res = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = flags,
+            .reporter = reporter_,
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(res));
+        EXPECT_TRUE(flags.IsEnabled(S::MINIGBM));
+        EXPECT_FALSE(flags.IsEnabled(S::VULKAN_SNAPSHOTS));
+        EXPECT_TRUE(flags.IsOverridden(S::VULKAN_SNAPSHOTS));
     }
 }
 

@@ -98,15 +98,8 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadWritesBinaryAndThrottlesFor24
 
     const std::string server_textproto = R"pb(
         pattern {
-            hwconfig {
-                hostinfo {
-                    os_platform: "Linux"
-                }
-            }
-            featureaction {
-                feature: ForceLavapipe
-                enable: true
-            }
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: ForceGpuSoftware enable: true }
         })pb";
 
     FakeHttpClient client(server_textproto);
@@ -128,7 +121,7 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadWritesBinaryAndThrottlesFor24
                              .cached_patterns_path = cached_path,
                          }));
     flags1.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
-    EXPECT_TRUE(flags1.IsEnabled(S::FORCE_LAVAPIPE));
+    EXPECT_TRUE(flags1.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
     // Second check 12 hours later is throttled without making an HTTP request.
     ASSERT_OK_AND_ASSIGN(const bool downloaded2,
@@ -157,15 +150,8 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadRejectsInvalidOrEmptyTextprot
     const fs::path default_path = dir / "emu-original-feature-flags.protobuf";
     WriteTextFile(default_path, R"pb(
         pattern {
-            hwconfig {
-                hostinfo {
-                    os_platform: "Linux"
-                }
-            }
-            featureaction {
-                feature: ForceSwiftshader
-                enable: true
-            }
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: ForceGpuSoftware enable: true }
         })pb");
 
     const FeaturePatternDownloadOptions opts{
@@ -191,7 +177,7 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadRejectsInvalidOrEmptyTextprot
                              .default_patterns_path = default_path,
                          }));
     flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
-    EXPECT_TRUE(flags.IsEnabled(S::FORCE_SWIFTSHADER));
+    EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
     // A pre-existing 0-pattern binary cache file with last_download_time set must also be
     // rejected so LoadPatternsWithFallback still uses default_path and refreshes are not throttled.
@@ -209,19 +195,12 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadRejectsInvalidOrEmptyTextprot
                              .default_patterns_path = default_path,
                          }));
     fallback_flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
-    EXPECT_TRUE(fallback_flags.IsEnabled(S::FORCE_SWIFTSHADER));
+    EXPECT_TRUE(fallback_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
     FakeHttpClient valid_client(R"pb(
         pattern {
-            hwconfig {
-                hostinfo {
-                    os_platform: "Linux"
-                }
-            }
-            featureaction {
-                feature: ForceLavapipe
-                enable: true
-            }
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: ForceGpuHost enable: true }
         })pb");
     ASSERT_OK_AND_ASSIGN(
             const bool redownloaded,
@@ -238,15 +217,8 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadSupportsNonAsciiDirectory) {
 
     FakeHttpClient client(R"pb(
         pattern {
-            hwconfig {
-                hostinfo {
-                    os_platform: "Linux"
-                }
-            }
-            featureaction {
-                feature: ForceLavapipe
-                enable: true
-            }
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: ForceGpuSoftware enable: true }
         })pb");
     const FeaturePatternDownloadOptions opts{
         .cached_patterns_path = cached_path,
@@ -262,7 +234,7 @@ TEST(FeaturePatternDownloaderTest, CheckAndDownloadSupportsNonAsciiDirectory) {
                              .cached_patterns_path = cached_path,
                          }));
     flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
-    EXPECT_TRUE(flags.IsEnabled(S::FORCE_LAVAPIPE));
+    EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 }
 
 TEST(FeaturePatternDownloaderTest, StartAsyncDownloadFetchesAndCancelsCleanly) {
@@ -277,15 +249,8 @@ TEST(FeaturePatternDownloaderTest, StartAsyncDownloadFetchesAndCancelsCleanly) {
 
     constexpr std::string_view kServerTextproto = R"pb(
         pattern {
-            hwconfig {
-                hostinfo {
-                    os_platform: "Linux"
-                }
-            }
-            featureaction {
-                feature: ForceLavapipe
-                enable: true
-            }
+          hwconfig { hostinfo { os_platform: "Linux" } }
+          featureaction { feature: ForceGpuSoftware enable: true }
         })pb";
 
     std::atomic<int> pattern_requests{0};
@@ -330,7 +295,7 @@ TEST(FeaturePatternDownloaderTest, StartAsyncDownloadFetchesAndCancelsCleanly) {
                              .cached_patterns_path = cached_path,
                          }));
     flags.ApplyHostFeaturePatterns(HostInfo{.os_platform = "Linux"});
-    EXPECT_TRUE(flags.IsEnabled(S::FORCE_LAVAPIPE));
+    EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
     // 2. Destroying the jthread while a request is stalled cancels the HTTP transfer via
     // std::stop_token promptly instead of blocking for the full http_timeout.

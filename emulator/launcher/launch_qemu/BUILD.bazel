@@ -310,6 +310,7 @@ cc_test(
         ":fake_emulator",
         ":gpu_device",
         ":snapshot_device",
+        "//emulator/launcher:gpu_selection",
         "//emulator/launcher/cmdline",
         "//emulator/libs/file",
         "//emulator/libs/status_macros:status_matcher_macros",

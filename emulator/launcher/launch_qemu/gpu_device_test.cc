@@ -32,6 +32,7 @@
 #include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
 #include "android/status/status_matcher_macros.h"
+#include "emulator/launcher/gpu_selection.h"
 #include "fake_emulator.h"
 #include "goldfish/file/file.h"
 #include "snapshot_device.h"
@@ -852,6 +853,7 @@ TEST(GpuDeviceTest, MinigbmDefaultsVulkanSnapshotsOnUnlessOverriddenOrNoSnapshot
             ADD_FAILURE() << flags.status();
             return std::vector<std::string>{};
         }
+        ::goldfish::gpu::ApplyMinigbmVulkanSnapshotsDefault(*flags);
         emu.feature_flags() = *std::move(flags);
         EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
         EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));

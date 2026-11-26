@@ -38,6 +38,7 @@
 #include "android/goldfish/constants.h"
 #include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
+#include "goldfish/metrics/studio_stats_wrapper.h"
 #include "vulkan/vulkan.h"
 
 namespace goldfish::gpu {
@@ -164,7 +165,130 @@ bool UsesVirtioGpu(const ::android::goldfish::Avd& avd,
             feature_flags.IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM));
 }
 
+std::string_view RequestedGpuModeToString(RequestedGpuMode mode) {
+    switch (mode) {
+    case RequestedGpuMode::kAuto:
+        return "auto";
+    case RequestedGpuMode::kHost:
+        return "host";
+    case RequestedGpuMode::kSoftware:
+        return "software";
+    }
+    LOG(WARNING) << "Unknown RequestedGpuMode value " << static_cast<int>(mode)
+                 << "; defaulting to 'auto'.";
+    return "auto";
+}
+
+RequestedGpuMode ParseGpuModeOrWarn(std::string_view raw_mode, std::string_view source) {
+    if (const std::optional<RequestedGpuMode> parsed = ParseGpuMode(raw_mode); parsed.has_value()) {
+        return *parsed;
+    }
+    LOG(WARNING) << "Unknown " << source << " '" << raw_mode
+                 << "'; falling back to auto. Supported modes: auto, host, software.";
+    return RequestedGpuMode::kAuto;
+}
+
 }  // namespace
+
+std::optional<RequestedGpuMode> ParseGpuMode(std::string_view gpu_mode) {
+    if (gpu_mode.empty() || gpu_mode == "auto") {
+        return RequestedGpuMode::kAuto;
+    }
+    if (gpu_mode == "host") {
+        return RequestedGpuMode::kHost;
+    }
+    constexpr std::array<std::string_view, 8> kSoftwareGpuModes = {
+        "software", "lavapipe",         "swiftshader", "swiftshader_indirect",
+        "swangle",  "swangle_indirect", "guest",       "off",
+    };
+    if (std::ranges::find(kSoftwareGpuModes, gpu_mode) != kSoftwareGpuModes.end()) {
+        return RequestedGpuMode::kSoftware;
+    }
+    return std::nullopt;
+}
+
+RequestedGpuMode ResolveRequestedGpuMode(std::string_view cli_gpu_mode,
+                                         std::string_view avd_gpu_mode,
+                                         const ::android::goldfish::FeatureFlags& feature_flags) {
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    // 1. Explicit non-auto CLI `-gpu <mode>` takes highest precedence.
+    if (!cli_gpu_mode.empty()) {
+        const RequestedGpuMode cli_mode =
+                ParseGpuMode(cli_gpu_mode).value_or(RequestedGpuMode::kAuto);
+        if (cli_mode != RequestedGpuMode::kAuto) {
+            return cli_mode;
+        }
+    }
+
+    // 2. Active ForceGpu* feature flag (ApplyCliGpuModeOverrides reconciles any
+    //    conflict so at most one is enabled; if both are set by a direct caller,
+    //    ForceGpuSoftware wins conservatively).
+    if (feature_flags.IsEnabled(S::FORCE_GPU_SOFTWARE)) {
+        return RequestedGpuMode::kSoftware;
+    }
+    if (feature_flags.IsEnabled(S::FORCE_GPU_HOST)) {
+        return RequestedGpuMode::kHost;
+    }
+
+    // 3. Explicit CLI `-gpu auto` (or unknown `-gpu` falling back to auto) overrides AVD
+    //    `hw.gpu.mode`.
+    if (!cli_gpu_mode.empty()) {
+        return RequestedGpuMode::kAuto;
+    }
+
+    // 4. AVD config (`hw.gpu.mode`), defaulting to auto.
+    if (!avd_gpu_mode.empty()) {
+        return ParseGpuModeOrWarn(avd_gpu_mode, "AVD hw.gpu.mode");
+    }
+    return RequestedGpuMode::kAuto;
+}
+
+void ApplyCliGpuModeOverrides(std::string_view cli_gpu_mode,
+                              ::android::goldfish::FeatureFlags& feature_flags) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto sync_flag = [&](::android::goldfish::EmulatorFeatureFlag flag, bool target) {
+        if (target) {
+            feature_flags.SetEnabledOverride(flag, true);
+        } else if (feature_flags.IsEnabled(flag)) {
+            feature_flags.SetEnabledOverride(flag, false);
+        }
+    };
+
+    if (!cli_gpu_mode.empty()) {
+        const RequestedGpuMode mode = ParseGpuModeOrWarn(cli_gpu_mode, "-gpu mode");
+        if (mode != RequestedGpuMode::kAuto) {
+            sync_flag(S::FORCE_GPU_HOST, mode == RequestedGpuMode::kHost);
+            sync_flag(S::FORCE_GPU_SOFTWARE, mode == RequestedGpuMode::kSoftware);
+            return;
+        }
+    }
+
+    // Reconcile simultaneous ForceGpuHost + ForceGpuSoftware so at most one GPU-forcing
+    // feature flag stays active after server/host patterns run:
+    // - An explicit user/AVD/env/-feature override beats a non-overridden server/INI flag.
+    // - If both are explicitly overridden on, ForceGpuHost wins.
+    // - If both are non-overridden server/INI defaults, ForceGpuSoftware (denylist) wins.
+    if (feature_flags.IsEnabled(S::FORCE_GPU_HOST) &&
+        feature_flags.IsEnabled(S::FORCE_GPU_SOFTWARE)) {
+        const bool host_overridden = feature_flags.IsOverridden(S::FORCE_GPU_HOST);
+        const bool sw_overridden = feature_flags.IsOverridden(S::FORCE_GPU_SOFTWARE);
+        if (host_overridden) {
+            feature_flags.SetEnabledOverride(S::FORCE_GPU_SOFTWARE, false);
+        } else if (sw_overridden) {
+            feature_flags.SetEnabledOverride(S::FORCE_GPU_HOST, false);
+        } else {
+            feature_flags.SetIfNotOverridden(S::FORCE_GPU_HOST, false);
+        }
+    }
+}
+
+void ApplyMinigbmVulkanSnapshotsDefault(::android::goldfish::FeatureFlags& feature_flags) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    if (feature_flags.IsEnabled(S::MINIGBM)) {
+        feature_flags.SetIfNotOverridden(S::VULKAN_SNAPSHOTS, true);
+    }
+}
 
 ::android::goldfish::HostGpuInfo ToHostGpuInfo(const VulkanGpuDeviceInfo& gpu) {
     const auto& props = gpu.properties;
@@ -341,29 +465,25 @@ GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions
                        const ::android::goldfish::FeatureFlags& feature_flags,
                        std::vector<VulkanGpuDeviceInfo> host_gpus,
                        std::optional<VulkanGpuDeviceInfo> probed_host_gpu) {
-    // Check command line and AVD options, use auto by default.
-    const std::string user_gpu_mode = opts.gpu ? std::string(opts.gpu) : "";
-    const std::string avd_gpu_mode = avd.Hw().hw_gpu_mode;
-    std::string chosen_gpu_mode = !user_gpu_mode.empty()
-                                          ? user_gpu_mode
-                                          : (!avd_gpu_mode.empty() ? avd_gpu_mode : "auto");
-
-    using S = android_studio::EmulatorFeatureFlagState;
-    if (feature_flags.IsEnabled(S::FORCE_GPU_HOST)) {
-        chosen_gpu_mode = "host";
-    } else if (feature_flags.IsEnabled(S::FORCE_GPU_SOFTWARE) ||
-               feature_flags.IsEnabled(S::FORCE_LAVAPIPE) ||
-               feature_flags.IsEnabled(S::FORCE_SWIFTSHADER) ||
-               feature_flags.IsEnabled(S::FORCE_ANGLE)) {
-        chosen_gpu_mode = "lavapipe";
-    }
+    const RequestedGpuMode requested_mode =
+            ResolveRequestedGpuMode(CliGpuMode(opts), avd.Hw().hw_gpu_mode, feature_flags);
+    std::string chosen_gpu_mode(RequestedGpuModeToString(requested_mode));
 
     // XR AVDs always target hardware rendering; startup compatibility checks
     // report any missing GPU capabilities or VRAM directly to the user.
-    bool use_host_gpu = (chosen_gpu_mode == "host") ||
-                        (chosen_gpu_mode == "auto" &&
-                         (avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr ||
-                          !IsHostGpuDenyListed(host_gpus, probed_host_gpu)));
+    bool use_host_gpu = false;
+    switch (requested_mode) {
+    case RequestedGpuMode::kHost:
+        use_host_gpu = true;
+        break;
+    case RequestedGpuMode::kAuto:
+        use_host_gpu = (avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr) ||
+                       !IsHostGpuDenyListed(host_gpus, probed_host_gpu);
+        break;
+    case RequestedGpuMode::kSoftware:
+        use_host_gpu = false;
+        break;
+    }
     if (use_host_gpu && !UsesVirtioGpu(avd, feature_flags)) {
         // The legacy goldfish_pipe path cannot drive the host GPU yet; every
         // software mode on this emulator resolves to lavapipe (SwiftShader is

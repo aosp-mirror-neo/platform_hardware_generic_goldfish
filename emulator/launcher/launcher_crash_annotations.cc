@@ -14,6 +14,8 @@
 
 #include "emulator/launcher/launcher_crash_annotations.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -41,32 +43,19 @@
 namespace android::goldfish {
 namespace {
 
-constexpr std::string_view kKnownGpuModes[] = {
-    "auto",
-    "auto-no-window",
-    "host",
-    "on",
-    "off",
-    "guest",
-    "mesa",
-    "lavapipe",
-    "vulkan",
-    "swiftshader",
-    "swiftshader_indirect",
-    "swangle",
-    "swangle_indirect",
-    "angle",
-    "angle_indirect",
-};
-
 std::string_view NormalizeGpuModeForCrashAnnotation(std::string_view raw_mode) {
     if (raw_mode.empty()) {
         return "auto";
     }
-    for (const std::string_view known : kKnownGpuModes) {
-        if (raw_mode == known) {
-            return known;
-        }
+    if (::goldfish::gpu::ParseGpuMode(raw_mode).has_value()) {
+        return raw_mode;
+    }
+    // Legacy modes no longer accepted by ParseGpuMode() but still safe to log unredacted.
+    constexpr std::array<std::string_view, 6> kLegacyKnownGpuModes = {
+        "auto-no-window", "on", "mesa", "vulkan", "angle", "angle_indirect",
+    };
+    if (std::ranges::find(kLegacyKnownGpuModes, raw_mode) != kLegacyKnownGpuModes.end()) {
+        return raw_mode;
     }
     return "custom";
 }

@@ -69,6 +69,9 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         inputs.feature_flags.ApplyGpuFeaturePatterns(
                 ::goldfish::gpu::ToHostGpuInfo(*probed_host_gpu));
     }
+    ::goldfish::gpu::ApplyCliGpuModeOverrides(::goldfish::gpu::CliGpuMode(inputs.opts),
+                                              inputs.feature_flags);
+    ::goldfish::gpu::ApplyMinigbmVulkanSnapshotsDefault(inputs.feature_flags);
 
     ::goldfish::gpu::GpuSelection gpu_selection =
             inputs.select_gpu_fn(inputs.avd, inputs.opts, inputs.feature_flags,

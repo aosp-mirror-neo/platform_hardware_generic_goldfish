@@ -37,12 +37,6 @@ cc_library(
     name = "feature_flags",
     srcs = ["feature_flags.cc"],
     hdrs = ["include/android/goldfish/feature_flags.h"],
-    implementation_deps = [
-        "//emulator/libs/cpu:version",
-        "//emulator/libs/file",
-        "@abseil-cpp//absl/base:no_destructor",
-        "@protobuf",
-    ],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
@@ -53,6 +47,12 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+    ],
+    implementation_deps = [
+        "//emulator/libs/cpu:version",
+        "//emulator/libs/file",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@protobuf",
     ],
 )
 
@@ -77,6 +77,7 @@ cc_test(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
         "@protobuf",
     ],
 )
@@ -85,6 +86,11 @@ cc_library(
     name = "feature_pattern_downloader",
     srcs = ["feature_pattern_downloader.cc"],
     hdrs = ["feature_pattern_downloader.h"],
+    deps = [
+        "//emulator/libs/network:http_client",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+    ],
     implementation_deps = [
         ":feature_flags",
         "//emulator/launcher/protos:emulator_feature_patterns_cc_proto",
@@ -94,11 +100,6 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@protobuf",
-    ],
-    deps = [
-        "//emulator/libs/network:http_client",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -425,6 +426,7 @@ cc_library(
         "//emulator/libs/cpu",
         "//emulator/libs/hardware_config",
         "//emulator/libs/hardware_config:device_type",
+        "//emulator/libs/metrics:studio_stats_wrapper",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/strings",
@@ -439,6 +441,7 @@ cc_test(
     srcs = ["gpu_selection_test.cc"],
     deps = [
         ":constants",
+        ":feature_flags",
         ":gpu_info",
         ":gpu_selection",
         ":mock_avd",
@@ -446,6 +449,7 @@ cc_test(
         "//emulator/libs/cpu",
         "//emulator/libs/hardware_config",
         "//emulator/libs/hardware_config:device_type",
+        "//emulator/libs/metrics:studio_stats_wrapper",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/system",
         "//emulator/libs/system:test-headers",
@@ -601,6 +605,12 @@ cc_library(
     name = "launch_device_hub",
     srcs = ["launch_device_hub.cc"],
     hdrs = ["launch_device_hub.h"],
+    deps = [
+        ":output_buffer",
+        "//emulator/libs/async:launch_config",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
     implementation_deps = [
         "//emulator/libs/system",
         "@abseil-cpp//absl/base:log_severity",
@@ -609,12 +619,6 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
-    ],
-    deps = [
-        ":output_buffer",
-        "//emulator/libs/async:launch_config",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -641,11 +645,6 @@ cc_library(
     name = "launch_netsimd",
     srcs = ["launch_netsimd.cc"],
     hdrs = ["launch_netsimd.h"],
-    implementation_deps = [
-        "//emulator/libs/grpc_utils:absl_translate",
-        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
-        "@protobuf",
-    ],
     local_defines = select({
         "@platforms//os:windows": ["NOGDI"],
         "//conditions:default": [],
@@ -666,6 +665,11 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@grpc//:grpc++",
+    ],
+    implementation_deps = [
+        "//emulator/libs/grpc_utils:absl_translate",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@protobuf",
     ],
 )
 

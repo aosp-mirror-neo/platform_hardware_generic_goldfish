@@ -464,7 +464,7 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
     {
         std::ofstream os(host_ini);
         os << "VulkanSnapshots = on\n";
-        os << "ForceSwiftshader = off\n";
+        os << "ForceGpuSoftware = off\n";
         os << "Minigbm = on\n";
         os << "Uwb = on\n";
     }
@@ -477,7 +477,7 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
     auto flags = FeatureFlags::Create({
         .host_ini_path = host_ini,
         .guest_ini_path = guest_ini,
-        .avd_feature_flags = "ForceSwiftshader,-Uwb",
+        .avd_feature_flags = "ForceGpuSoftware,-Uwb",
     });
     ASSERT_TRUE(flags.ok()) << flags.status();
 
@@ -490,13 +490,113 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
                                                 EmulatorFeatureFlagState::MINIGBM,
                                                 EmulatorFeatureFlagState::UWB));
     EXPECT_THAT(ff_state.user_overridden_enabled_features(),
-                ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::FORCE_SWIFTSHADER));
+                ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
     EXPECT_THAT(ff_state.user_overridden_disabled_features(),
                 ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::UWB));
     EXPECT_THAT(ff_state.resulting_enabled_features(),
                 ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::VULKAN_SNAPSHOTS,
                                                 EmulatorFeatureFlagState::MINIGBM,
-                                                EmulatorFeatureFlagState::FORCE_SWIFTSHADER));
+                                                EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+}
+
+TEST_F(HostInfoVulkanTest, populatesCliGpuModeOverridesInFeatureFlagState) {
+    using android_studio::EmulatorFeatureFlagState;
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("host", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("lavapipe", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::IsEmpty());
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    // When -gpu host overrides a server/baseline ForceGpuSoftware flag, Clearcut preserves the
+    // server attempted baseline and records both the enabled and disabled overrides.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("host", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+    }
+
+    // Passing -gpu auto preserves both server patterns and explicit ForceGpu* overrides without
+    // polluting user_overridden_disabled_features.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(), ::testing::IsEmpty());
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+    }
+
+    // Passing -gpu auto when ForceGpuSoftware is overridden on by the user AND matched by a
+    // server pattern keeps it enabled and does not turn it into a disabling override.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        flags.SetEnabledOverride(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE, true);
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(), ::testing::IsEmpty());
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+    }
 }
 
 TEST_F(HostInfoVulkanTest, SetsRunningGeneralSessionPhaseOnHostEvent) {
