@@ -4,6 +4,9 @@
 **Location:** `hardware/generic/goldfish/emulator/plugin/hal/virtio_gpu_gfxstream`
 **Namespace:** `TYPE_VIRTIO_GPU_GFXSTREAM` (QOM: `virtio-gpu-gfxstream-device`, `virtio-gpu-gfxstream-pci`)
 
+> [!IMPORTANT]
+> **Agent Playbook:** Before modifying `virtio_gpu_gfxstream`, read [`AGENTS.md`](AGENTS.md) for BQL and `memory_region_transaction_begin/commit` rules, `memory_regions[MAX_SLOTS]` / VMState v3 invariants, C11/C++20 header cleanliness, and `x-verify-state` testing.
+
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |

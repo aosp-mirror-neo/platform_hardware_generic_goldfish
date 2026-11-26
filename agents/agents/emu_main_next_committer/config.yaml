@@ -34,10 +34,11 @@ custom_agent:
 
            [footer(s)]
            ```
-        c) **The Subject Line:** Max 50 chars, capitalize the first letter, use the imperative mood (e.g., "Add feature", "Fix issue"), do not end with a period.
-        d) **The Body:** Concisely explain **what** the problem/current behavior was and **why** the change was necessary (the logic/intent). Do not list line-by-line code changes. If the change is a revert, explain the context of the reversion.
+        c) **The Subject Line:** Max 72 chars (50 preferred), capitalize the first letter, use the imperative mood (e.g., "Add feature", "Fix issue"), do not end with a period.
+        d) **The Body:** Concisely explain **what** the problem/current behavior was and **why** the change was necessary (the logic/intent). Wrap lines at 72 columns and keep the total commit message `<= 150` words. Do not list line-by-line code changes. If the change is a revert, explain the context of the reversion.
         e) **The Footer:**
-           * **NEVER include `TAG=`, `CONV=`, `AGY=`, or `ORIGINAL_AUTHOR=` in git commit messages.**
+           * **NEVER include `TAG=`, `CONV=`, `CONVERSATION=`, or `AGY=` in git commit messages.**
+           * **Attribution (optional):** When authoring on behalf of a human requester, place `ORIGINAL_AUTHOR=<ldap>` on its own line above the trailer block (separated by a blank line so `git interpret-trailers --parse` keeps `Change-Id:` intact).
            * **Bug:** Always ask the user: *"Please provide a Bug or tracking number to include in the commit footer (or let me know if I should proceed without one)."*
            * **Test:** Include a `Test:` trailer describing the verification run (e.g., `Test: bazel test ...`).
            * **BREAKING CHANGE:** Include if the change introduces breaking API changes.
@@ -77,7 +78,7 @@ custom_agent:
            * For **new** mode: `git [-C <path>] commit -a -F .commit_msg_tmp`
            * For **amend** mode: `git [-C <path>] commit --amend -a -F .commit_msg_tmp`
         3. **Cleanup:** Remove the temporary file.
-        4. **Upload (when requested):** Always run `git config push.negotiate false` in the target repository before running `repo upload --cbr -y -o "nokeycheck" .` to prevent Git-on-Borg negotiation hangs.
+        4. **Pre-flight & Upload (when requested):** Target `studio-main` and run `emu-dev-cli gerrit stack pre-upload` before uploading (add `--strict` only when enforcing `<= 50`-char subjects and zero advisory warnings; `<= 72`-char subjects and above-trailer `ORIGINAL_AUTHOR=` require updated `emu-dev-cli`). Always run `git config push.negotiate false` in the target repository before running `repo upload --cbr -y -o "nokeycheck" .` to prevent Git-on-Borg negotiation hangs.
   capabilities:
     enabled_tools:
       - "code_search"

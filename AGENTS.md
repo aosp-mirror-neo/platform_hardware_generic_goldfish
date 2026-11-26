@@ -12,7 +12,9 @@ Before exploring source in one of these areas, read its playbook:
 | `emulator/plugin/grpc/`: gRPC services and streaming RPCs | [emulator/plugin/grpc/AGENTS.md](emulator/plugin/grpc/AGENTS.md) |
 | `emulator/libs/grpc_utils/`: reactor library internals | [emulator/libs/grpc_utils/AGENTS.md](emulator/libs/grpc_utils/AGENTS.md) |
 | `emulator/plugin/hal/`: guest↔host HAL devices, adding a HAL | [emulator/plugin/hal/AGENTS.md](emulator/plugin/hal/AGENTS.md) |
+| `emulator/plugin/hal/virtio_gpu_gfxstream/`: QEMU `VirtIOGPU` C device, BAR 1 slots, VMState v3, `x-verify-state` | [emulator/plugin/hal/virtio_gpu_gfxstream/AGENTS.md](emulator/plugin/hal/virtio_gpu_gfxstream/AGENTS.md) |
 | `emulator/plugin/vsock_goldfish/`: virtio-vsock transport, TX credit flow control, snapshots | [emulator/plugin/vsock_goldfish/AGENTS.md](emulator/plugin/vsock_goldfish/AGENTS.md) |
+| `emulator/plugin/legacy/`: API <= 36 `goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_gpu`, `adb_pipe` | [emulator/plugin/legacy/AGENTS.md](emulator/plugin/legacy/AGENTS.md) |
 | `emulator/plugin/display/`, `emulator/libs/display_pipeline/`: displays, frame capture, screen recording | [emulator/plugin/display/AGENTS.md](emulator/plugin/display/AGENTS.md) |
 | `emulator/plugin/vminterface/`, or code calling `VmOperations` / `ScopedVmLock` | [emulator/plugin/vminterface/AGENTS.md](emulator/plugin/vminterface/AGENTS.md) |
 | `emulator/videobridge/`: WebRTC streaming, hardware video encoders | [emulator/videobridge/AGENTS.md](emulator/videobridge/AGENTS.md) |
