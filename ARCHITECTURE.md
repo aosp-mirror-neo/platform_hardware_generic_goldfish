@@ -5,7 +5,7 @@
 **Namespace:** `android::goldfish`
 
 > [!IMPORTANT]
-> **Agent Playbook & Routing Index:** Read [`AGENTS.md`](AGENTS.md) for the subsystem `AGENTS.md` playbook index (`emulator/plugin/hal`, `emulator/plugin/grpc`, `emulator/libs/grpc_utils`), library reuse rules, and `emu-dev-cli docs` commands.
+> **Agent Playbook & Routing Index:** Read [`AGENTS.md`](AGENTS.md) for the full subsystem `AGENTS.md` playbook index, library reuse rules, pre-upload review checklist, and `emu-dev-cli docs` commands.
 
 ## Documentation Index
 
