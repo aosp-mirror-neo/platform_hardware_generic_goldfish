@@ -32,16 +32,21 @@
 #include <thread>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
+#include "android/base/testing/needs_winsock.h"
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/process/process.h"
 #include "android/status/status_matcher_macros.h"
+#include "goldfish/adb/adb_host_server.h"
 #include "goldfish/adb/testing/adbkey_test_support.h"
 #include "goldfish/file/file.h"
 
@@ -53,6 +58,8 @@ namespace fs = std::filesystem;
 
 using goldfish::adb::testing::CreateStubAdbExecutable;
 using goldfish::adb::testing::GenerateTestAdbPrivateKey;
+using goldfish::adb::testing::MockAdbKillServer;
+using goldfish::adb::testing::ScopedDefaultAdbClientPort;
 using goldfish::adb::testing::ScopedFakeAdbKeygen;
 using goldfish::adb::testing::ScopedTestProcessFactory;
 
@@ -439,6 +446,142 @@ TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
                                 ::testing::HasSubstr("failed to parse PEM RSA private key from"),
                                 ::testing::HasSubstr((user_dir / "adbkey").string()),
                                 ::testing::HasSubstr("remove the corrupted key file"))));
+}
+
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeySkipsKeygenAndServerKillOnNonDefaultPort) {
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+    const fs::path user_dir = test_dir_->Path() / ".android";
+
+    // Stands in for the default port: a kill sent there by mistake reaches this server, not a
+    // real one.
+    MockAdbKillServer default_adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(default_adb_server.Valid());
+    const ScopedDefaultAdbClientPort default_adb_port(default_adb_server.Port());
+
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(adb_server.Valid());
+    const int port = adb_server.Port();
+    ASSERT_NE(port, AdbHostServer::getDefaultClientPort());
+
+    test_system_.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(port));
+
+    ScopedFakeAdbKeygen fake_keygen;
+    // When ANDROID_ADB_SERVER_PORT is set to a non-default port and no key
+    // exists, neither key generation nor stopping the host ADB server runs.
+    EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/true),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kFailedPrecondition,
+                        ::testing::AllOf(::testing::HasSubstr(user_dir.string()),
+                                         ::testing::HasSubstr("skipped generating a new ADB key"),
+                                         ::testing::HasSubstr("ANDROID_ADB_SERVER_PORT"),
+                                         ::testing::HasSubstr(absl::StrCat(port)),
+                                         ::testing::HasSubstr("default"),
+                                         ::testing::HasSubstr("revert to default ports"),
+                                         ::testing::HasSubstr("adb keygen"))));
+
+    EXPECT_EQ(fake_keygen.invocations(), 0);
+    EXPECT_FALSE(android::base::file::exists(user_dir / "adbkey"));
+    EXPECT_EQ(adb_server.ConnectionCount(), 0);
+    EXPECT_EQ(default_adb_server.ConnectionCount(), 0);
+}
+
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyUsesExistingKeyWithoutKillingServerOnNonDefaultPort) {
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+    const fs::path user_dir = test_dir_->Path() / ".android";
+    const fs::path privkey_path = user_dir / "adbkey";
+    ASSERT_TRUE(GenerateTestAdbPrivateKey(privkey_path));
+
+    MockAdbKillServer default_adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(default_adb_server.Valid());
+    const ScopedDefaultAdbClientPort default_adb_port(default_adb_server.Port());
+
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(adb_server.Valid());
+    const int port = adb_server.Port();
+    ASSERT_NE(port, AdbHostServer::getDefaultClientPort());
+
+    test_system_.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(port));
+
+    ScopedFakeAdbKeygen fake_keygen;
+    ASSERT_OK_AND_ASSIGN(
+            const std::string resolved_pubkey,
+            ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/true));
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(PubkeyFromPrivkey(privkey_path, &expected_pubkey));
+    EXPECT_EQ(resolved_pubkey, expected_pubkey);
+    EXPECT_EQ(fake_keygen.invocations(), 0);
+    EXPECT_EQ(adb_server.ConnectionCount(), 0);
+    EXPECT_EQ(default_adb_server.ConnectionCount(), 0);
+}
+
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeySkipsKeygenAndServerKillOnInvalidPort) {
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+
+    // Stands in for the default port: a kill sent there by mistake reaches this server, not a
+    // real one.
+    MockAdbKillServer default_adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(default_adb_server.Valid());
+    const ScopedDefaultAdbClientPort default_adb_port(default_adb_server.Port());
+
+    // Only values that are not ports: they cannot reach a server this test does not own, even
+    // if the kill were sent. The test above covers a valid non-default port.
+    ScopedFakeAdbKeygen fake_keygen;
+    int case_index = 0;
+    for (const std::string port_value : {"invalid", "0", "70000", "测试_🚀_é"}) {
+        SCOPED_TRACE(port_value);
+        test_system_.EnvSet("ANDROID_ADB_SERVER_PORT", port_value);
+        const fs::path user_dir = test_dir_->Path() / absl::StrCat("user_dir_", case_index++);
+
+        EXPECT_THAT(
+                ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/true),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kInvalidArgument,
+                        ::testing::AllOf(
+                                ::testing::HasSubstr("skipped generating a new ADB key"),
+                                ::testing::HasSubstr(absl::StrCat(
+                                        "ANDROID_ADB_SERVER_PORT is set to '", port_value, "'")),
+                                ::testing::HasSubstr("not a valid port in 1..65535"),
+                                ::testing::HasSubstr("Unset ANDROID_ADB_SERVER_PORT"),
+                                ::testing::Not(::testing::HasSubstr("revert to default ports")))));
+        EXPECT_FALSE(android::base::file::exists(user_dir / "adbkey"));
+    }
+    EXPECT_EQ(fake_keygen.invocations(), 0);
+    EXPECT_EQ(default_adb_server.ConnectionCount(), 0);
+}
+
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyKillsServerWhenPortIsUnsetOrDefault) {
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+
+    ScopedFakeAdbKeygen fake_keygen;
+    // The variable is unset on the first pass and names the default port on the second.
+    for (const bool env_names_default_port : {false, true}) {
+        SCOPED_TRACE(env_names_default_port);
+        MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
+        ASSERT_TRUE(adb_server.Valid());
+        const ScopedDefaultAdbClientPort default_adb_port(adb_server.Port());
+        if (env_names_default_port) {
+            test_system_.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(adb_server.Port()));
+        }
+        const fs::path user_dir = test_dir_->Path() /
+                                  (env_names_default_port ? "user_dir_default" : "user_dir_unset");
+
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                             ::testing::HasSubstr("host ADB server")))
+                .Times(0);
+        log.StartCapturingLogs();
+        ASSERT_OK(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/true));
+        log.StopCapturingLogs();
+
+        EXPECT_EQ(adb_server.ReceivedRequest(), MockAdbKillServer::kKillRequest);
+        EXPECT_EQ(adb_server.ConnectionCount(), 1);
+    }
+    EXPECT_EQ(fake_keygen.invocations(), 2);
 }
 
 // Test digest to verify.

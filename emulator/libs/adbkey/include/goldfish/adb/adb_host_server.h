@@ -37,9 +37,34 @@ struct AdbHostServer {
     static constexpr int kDefaultAdbClientPort = 5037;
 
     /**
+     * @brief Name of the environment variable that overrides the ADB client port.
+     */
+    static constexpr std::string_view kClientPortEnvVar = "ANDROID_ADB_SERVER_PORT";
+
+    /**
+     * @brief Get the ADB client port used when `kClientPortEnvVar` is unset or empty.
+     *
+     * @return `kDefaultAdbClientPort`, unless a test replaced it with
+     * `setDefaultClientPortForTesting()`.
+     */
+    static int getDefaultClientPort();
+
+    /**
+     * @brief Replace the port returned by `getDefaultClientPort()`.
+     *
+     * Only for tests, so that default-port code paths talk to a local fake instead of a real
+     * ADB server on `kDefaultAdbClientPort`.
+     *
+     * @param port The port to report as the default ADB client port.
+     * @return The previous default ADB client port, so the caller can restore it.
+     */
+    static int setDefaultClientPortForTesting(int port);
+
+    /**
      * @brief Get the ADB client port to use for this emulator instance.
      *
-     * @return The ADB client port.
+     * @return The port named by `kClientPortEnvVar`, -1 if that value is not a port in the
+     * 1..65535 range, or `getDefaultClientPort()` if the variable is unset or empty.
      */
     static int getClientPort();
 

@@ -72,6 +72,23 @@ TEST(AdbHostServer, getClientPortWithInvalidEnvironmentOverride) {
     EXPECT_EQ(-1, AdbHostServer::getClientPort());
 }
 
+TEST(AdbHostServer, getClientPortFallsBackToDefaultClientPortSetForTesting) {
+    TestSystem sys("");
+    const int test_default_port = 4321;
+    const int previous_port = AdbHostServer::setDefaultClientPortForTesting(test_default_port);
+    EXPECT_EQ(AdbHostServer::kDefaultAdbClientPort, previous_port);
+    EXPECT_EQ(test_default_port, AdbHostServer::getDefaultClientPort());
+    EXPECT_EQ(test_default_port, AdbHostServer::getClientPort());
+
+    // The environment variable still takes precedence over the default.
+    sys.EnvSet("ANDROID_ADB_SERVER_PORT", "1234");
+    EXPECT_EQ(1234, AdbHostServer::getClientPort());
+    EXPECT_EQ(test_default_port, AdbHostServer::getDefaultClientPort());
+
+    EXPECT_EQ(test_default_port, AdbHostServer::setDefaultClientPortForTesting(previous_port));
+    EXPECT_EQ(AdbHostServer::kDefaultAdbClientPort, AdbHostServer::getDefaultClientPort());
+}
+
 namespace {
 
 class MockAdbShellServerThread {

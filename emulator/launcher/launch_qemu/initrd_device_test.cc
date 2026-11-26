@@ -16,18 +16,14 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <string>
-#include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "absl/base/log_severity.h"
-#include "absl/log/log_sink.h"
-#include "absl/log/log_sink_registry.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
@@ -48,91 +44,9 @@ namespace {
 
 using ::goldfish::adb::testing::CreateStubAdbExecutable;
 using ::goldfish::adb::testing::GenerateTestAdbPrivateKey;
+using ::goldfish::adb::testing::MockAdbKillServer;
+using ::goldfish::adb::testing::ScopedDefaultAdbClientPort;
 using ::goldfish::adb::testing::ScopedFakeAdbKeygen;
-
-class MockAdbKillServer {
-  public:
-    MockAdbKillServer() : listen_socket_(android::base::socketTcp4LoopbackServer(0)) {
-        if (listen_socket_.valid()) {
-            port_ = android::base::socketGetPort(listen_socket_.get());
-            thread_ = std::thread([this]() { Run(); });
-        }
-    }
-
-    ~MockAdbKillServer() { StopAndJoin(); }
-
-    MockAdbKillServer(const MockAdbKillServer&) = delete;
-    MockAdbKillServer& operator=(const MockAdbKillServer&) = delete;
-
-    bool Valid() const { return listen_socket_.valid() && port_ > 0; }
-    int Port() const { return port_; }
-    int ConnectionCount() const { return connection_count_.load(); }
-
-    std::string ReceivedRequest() {
-        StopAndJoin();
-        return received_;
-    }
-
-    void StopAndJoin() {
-        if (!thread_.joinable()) {
-            return;
-        }
-        shutting_down_.store(true);
-        if (!handled_client_.load()) {
-            android::base::ScopedSocket wake(android::base::socketTcp4LoopbackClient(port_));
-        }
-        thread_.join();
-    }
-
-  private:
-    static constexpr std::string_view kExpectedKillWire = "0009host:kill";
-
-    void Run() {
-        const int client_fd = android::base::socketAcceptAny(listen_socket_.get());
-        if (client_fd < 0) {
-            return;
-        }
-        if (shutting_down_.load()) {
-            android::base::socketClose(client_fd);
-            return;
-        }
-        handled_client_.store(true);
-        connection_count_.fetch_add(1);
-        received_.resize(kExpectedKillWire.size());
-        if (android::base::socketRecvAll(client_fd, received_.data(), received_.size())) {
-            android::base::socketSendAll(client_fd, "OKAY", 4);
-        }
-        android::base::socketClose(client_fd);
-    }
-
-    android::base::ScopedSocket listen_socket_;
-    int port_ = -1;
-    std::atomic<bool> shutting_down_{false};
-    std::atomic<bool> handled_client_{false};
-    std::atomic<int> connection_count_{0};
-    std::string received_;
-    std::thread thread_;
-};
-
-class ScopedWarningLogSink : public absl::LogSink {
-  public:
-    ScopedWarningLogSink() { absl::AddLogSink(this); }
-    ~ScopedWarningLogSink() override { absl::RemoveLogSink(this); }
-
-    ScopedWarningLogSink(const ScopedWarningLogSink&) = delete;
-    ScopedWarningLogSink& operator=(const ScopedWarningLogSink&) = delete;
-
-    void Send(const absl::LogEntry& entry) override {
-        if (entry.log_severity() == absl::LogSeverity::kWarning) {
-            warnings_.emplace_back(entry.text_message());
-        }
-    }
-
-    const std::vector<std::string>& warnings() const { return warnings_; }
-
-  private:
-    std::vector<std::string> warnings_;
-};
 
 }  // namespace
 
@@ -461,11 +375,13 @@ TEST(Initrd, WarnsWhenChangedOnSnapshotLoad) {
     ASSERT_OK(gpu_dev.initialize(emu.config()));
     InitrdDevice dev(gpu_dev, snapshot_dev);
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                         testing::HasSubstr("Initrd configuration has changed while loading "
+                                            "snapshot 'default_boot'")));
+    log.StartCapturingLogs();
     EXPECT_OK(dev.initialize(emu.config()));
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Contains(testing::HasSubstr(
-                        "Initrd configuration has changed while loading snapshot 'default_boot'")));
+    log.StopCapturingLogs();
 
     auto updated_initrd =
             android::base::file::read_whole_file(content_path / "initrd", /*binary=*/true);
@@ -509,12 +425,15 @@ TEST(Initrd, DoesNotWarnWhenUnchangedOnSnapshotLoad) {
     InitrdDevice first_dev(gpu_dev, snapshot_dev);
     ASSERT_OK(first_dev.initialize(emu.config()));
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, testing::_,
+                    testing::HasSubstr("Initrd configuration has changed while loading snapshot")))
+            .Times(0);
+    log.StartCapturingLogs();
     InitrdDevice second_dev(gpu_dev, snapshot_dev);
     EXPECT_OK(second_dev.initialize(emu.config()));
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Not(testing::Contains(testing::HasSubstr(
-                        "Initrd configuration has changed while loading snapshot"))));
+    log.StopCapturingLogs();
 }
 
 TEST(Initrd, DoesNotWarnWhenChangedOnColdBoot) {
@@ -564,11 +483,14 @@ TEST(Initrd, DoesNotWarnWhenChangedOnColdBoot) {
     ASSERT_OK(gpu_dev.initialize(emu.config()));
     InitrdDevice dev(gpu_dev, snapshot_dev);
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, testing::_,
+                    testing::HasSubstr("Initrd configuration has changed while loading snapshot")))
+            .Times(0);
+    log.StartCapturingLogs();
     EXPECT_OK(dev.initialize(emu.config()));
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Not(testing::Contains(testing::HasSubstr(
-                        "Initrd configuration has changed while loading snapshot"))));
+    log.StopCapturingLogs();
 }
 
 TEST(BootProperties, GuestAngleFeatureFlag) {
@@ -1107,9 +1029,9 @@ TEST(BootProperties, ExistingAdbKeyInjectsPubkeyWithoutKeygenOrServerKill) {
     std::string expected_pubkey;
     ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(privkey_path, &expected_pubkey));
 
-    MockAdbKillServer adb_server;
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
     ASSERT_TRUE(adb_server.Valid());
-    sys.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(adb_server.Port()));
+    const ScopedDefaultAdbClientPort default_adb_port(adb_server.Port());
 
     ScopedFakeAdbKeygen fake_keygen;
 
@@ -1144,9 +1066,9 @@ TEST(Initrd, GeneratesMissingDefaultKeyKillsStaleAdbServerAndInjectsPubkey) {
     ASSERT_OK(android::base::file::mkdir_recursive(system_initrd.parent_path(), 0755));
     std::ofstream{system_initrd} << "ramdisk-bytes";
 
-    MockAdbKillServer adb_server;
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
     ASSERT_TRUE(adb_server.Valid());
-    sys.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(adb_server.Port()));
+    const ScopedDefaultAdbClientPort default_adb_port(adb_server.Port());
 
     ScopedFakeAdbKeygen fake_keygen;
 
@@ -1173,7 +1095,7 @@ TEST(Initrd, GeneratesMissingDefaultKeyKillsStaleAdbServerAndInjectsPubkey) {
     ASSERT_OK(dev.initialize(emu.config()));
 
     EXPECT_EQ(fake_keygen.invocations(), 1);
-    EXPECT_EQ(adb_server.ReceivedRequest(), "0009host:kill");
+    EXPECT_EQ(adb_server.ReceivedRequest(), MockAdbKillServer::kKillRequest);
     EXPECT_EQ(adb_server.ConnectionCount(), 1);
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey"));
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey.pub"));
@@ -1199,11 +1121,11 @@ TEST(BootProperties, GeneratesMissingDefaultKeyWhenNoAdbServerRunning) {
 
     int closed_port = 0;
     {
-        android::base::ScopedSocket sock(android::base::socketTcp4LoopbackServer(0));
+        android::base::ScopedSocket sock(android::base::socketTcp4LoopbackServer(/*port=*/0));
         ASSERT_TRUE(sock.valid());
         closed_port = android::base::socketGetPort(sock.get());
     }
-    sys.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(closed_port));
+    const ScopedDefaultAdbClientPort default_adb_port(closed_port);
 
     ScopedFakeAdbKeygen fake_keygen;
 
@@ -1216,18 +1138,22 @@ TEST(BootProperties, GeneratesMissingDefaultKeyWhenNoAdbServerRunning) {
     EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                         testing::HasSubstr("No ADB public key available")))
+            .Times(0);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, testing::_, testing::HasSubstr("host ADB server")))
+            .Times(0);
+    log.StartCapturingLogs();
     const auto props = getBootProperties(emu.config(), "lavapipe");
+    log.StopCapturingLogs();
 
     std::string expected_pubkey;
     ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(user_dir / "adbkey", &expected_pubkey));
     EXPECT_THAT(props, testing::Contains(std::pair{std::string("androidboot.qemu.adb.pubkey"),
                                                    expected_pubkey}));
     EXPECT_EQ(fake_keygen.invocations(), 1);
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Not(testing::Contains(testing::HasSubstr("No ADB public key available"))));
-    EXPECT_THAT(log_sink.warnings(), testing::Not(testing::Contains(testing::HasSubstr(
-                                             "failed to stop running host ADB server"))));
 }
 
 TEST(BootProperties, LogsActionableWarningWhenNoAdbPublicKeyAvailable) {
@@ -1246,16 +1172,17 @@ TEST(BootProperties, LogsActionableWarningWhenNoAdbPublicKeyAvailable) {
     EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                         testing::AllOf(testing::HasSubstr("No ADB public key available"),
+                                        testing::HasSubstr("install Android SDK Platform-Tools"),
+                                        testing::HasSubstr("restart the emulator"))));
+    log.StartCapturingLogs();
     const auto props = getBootProperties(emu.config(), "lavapipe");
+    log.StopCapturingLogs();
 
     EXPECT_THAT(props,
                 testing::Not(testing::Contains(testing::Key("androidboot.qemu.adb.pubkey"))));
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Contains(
-                        testing::AllOf(testing::HasSubstr("No ADB public key available"),
-                                       testing::HasSubstr("install Android SDK Platform-Tools"),
-                                       testing::HasSubstr("restart the emulator"))));
 }
 
 TEST(BootProperties, GeneratesMissingDefaultKeyWarnsWhenAdbServerKillFails) {
@@ -1266,7 +1193,10 @@ TEST(BootProperties, GeneratesMissingDefaultKeyWarnsWhenAdbServerKillFails) {
     const fs::path sdk_dir = temp_path / "sdk";
     sys.SetHomeDirectory(home_dir);
     CreateStubAdbExecutable(sdk_dir / "platform-tools");
-    sys.EnvSet("ANDROID_ADB_SERVER_PORT", "invalid");
+
+    MockAdbKillServer adb_server(MockAdbKillServer::kBusyFailReply);
+    ASSERT_TRUE(adb_server.Valid());
+    const ScopedDefaultAdbClientPort default_adb_port(adb_server.Port());
 
     ScopedFakeAdbKeygen fake_keygen;
 
@@ -1279,18 +1209,73 @@ TEST(BootProperties, GeneratesMissingDefaultKeyWarnsWhenAdbServerKillFails) {
     EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
-    ScopedWarningLogSink log_sink;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, testing::_,
+                    testing::AllOf(testing::HasSubstr("failed to stop running host ADB server"),
+                                   testing::HasSubstr("busy"),
+                                   testing::HasSubstr(
+                                           "run 'adb kill-server' so it reloads the new key"))));
+    log.StartCapturingLogs();
     const auto props = getBootProperties(emu.config(), "lavapipe");
+    log.StopCapturingLogs();
 
     std::string expected_pubkey;
     ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(user_dir / "adbkey", &expected_pubkey));
     EXPECT_THAT(props, testing::Contains(std::pair{std::string("androidboot.qemu.adb.pubkey"),
                                                    expected_pubkey}));
     EXPECT_EQ(fake_keygen.invocations(), 1);
-    EXPECT_THAT(log_sink.warnings(),
-                testing::Contains(testing::AllOf(
-                        testing::HasSubstr("failed to stop running host ADB server"),
-                        testing::HasSubstr("run 'adb kill-server' so it reloads the new key"))));
+    EXPECT_EQ(adb_server.ReceivedRequest(), MockAdbKillServer::kKillRequest);
+}
+
+TEST(BootProperties, NonDefaultAdbServerPortSkipsKeygenAndHostServerKill) {
+    base::TestSystem sys("");
+    const fs::path temp_path = sys.GetTempRoot()->Path();
+    const fs::path home_dir = temp_path / "home";
+    const fs::path user_dir = home_dir / ".android";
+    const fs::path sdk_dir = temp_path / "sdk";
+    sys.SetHomeDirectory(home_dir);
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+
+    // Stands in for the default port: a kill sent there by mistake reaches this server, not a
+    // real one.
+    MockAdbKillServer default_adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(default_adb_server.Valid());
+    const ScopedDefaultAdbClientPort default_adb_port(default_adb_server.Port());
+
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
+    ASSERT_TRUE(adb_server.Valid());
+    sys.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(adb_server.Port()));
+
+    ScopedFakeAdbKeygen fake_keygen;
+
+    FakeEmulator emu;
+    emu.user_paths().user_directory = user_dir;
+    emu.user_paths().sdk_directory = sdk_dir;
+    emu.user_paths().is_shared_user_directory = true;
+    auto hw = HardwareConfig();
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                         testing::AllOf(testing::HasSubstr("No ADB public key available"),
+                                        testing::HasSubstr("skipped generating a new ADB key"),
+                                        testing::HasSubstr(
+                                                absl::StrCat("ANDROID_ADB_SERVER_PORT is set to '",
+                                                             adb_server.Port(), "'")),
+                                        testing::HasSubstr("revert to default ports"))));
+    log.StartCapturingLogs();
+    const auto props = getBootProperties(emu.config(), "lavapipe");
+    log.StopCapturingLogs();
+
+    EXPECT_THAT(props,
+                testing::Not(testing::Contains(testing::Key("androidboot.qemu.adb.pubkey"))));
+    EXPECT_EQ(fake_keygen.invocations(), 0);
+    EXPECT_FALSE(android::base::file::exists(user_dir / "adbkey"));
+    EXPECT_EQ(adb_server.ConnectionCount(), 0);
+    EXPECT_EQ(default_adb_server.ConnectionCount(), 0);
 }
 
 TEST(BootProperties, CustomUserDirGeneratesKeyWithoutKillingHostServer) {
@@ -1302,9 +1287,9 @@ TEST(BootProperties, CustomUserDirGeneratesKeyWithoutKillingHostServer) {
     sys.SetHomeDirectory(home_dir);
     CreateStubAdbExecutable(sdk_dir / "platform-tools");
 
-    MockAdbKillServer adb_server;
+    MockAdbKillServer adb_server(MockAdbKillServer::kOkayReply);
     ASSERT_TRUE(adb_server.Valid());
-    sys.EnvSet("ANDROID_ADB_SERVER_PORT", absl::StrCat(adb_server.Port()));
+    const ScopedDefaultAdbClientPort default_adb_port(adb_server.Port());
 
     ScopedFakeAdbKeygen fake_keygen;
 

@@ -27,8 +27,8 @@ struct AdbKeyResult {
     // True when `EnsurePrivateAdbKey()` created a new key file via `adb keygen`
     // during this call (rather than reusing an existing key or copying
     // `~/.android/adbkey`). Callers using the shared Android user directory use
-    // this to stop any running host `adb` server that started before the key
-    // existed so it reloads the new key on restart.
+    // this to tell that a running host `adb` server, started before the key
+    // existed, has to reload it (see `ResolveHostAdbPublicKey()`).
     bool newly_created = false;
 };
 
@@ -58,9 +58,21 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const std::filesystem::path& an
 bool PubkeyFromPrivkey(const std::filesystem::path& path, std::string* out);
 
 // Ensures a private ADB key exists in `android_user_dir` (generating one if
-// missing and stopping any running host ADB server when
-// `is_shared_user_directory` is true) and derives its OpenSSH-style Android
-// public key string.
+// missing) and derives its OpenSSH-style Android public key string.
+//
+// If a readable key already exists, its public key is returned without touching
+// the host ADB server. When the key is missing and `is_shared_user_directory`
+// is true, key generation and host ADB server reload are all-or-nothing:
+//   - If `ANDROID_ADB_SERVER_PORT` is unset, empty, or resolves to the default
+//     client port (`AdbHostServer::getDefaultClientPort()`), a new key is
+//     generated and any running server on that port is stopped so it picks up
+//     the new key when it restarts.
+//   - If `ANDROID_ADB_SERVER_PORT` names another valid port, no key is
+//     generated and no server is stopped (returning FailedPreconditionError),
+//     because an automatic restart would ignore `ANDROID_ADB_SERVER_PORT` and
+//     revert to default ports.
+//   - If `ANDROID_ADB_SERVER_PORT` is not a valid port in `1..65535`, no key is
+//     generated and no server is stopped (returning InvalidArgumentError).
 absl::StatusOr<std::string> ResolveHostAdbPublicKey(const std::filesystem::path& android_user_dir,
                                                     const std::filesystem::path& sdk_directory,
                                                     bool is_shared_user_directory);
