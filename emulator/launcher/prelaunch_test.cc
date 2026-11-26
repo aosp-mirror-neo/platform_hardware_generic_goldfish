@@ -17,7 +17,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -44,6 +43,7 @@
 #include "avd_session_lock.h"
 #include "emulator/launcher/gpu_info.h"
 #include "emulator/launcher/gpu_selection.h"
+#include "emulator/launcher/testing/gpu_test_helpers.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_atomic.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -56,6 +56,9 @@ namespace android::goldfish {
 namespace {
 
 using ::android::base::operator""_GiB;
+using ::android::base::StorageCapacity;
+using ::goldfish::gpu::testing::MakeTestVulkanGpu;
+using ::goldfish::gpu::testing::PackNvidiaDriverVersion;
 using ::goldfish::metrics::testing::FakeMetricsWriter;
 using ::testing::_;
 using ::testing::HasSubstr;
@@ -94,10 +97,7 @@ class PrelaunchTest : public ::testing::Test {
     void SetUp() override { ASSERT_OK(android::base::file::mkdir_recursive(avd_base_dir_, 0755)); }
 
     static GpuSelectorFn FakeLavapipeGpuSelector(bool* called_out = nullptr) {
-        return [called_out](const Avd&, const AndroidOptions&, const FeatureFlags&,
-                            std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
-                            std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
-                       -> ::goldfish::gpu::GpuSelection {
+        return [called_out](::goldfish::gpu::GpuSelectionInputs) -> ::goldfish::gpu::GpuSelection {
             if (called_out != nullptr) {
                 *called_out = true;
             }
@@ -300,20 +300,14 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
     ASSERT_FALSE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
     EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
 
-    ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu{};
-    amd_gpu.properties.vendorID = 0x1002U;
-    amd_gpu.properties.deviceID = 0x73bfU;
-    amd_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    amd_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
-    amd_gpu.properties.driverVersion = VK_MAKE_API_VERSION(0, 24, 0, 0);
-    amd_gpu.properties.limits.maxMemoryAllocationCount = 8192U;
-    std::strncpy(amd_gpu.properties.deviceName, "AMD Radeon RX 6800",
-                 sizeof(amd_gpu.properties.deviceName) - 1);
-    amd_gpu.device_local_memory_bytes = (16_GiB).Bytes();
-    amd_gpu.has_graphics_queue_family = true;
-    amd_gpu.has_external_memory = true;
-    amd_gpu.has_swapchain = true;
-    amd_gpu.has_sampler_ycbcr_conversion = true;
+    const ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_id = 0x73bfU,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 0),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 0, 0),
+    });
 
     hw_.hw_gpu_mode = "host";
     AndroidOptions opts{};
@@ -328,8 +322,11 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
     ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
     const auto& session = std::get<PrelaunchSession>(result);
     EXPECT_EQ(session.gpu_selection.emu_renderer, "host");
-    ASSERT_TRUE(session.gpu_selection.selected_gpu.has_value());
-    EXPECT_EQ(session.gpu_selection.selected_gpu->DeviceName(), "AMD Radeon RX 6800");
+    EXPECT_TRUE(session.gpu_selection.UsesHostGpu());
+    ASSERT_TRUE(session.gpu_selection.selected_host_gpu.has_value());
+    EXPECT_EQ(session.gpu_selection.selected_host_gpu->DeviceName(), "AMD Radeon RX 6800");
+    ASSERT_TRUE(session.gpu_selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(session.gpu_selection.active_vulkan_gpu->DeviceName(), "AMD Radeon RX 6800");
     EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
     EXPECT_TRUE(feature_flags_.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
 }
@@ -338,32 +335,27 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
     using S = android_studio::EmulatorFeatureFlagState;
     using ::android::base::OsType;
 
-    // Devices that pass the hardware GPU compatibility check (CheckHardwareGpu).
-    const auto make_gpu = [](uint32_t vendor_id, VkPhysicalDeviceType type, const char* name) {
-        ::goldfish::gpu::VulkanGpuDeviceInfo gpu{};
-        gpu.properties.vendorID = vendor_id;
-        gpu.properties.deviceType = type;
-        gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
-        gpu.properties.driverVersion = VK_MAKE_API_VERSION(0, 24, 0, 0);
-        std::strncpy(gpu.properties.deviceName, name, sizeof(gpu.properties.deviceName) - 1);
-        gpu.device_local_memory_bytes = (16_GiB).Bytes();
-        gpu.has_graphics_queue_family = true;
-        gpu.has_external_memory = true;
-        gpu.has_swapchain = true;
-        gpu.has_sampler_ycbcr_conversion = true;
-        return gpu;
-    };
-    const ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu =
-            make_gpu(0x1002U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "AMD Radeon RX 6800");
-    const ::goldfish::gpu::VulkanGpuDeviceInfo cpu_gpu =
-            make_gpu(0x10005U, VK_PHYSICAL_DEVICE_TYPE_CPU, "llvmpipe");
+    const ::goldfish::gpu::VulkanGpuDeviceInfo amd_gpu = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 0),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 0, 0),
+    });
+    const ::goldfish::gpu::VulkanGpuDeviceInfo cpu_gpu = MakeTestVulkanGpu({
+        .name = "llvmpipe",
+        .vendor_id = 0x10005U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 0),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 0, 0),
+    });
 
     struct Case {
         std::string_view name;
         OsType os = OsType::kWindows;
         // The GPU selection the launcher made.
         std::string_view renderer = "lavapipe";
-        std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> selected_gpu;
+        std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> selected_host_gpu;
         int api_level = kVirtioReadyApiLevel;
         std::optional<bool> minigbm_override;
         std::optional<bool> user_override;
@@ -376,20 +368,20 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
         {.name = "windows host without selected gpu", .renderer = "host", .expected = true},
         {.name = "windows host cpu device",
          .renderer = "host",
-         .selected_gpu = cpu_gpu,
+         .selected_host_gpu = cpu_gpu,
          .expected = true},
         {.name = "windows host cpu device, user override off",
          .renderer = "host",
-         .selected_gpu = cpu_gpu,
+         .selected_host_gpu = cpu_gpu,
          .user_override = false,
          .expected = false},
         {.name = "windows host amd",
          .renderer = "host",
-         .selected_gpu = amd_gpu,
+         .selected_host_gpu = amd_gpu,
          .expected = false},
         {.name = "windows host amd, user override on",
          .renderer = "host",
-         .selected_gpu = amd_gpu,
+         .selected_host_gpu = amd_gpu,
          .user_override = true,
          .expected = true},
         {.name = "windows lavapipe legacy goldfish_pipe",
@@ -411,7 +403,7 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
         {.name = "linux host amd",
          .os = OsType::kLinux,
          .renderer = "host",
-         .selected_gpu = amd_gpu,
+         .selected_host_gpu = amd_gpu,
          .expected = true},
         {.name = "mac lavapipe", .os = OsType::kMac, .expected = false},
     };
@@ -421,7 +413,7 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
         sys_.SetOsType(c.os);
         // The host renderer without any probed device is a launch error (CheckHardwareGpu)
         // unless the GPU checks are skipped; it still has to get the alignment rule then.
-        const bool no_device = c.renderer == "host" && !c.selected_gpu.has_value();
+        const bool no_device = c.renderer == "host" && !c.selected_host_gpu.has_value();
         sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", no_device ? "1" : "");
         ON_CALL(avd_, ApiLevel()).WillByDefault(Return(c.api_level));
         EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
@@ -440,16 +432,14 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
             .opts = opts,
             .feature_flags = flags,
             .reporter = reporter_,
-            .select_gpu_fn = [&c](const Avd&, const AndroidOptions&, const FeatureFlags&,
-                                  std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
-                                  std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
-                    -> ::goldfish::gpu::GpuSelection {
+            .select_gpu_fn =
+                    [&c](::goldfish::gpu::GpuSelectionInputs) -> ::goldfish::gpu::GpuSelection {
                 return {
                     .chosen_gpu_mode = std::string(c.renderer),
                     .emu_renderer = std::string(c.renderer),
                     .vulkan_icd = c.renderer == "lavapipe" ? "lavapipe" : "",
-                    .selected_gpu = c.selected_gpu,
-                    .probed_host_gpu = c.selected_gpu,
+                    .selected_host_gpu = c.selected_host_gpu,
+                    .active_vulkan_gpu = c.selected_host_gpu,
                 };
             },
         });
@@ -471,12 +461,9 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityC
         .opts = opts,
         .feature_flags = feature_flags_,
         .reporter = reporter_,
-        .select_gpu_fn = [&observed_guest_angle](
-                                 const Avd&, const AndroidOptions&, const FeatureFlags& ff,
-                                 std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
-                                 std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
+        .select_gpu_fn = [&observed_guest_angle](::goldfish::gpu::GpuSelectionInputs inputs)
                 -> ::goldfish::gpu::GpuSelection {
-            observed_guest_angle = ff.IsEnabled(S::GUEST_ANGLE);
+            observed_guest_angle = inputs.feature_flags.IsEnabled(S::GUEST_ANGLE);
             // Host renderer without active_host_gpu fails CheckHardwareGpu unless GUEST_ANGLE is
             // already disabled on feature_flags before EvaluateAvdCompatibility runs.
             return {
@@ -546,10 +533,7 @@ TEST_F(PrelaunchTest, RejectsReadOnlyCombinedWithWipeDataBeforeProbingLockingOrM
         .opts = opts,
         .feature_flags = feature_flags_,
         .reporter = reporter_,
-        .select_gpu_fn = [&gpu_selector_calls](const Avd&, const AndroidOptions&,
-                                               const FeatureFlags&,
-                                               std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
-                                               std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)
+        .select_gpu_fn = [&gpu_selector_calls](::goldfish::gpu::GpuSelectionInputs)
                 -> ::goldfish::gpu::GpuSelection {
             ++gpu_selector_calls;
             return {};
@@ -578,32 +562,23 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
     const std::filesystem::path patterns_file = temp_dir_.path / "gpu_patterns.protobuf";
     ASSERT_OK(android::base::file::CreatePrivateFileExclusive(patterns_file, kGpuPatternsProto));
 
-    const auto make_gpu = [](uint32_t vendor_id, uint32_t device_id, VkPhysicalDeviceType type,
-                             const char* name, uint32_t api_version, uint32_t driver_version,
-                             uint64_t device_local_bytes, bool has_graphics_queue) {
-        ::goldfish::gpu::VulkanGpuDeviceInfo gpu{};
-        gpu.properties.vendorID = vendor_id;
-        gpu.properties.deviceID = device_id;
-        gpu.properties.deviceType = type;
-        gpu.properties.apiVersion = api_version;
-        gpu.properties.driverVersion = driver_version;
-        gpu.properties.limits.maxMemoryAllocationCount = 8192U;
-        std::strncpy(gpu.properties.deviceName, name, sizeof(gpu.properties.deviceName) - 1);
-        gpu.device_local_memory_bytes = device_local_bytes;
-        gpu.has_graphics_queue_family = has_graphics_queue;
-        gpu.has_external_memory = true;
-        gpu.has_swapchain = true;
-        gpu.has_sampler_ycbcr_conversion = true;
-        return gpu;
-    };
-
-    const ::goldfish::gpu::VulkanGpuDeviceInfo basic_render =
-            make_gpu(0x1414U, 0x008cU, VK_PHYSICAL_DEVICE_TYPE_CPU,
-                     "Microsoft Direct3D12 (Microsoft Basic Render Driver)",
-                     VK_MAKE_API_VERSION(0, 1, 2, 0), 1U, 0ULL, true);
-    const ::goldfish::gpu::VulkanGpuDeviceInfo nvidia_gpu = make_gpu(
-            0x10deU, 0x2900U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "NVIDIA RTX Spark",
-            VK_MAKE_API_VERSION(0, 1, 3, 280), (560U << 22) | (94U << 14), (16_GiB).Bytes(), true);
+    const ::goldfish::gpu::VulkanGpuDeviceInfo basic_render = MakeTestVulkanGpu({
+        .name = "Microsoft Direct3D12 (Microsoft Basic Render Driver)",
+        .vendor_id = 0x1414U,
+        .device_id = 0x008cU,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 0),
+        .driver_version = 1U,
+        .vram = StorageCapacity(0ULL),
+    });
+    const ::goldfish::gpu::VulkanGpuDeviceInfo nvidia_gpu = MakeTestVulkanGpu({
+        .name = "NVIDIA RTX Spark",
+        .vendor_id = 0x10deU,
+        .device_id = 0x2900U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 280),
+        .driver_version = PackNvidiaDriverVersion(560U, 94U),
+    });
 
     sys_.SetOsType(android::base::OsType::kWindows);
     hw_.hw_gpu_mode = "host";
@@ -630,8 +605,11 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
         EXPECT_FALSE(dual_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
         EXPECT_EQ(dual_session.gpu_selection.chosen_gpu_mode, "host");
         EXPECT_EQ(dual_session.gpu_selection.emu_renderer, "host");
-        ASSERT_TRUE(dual_session.gpu_selection.selected_gpu.has_value());
-        EXPECT_EQ(dual_session.gpu_selection.selected_gpu->DeviceName(), "NVIDIA RTX Spark");
+        EXPECT_TRUE(dual_session.gpu_selection.UsesHostGpu());
+        ASSERT_TRUE(dual_session.gpu_selection.selected_host_gpu.has_value());
+        EXPECT_EQ(dual_session.gpu_selection.selected_host_gpu->DeviceName(), "NVIDIA RTX Spark");
+        ASSERT_TRUE(dual_session.gpu_selection.active_vulkan_gpu.has_value());
+        EXPECT_EQ(dual_session.gpu_selection.active_vulkan_gpu->DeviceName(), "NVIDIA RTX Spark");
     }
 
     // 2. Explicitly selecting the 1414:008c adapter via ANDROID_EMU_VK_SELECT_GPU applies its
@@ -699,9 +677,8 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
 
     // 3. Compute-only or empty device lists do not match GPU-constrained patterns.
     {
-        const ::goldfish::gpu::VulkanGpuDeviceInfo compute_only_basic_render = make_gpu(
-                0x1414U, 0x008cU, VK_PHYSICAL_DEVICE_TYPE_CPU, "Microsoft Basic Render Driver",
-                VK_MAKE_API_VERSION(0, 1, 2, 0), 1U, 0ULL, /*has_graphics_queue=*/false);
+        ::goldfish::gpu::VulkanGpuDeviceInfo compute_only_basic_render = basic_render;
+        compute_only_basic_render.has_graphics_queue_family = false;
         ASSERT_OK_AND_ASSIGN(FeatureFlags compute_only_flags,
                              FeatureFlags::Create({.default_patterns_path = patterns_file}));
         hw_.hw_gpu_mode.clear();
@@ -769,12 +746,13 @@ TEST_F(PrelaunchTest, DefaultsVulkanSnapshotsForMinigbmAfterHostAndGpuPatterns) 
                    featureaction { feature: Minigbm enable: true }
                  })pb"));
 
-    ::goldfish::gpu::VulkanGpuDeviceInfo intel_gpu{};
-    intel_gpu.properties.vendorID = 0x8086U;
-    intel_gpu.properties.deviceID = 0x1234U;
-    intel_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    intel_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 250);
-    intel_gpu.has_graphics_queue_family = true;
+    const ::goldfish::gpu::VulkanGpuDeviceInfo intel_gpu = MakeTestVulkanGpu({
+        .name = "Intel Graphics",
+        .vendor_id = 0x8086U,
+        .device_id = 0x1234U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 250),
+    });
 
     AndroidOptions opts{};
     opts.read_only = true;

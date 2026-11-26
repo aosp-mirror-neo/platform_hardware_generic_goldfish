@@ -16,6 +16,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -63,27 +64,33 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         }
     }
 
-    std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> probed_host_gpu =
+    std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> selected_host_gpu =
             ::goldfish::gpu::SelectVulkanGpuDevice(inputs.host_gpus);
-    if (probed_host_gpu.has_value()) {
+    if (selected_host_gpu.has_value()) {
         inputs.feature_flags.ApplyGpuFeaturePatterns(
-                ::goldfish::gpu::ToHostGpuInfo(*probed_host_gpu));
+                ::goldfish::gpu::ToHostGpuInfo(*selected_host_gpu));
     }
-    ::goldfish::gpu::ApplyCliGpuModeOverrides(::goldfish::gpu::CliGpuMode(inputs.opts),
-                                              inputs.feature_flags);
+    const std::string_view cli_gpu_mode =
+            inputs.opts.gpu != nullptr ? std::string_view(inputs.opts.gpu) : std::string_view();
+    ::goldfish::gpu::ApplyCliGpuModeOverrides(cli_gpu_mode, inputs.feature_flags);
     ::goldfish::gpu::ApplyMinigbmVulkanSnapshotsDefault(inputs.feature_flags);
 
-    ::goldfish::gpu::GpuSelection gpu_selection =
-            inputs.select_gpu_fn(inputs.avd, inputs.opts, inputs.feature_flags,
-                                 std::move(inputs.host_gpus), std::move(probed_host_gpu));
+    ::goldfish::gpu::GpuSelection gpu_selection = inputs.select_gpu_fn({
+        .avd = inputs.avd,
+        .feature_flags = inputs.feature_flags,
+        .cli_gpu_mode = cli_gpu_mode,
+        .vulkan_composition_enabled = !inputs.opts.no_vulkan_composition,
+        .host_gpus = std::move(inputs.host_gpus),
+        .selected_host_gpu = std::move(selected_host_gpu),
+        .is_apple_silicon = inputs.host_probes.is_apple_silicon,
+    });
     ::goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, inputs.avd, inputs.feature_flags);
 
     const std::vector<CompatibilityIssue> compat_issues = EvaluateAvdCompatibility({
         .avd = inputs.avd,
         .opts = inputs.opts,
         .feature_flags = inputs.feature_flags,
-        .selected_renderer = gpu_selection.emu_renderer,
-        .active_host_gpu = gpu_selection.probed_host_gpu,
+        .gpu_selection = gpu_selection,
         .host = inputs.host_probes,
     });
     if (const absl::Status compat_status =

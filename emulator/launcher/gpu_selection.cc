@@ -39,22 +39,25 @@
 #include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "vulkan/vulkan.h"
 
 namespace goldfish::gpu {
 namespace {
 
+using ::android::base::operator""_MiB;
+using ::android::base::StorageCapacity;
 using ::android::base::System;
 
 constexpr uint32_t kVendorNvidia = 0x10deU;
 constexpr uint32_t kVendorIntel = 0x8086U;
 constexpr uint32_t kVendorAmd = 0x1002U;
 
-enum class GpuVendor : uint8_t {
-    kUnknown,
-    kNvidia,
-    kIntel,
-    kAmd,
+struct DecodedVersion {
+    uint32_t major = 0U;
+    uint32_t minor = 0U;
+    uint32_t patch = 0U;
+    std::string formatted;
 };
 
 GpuVendor DetectGpuVendor(const VkPhysicalDeviceProperties& props) {
@@ -70,6 +73,145 @@ GpuVendor DetectGpuVendor(const VkPhysicalDeviceProperties& props) {
         return GpuVendor::kAmd;
     }
     return GpuVendor::kUnknown;
+}
+
+std::string FormatDeviceName(const VkPhysicalDeviceProperties& props) {
+    std::string name(BoundedCStrView(props.deviceName));
+    if (props.vendorID == kVendorNvidia && !absl::StartsWithIgnoreCase(name, "NVIDIA")) {
+        return absl::StrCat("NVIDIA ", name);
+    }
+    if (props.vendorID == kVendorIntel && !absl::StartsWithIgnoreCase(name, "Intel")) {
+        return absl::StrCat("Intel ", name);
+    }
+    if (props.vendorID == kVendorAmd && !absl::StartsWithIgnoreCase(name, "AMD")) {
+        return absl::StrCat("AMD ", name);
+    }
+    return name;
+}
+
+DecodedVersion DecodeVulkanVersion(uint32_t packed) {
+    const uint32_t major = VK_API_VERSION_MAJOR(packed);
+    const uint32_t minor = VK_API_VERSION_MINOR(packed);
+    const uint32_t patch = VK_API_VERSION_PATCH(packed);
+    return {
+        .major = major,
+        .minor = minor,
+        .patch = patch,
+        .formatted = FormatVulkanVersion(packed),
+    };
+}
+
+DecodedVersion DecodeDriverVersion(uint32_t packed, GpuVendor vendor) {
+    if (vendor != GpuVendor::kNvidia) {
+        return DecodeVulkanVersion(packed);
+    }
+    const uint32_t major = (packed >> 22) & 0x3ffU;
+    const uint32_t minor = (packed >> 14) & 0xffU;
+    const uint32_t patch = (packed >> 6) & 0xffU;
+    return {
+        .major = major,
+        .minor = minor,
+        .patch = patch,
+        .formatted = absl::StrFormat("%u.%u.%u", major, minor, patch),
+    };
+}
+
+bool IsSoftwareVulkanDevice(const VulkanGpuDeviceInfo& gpu) {
+    return gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+           absl::StrContainsIgnoreCase(gpu.DeviceName(), "llvmpipe");
+}
+
+bool EvaluateGuestAngleCapabilities(const VulkanGpuDeviceInfo& gpu, std::string_view avd_name,
+                                    const HostGpuRequirements& requirements,
+                                    HostGpuDriverEvaluation& eval) {
+    const auto fail_missing = [&](HostGpuDriverStatus status, std::string_view detail) {
+        eval.status = status;
+        eval.metrics_details = "VulkanFail";
+        eval.user_message = absl::StrFormat("GPU driver is not supported to run avd: `%s`. %s",
+                                            avd_name, detail);
+        return false;
+    };
+
+    if (!gpu.has_external_memory) {
+        return fail_missing(HostGpuDriverStatus::kMissingExternalMemory,
+                            "Missing Vulkan external memory extensions.");
+    }
+    if (requirements.vulkan_swapchain_enabled && !gpu.has_swapchain) {
+        return fail_missing(HostGpuDriverStatus::kMissingSwapchain,
+                            "Missing capabilities to support VulkanNativeSwapchain feature.");
+    }
+    if (!gpu.has_sampler_ycbcr_conversion) {
+        return fail_missing(HostGpuDriverStatus::kMissingYcbcrConversion,
+                            "Missing capabilities to support YCbCr content.");
+    }
+    return true;
+}
+
+bool EvaluateDriverAndApiFloors(std::string_view avd_name, ::android::base::OsType os_type,
+                                const HostGpuRequirements& requirements,
+                                const DecodedVersion& api_ver, const DecodedVersion& drv_ver,
+                                HostGpuDriverEvaluation& eval) {
+    constexpr uint32_t kMinNvidiaDriverMajor = 553U;
+    constexpr uint32_t kMinNvidiaDriverMinor = 35U;
+    constexpr uint32_t kMinVkMajor = 1U;
+    constexpr std::pair<uint32_t, uint32_t> kMinWinAmdVk{3U, 0U};
+    constexpr std::pair<uint32_t, uint32_t> kMinWinIntelVk{3U, 240U};
+    constexpr std::string_view kLinuxUnsupportedVanGogh = "AMD Custom GPU 0405 (RADV VANGOGH)";
+
+    uint32_t min_drv_major = 0U;
+    uint32_t min_drv_minor = 0U;
+    std::pair<uint32_t, uint32_t> min_vk{requirements.min_vulkan_minor, 0U};
+    bool denylisted_device = false;
+
+    if (requirements.guest_angle_enabled) {
+        if (eval.vendor == GpuVendor::kNvidia) {
+            min_drv_major = kMinNvidiaDriverMajor;
+            min_drv_minor = kMinNvidiaDriverMinor;
+        } else if (os_type == ::android::base::OsType::kWindows) {
+            if (eval.vendor == GpuVendor::kAmd) {
+                min_vk = std::max(min_vk, kMinWinAmdVk);
+            } else if (eval.vendor == GpuVendor::kIntel) {
+                min_vk = std::max(min_vk, kMinWinIntelVk);
+            }
+        } else if (os_type == ::android::base::OsType::kLinux) {
+            if (eval.vendor == GpuVendor::kAmd &&
+                eval.formatted_device_name == kLinuxUnsupportedVanGogh) {
+                denylisted_device = true;
+            }
+        }
+    }
+
+    const bool check_api_floor =
+            requirements.guest_angle_enabled || requirements.min_vulkan_minor > 0U;
+    const bool api_too_old =
+            check_api_floor && (std::tie(api_ver.major, api_ver.minor, api_ver.patch) <
+                                std::tie(kMinVkMajor, min_vk.first, min_vk.second));
+    const bool drv_too_old =
+            std::tie(drv_ver.major, drv_ver.minor) < std::tie(min_drv_major, min_drv_minor);
+
+    if (!denylisted_device && !api_too_old && !drv_too_old) {
+        return true;
+    }
+
+    eval.status = HostGpuDriverStatus::kUnsupportedDriverOrApi;
+    eval.metrics_details =
+            absl::StrFormat("GPU:%s, API: %s Driver: %s", eval.formatted_device_name,
+                            eval.formatted_api_version, eval.formatted_driver_version);
+    eval.user_message = absl::StrFormat(
+            "GPU driver is not supported to run avd: `%s`. Your `%s` GPU has Vulkan API "
+            "version `%s`, driver version `%s` and is not supported for Vulkan.",
+            avd_name, eval.formatted_device_name, eval.formatted_api_version,
+            eval.formatted_driver_version);
+    if (api_too_old) {
+        absl::StrAppendFormat(&eval.user_message,
+                              " Minimum Vulkan API version required: `%u.%u.%u`.", kMinVkMajor,
+                              min_vk.first, min_vk.second);
+    }
+    if (drv_too_old) {
+        absl::StrAppendFormat(&eval.user_message, " Minimum driver version required: `%u.%u.0`.",
+                              min_drv_major, min_drv_minor);
+    }
+    return false;
 }
 
 // Keep the GPU selection algorithm in sync with VkEmulation::getSelectedGpuIndex
@@ -290,6 +432,10 @@ void ApplyMinigbmVulkanSnapshotsDefault(::android::goldfish::FeatureFlags& featu
     }
 }
 
+bool ShouldSkipGpuChecks() {
+    return System::Get()->EnvGet("ANDROID_EMU_SKIP_GPU_CHECKS") == "1";
+}
+
 ::android::goldfish::HostGpuInfo ToHostGpuInfo(const VulkanGpuDeviceInfo& gpu) {
     const auto& props = gpu.properties;
     const std::string_view device_name = gpu.DeviceName();
@@ -298,154 +444,113 @@ void ApplyMinigbmVulkanSnapshotsDefault(::android::goldfish::FeatureFlags& featu
         .model = std::string(device_name),
         .device_id = absl::StrFormat("0x%04x", props.deviceID),
         .revision_id = absl::StrFormat("0x%x", props.driverVersion),
-        .version = absl::StrFormat("%d.%d.%d", VK_API_VERSION_MAJOR(props.apiVersion),
-                                   VK_API_VERSION_MINOR(props.apiVersion),
-                                   VK_API_VERSION_PATCH(props.apiVersion)),
+        .version = FormatVulkanVersion(props.apiVersion),
         .renderer = std::string(device_name),
     };
 }
 
-HostVulkanDriverEvalOptions MakeHostVulkanDriverEvalOptions(
-        const AndroidOptions& opts, const ::android::goldfish::FeatureFlags& feature_flags) {
+HostGpuRequirements HostGpuRequirements::ForExplicitHostMode(
+        const ::android::goldfish::FeatureFlags& feature_flags, bool vulkan_composition_enabled) {
     using S = android_studio::EmulatorFeatureFlagState;
     const bool guest_angle_enabled = feature_flags.IsEnabled(S::GUEST_ANGLE);
     return {
         .guest_angle_enabled = guest_angle_enabled,
-        .vulkan_swapchain_enabled = guest_angle_enabled && !opts.no_vulkan_composition,
+        .vulkan_swapchain_enabled = guest_angle_enabled && vulkan_composition_enabled,
     };
+}
+
+HostGpuRequirements HostGpuRequirements::ForAutoMode(
+        const ::android::goldfish::FeatureFlags& feature_flags, bool vulkan_composition_enabled) {
+    HostGpuRequirements requirements =
+            ForExplicitHostMode(feature_flags, vulkan_composition_enabled);
+    requirements.reject_software_device = true;
+    // Require Vulkan 1.3 from the host GPU in auto mode because gfxstream clamps the guest's
+    // Vulkan version to the host device's (VkEmulation::applyApiVersionLimits).
+    requirements.min_vulkan_minor = 3U;
+    // Require 2 GB of device-local memory (2000 MiB to leave margin for memory reserved by
+    // the driver) for all AVDs in auto mode, not only XR AVDs.
+    requirements.min_device_local_memory = 2000_MiB;
+    // gfxstream forwards the host device limits to the guest, which needs the Vulkan core
+    // minimums required by the Android Baseline profile. Guest color buffers are display-sized
+    // 2D images rejected by VkDecoderGlobalState above maxImageDimension2D and rendered into by
+    // CompositorVk as framebuffers.
+    requirements.min_image_dimension_2d = 4096U;
+    requirements.min_framebuffer_width = 4096U;
+    requirements.min_framebuffer_height = 4096U;
+    requirements.min_memory_allocation_count = 4096U;
+    return requirements;
 }
 
 HostGpuDriverEvaluation EvaluateHostVulkanDriver(const VulkanGpuDeviceInfo& gpu,
                                                  std::string_view avd_name,
                                                  ::android::base::OsType os_type,
-                                                 const HostVulkanDriverEvalOptions& eval_opts) {
-    constexpr uint32_t kMinNvidiaDriverMajor = 553U;
-    constexpr uint32_t kMinNvidiaDriverMinor = 35U;
-    constexpr uint32_t kMinWinAmdVkMinor = 3U;
-    constexpr uint32_t kMinWinIntelVkMinor = 3U;
-    constexpr uint32_t kMinWinIntelVkPatch = 240U;
-    constexpr std::string_view kLinuxUnsupportedVanGogh = "AMD Custom GPU 0405 (RADV VANGOGH)";
-
+                                                 const HostGpuRequirements& requirements) {
     const auto& props = gpu.properties;
-    const std::string_view raw_name = gpu.DeviceName();
     const GpuVendor vendor = DetectGpuVendor(props);
+    const DecodedVersion drv_ver = DecodeDriverVersion(props.driverVersion, vendor);
+    const DecodedVersion api_ver = DecodeVulkanVersion(props.apiVersion);
 
-    HostGpuDriverEvaluation eval;
-    eval.formatted_device_name = std::string(raw_name);
-    if (props.vendorID == kVendorNvidia &&
-        !absl::StartsWithIgnoreCase(eval.formatted_device_name, "NVIDIA")) {
-        eval.formatted_device_name = absl::StrCat("NVIDIA ", eval.formatted_device_name);
-    } else if (props.vendorID == kVendorIntel &&
-               !absl::StartsWithIgnoreCase(eval.formatted_device_name, "Intel")) {
-        eval.formatted_device_name = absl::StrCat("Intel ", eval.formatted_device_name);
-    } else if (props.vendorID == kVendorAmd &&
-               !absl::StartsWithIgnoreCase(eval.formatted_device_name, "AMD")) {
-        eval.formatted_device_name = absl::StrCat("AMD ", eval.formatted_device_name);
-    }
+    HostGpuDriverEvaluation eval{
+        .vendor = vendor,
+        .formatted_device_name = FormatDeviceName(props),
+        .formatted_driver_version = drv_ver.formatted,
+        .formatted_api_version = api_ver.formatted,
+    };
 
-    eval.is_nvidia = (vendor == GpuVendor::kNvidia);
-    eval.is_intel = (vendor == GpuVendor::kIntel);
-    eval.is_amd = (vendor == GpuVendor::kAmd);
-
-    uint32_t drv_major = VK_API_VERSION_MAJOR(props.driverVersion);
-    uint32_t drv_minor = VK_API_VERSION_MINOR(props.driverVersion);
-    uint32_t drv_patch = VK_API_VERSION_PATCH(props.driverVersion);
-    if (eval.is_nvidia) {
-        drv_major = (props.driverVersion >> 22) & 0x3ffU;
-        drv_minor = (props.driverVersion >> 14) & 0xffU;
-        drv_patch = (props.driverVersion >> 6) & 0xffU;
-    }
-    eval.formatted_driver_version = absl::StrFormat("%u.%u.%u", drv_major, drv_minor, drv_patch);
-
-    const uint32_t api_major = VK_API_VERSION_MAJOR(props.apiVersion);
-    const uint32_t api_minor = VK_API_VERSION_MINOR(props.apiVersion);
-    const uint32_t api_patch = VK_API_VERSION_PATCH(props.apiVersion);
-    eval.formatted_api_version = absl::StrFormat("%u.%u.%u", api_major, api_minor, api_patch);
-
-    if (!eval_opts.guest_angle_enabled) {
-        return eval;
-    }
-
-    if (!gpu.has_external_memory) {
-        eval.status = HostGpuDriverStatus::kMissingExternalMemory;
+    if (requirements.reject_software_device && IsSoftwareVulkanDevice(gpu)) {
+        eval.status = HostGpuDriverStatus::kSoftwareDevice;
+        eval.user_message = absl::StrFormat("Host Vulkan device `%s` is a software rasterizer.",
+                                            eval.formatted_device_name);
         eval.metrics_details = "VulkanFail";
-        eval.user_message = absl::StrFormat(
-                "GPU driver is not supported to run avd: `%s`. Missing Vulkan external memory "
-                "extensions.",
-                avd_name);
         return eval;
     }
 
-    if (eval_opts.vulkan_swapchain_enabled && !gpu.has_swapchain) {
-        eval.status = HostGpuDriverStatus::kMissingSwapchain;
-        eval.metrics_details = "VulkanFail";
-        eval.user_message = absl::StrFormat(
-                "GPU driver is not supported to run avd: `%s`. Missing capabilities to support "
-                "VulkanNativeSwapchain feature.",
-                avd_name);
+    if (requirements.guest_angle_enabled &&
+        !EvaluateGuestAngleCapabilities(gpu, avd_name, requirements, eval)) {
         return eval;
     }
 
-    if (eval_opts.guest_angle_enabled && !gpu.has_sampler_ycbcr_conversion) {
-        eval.status = HostGpuDriverStatus::kMissingYcbcrConversion;
-        eval.metrics_details = "VulkanFail";
-        eval.user_message = absl::StrFormat(
-                "GPU driver is not supported to run avd: `%s`. Missing capabilities to support "
-                "YCbCr content.",
-                avd_name);
+    if (!EvaluateDriverAndApiFloors(avd_name, os_type, requirements, api_ver, drv_ver, eval)) {
         return eval;
     }
 
-    uint32_t min_drv_major = 0;
-    uint32_t min_drv_minor = 0;
-    constexpr uint32_t kMinVkMajor = 1U;
-    uint32_t min_vk_minor = 0;
-    uint32_t min_vk_patch = 0;
-    bool unsupported_driver = false;
-
-    if (eval.is_nvidia) {
-        min_drv_major = kMinNvidiaDriverMajor;
-        min_drv_minor = kMinNvidiaDriverMinor;
-    } else if (os_type == ::android::base::OsType::kWindows) {
-        if (eval.is_amd) {
-            min_vk_minor = kMinWinAmdVkMinor;
-        } else if (eval.is_intel) {
-            min_vk_minor = kMinWinIntelVkMinor;
-            min_vk_patch = kMinWinIntelVkPatch;
-        }
-    } else if (os_type == ::android::base::OsType::kLinux) {
-        if (eval.is_amd && eval.formatted_device_name == kLinuxUnsupportedVanGogh) {
-            unsupported_driver = true;
-        }
-    }
-
-    if (std::tie(api_major, api_minor, api_patch) <
-        std::tie(kMinVkMajor, min_vk_minor, min_vk_patch)) {
-        unsupported_driver = true;
-    }
-    if (std::tie(drv_major, drv_minor) < std::tie(min_drv_major, min_drv_minor)) {
-        unsupported_driver = true;
-    }
-
-    if (unsupported_driver) {
-        eval.status = HostGpuDriverStatus::kUnsupportedDriverOrApi;
+    if (requirements.min_device_local_memory.Bytes() > 0ULL &&
+        StorageCapacity(gpu.device_local_memory_bytes) < requirements.min_device_local_memory) {
+        const uint64_t actual_mib = gpu.DeviceLocalMemoryMiB();
+        const uint64_t min_mib = requirements.min_device_local_memory.Align(1_MiB).MiB();
+        eval.status = HostGpuDriverStatus::kInsufficientMemory;
         eval.metrics_details =
-                absl::StrFormat("GPU:%s, API: %s Driver: %s", eval.formatted_device_name,
-                                eval.formatted_api_version, eval.formatted_driver_version);
+                absl::StrFormat("GPU:%s, deviceMemMiB: %u", eval.formatted_device_name, actual_mib);
         eval.user_message = absl::StrFormat(
-                "GPU driver is not supported to run avd: `%s`. Your `%s` GPU has Vulkan API "
-                "version `%s`, driver version `%s` and is not supported for Vulkan.",
-                avd_name, eval.formatted_device_name, eval.formatted_api_version,
-                eval.formatted_driver_version);
-        if (min_vk_minor != 0) {
-            absl::StrAppendFormat(&eval.user_message,
-                                  " Minimum Vulkan API version required: `%u.%u.%u`.", kMinVkMajor,
-                                  min_vk_minor, min_vk_patch);
-        }
-        if (min_drv_major != 0) {
-            absl::StrAppendFormat(&eval.user_message,
-                                  " Minimum driver version required: `%u.%u.0`.", min_drv_major,
-                                  min_drv_minor);
+                "Host GPU `%s` has %u MiB of device-local memory; at least %u MiB is required.",
+                eval.formatted_device_name, actual_mib, min_mib);
+        return eval;
+    }
+
+    struct LimitCheck {
+        std::string_view name;
+        uint32_t actual;
+        uint32_t min_required;
+    };
+    const std::array<LimitCheck, 4> limit_checks = {{
+        {"maxImageDimension2D", props.limits.maxImageDimension2D,
+         requirements.min_image_dimension_2d},
+        {"maxFramebufferWidth", props.limits.maxFramebufferWidth,
+         requirements.min_framebuffer_width},
+        {"maxFramebufferHeight", props.limits.maxFramebufferHeight,
+         requirements.min_framebuffer_height},
+        {"maxMemoryAllocationCount", props.limits.maxMemoryAllocationCount,
+         requirements.min_memory_allocation_count},
+    }};
+    for (const LimitCheck& check : limit_checks) {
+        if (check.min_required > 0U && check.actual < check.min_required) {
+            eval.status = HostGpuDriverStatus::kInsufficientDeviceLimits;
+            eval.metrics_details = absl::StrFormat("GPU:%s, %s: %u", eval.formatted_device_name,
+                                                   check.name, check.actual);
+            eval.user_message = absl::StrFormat(
+                    "Host GPU `%s` reports %s = %u; at least %u is required.",
+                    eval.formatted_device_name, check.name, check.actual, check.min_required);
+            return eval;
         }
     }
 
@@ -461,12 +566,9 @@ std::optional<VulkanGpuDeviceInfo> SelectVulkanGpuDevice(
     return devices[*index];
 }
 
-GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions& opts,
-                       const ::android::goldfish::FeatureFlags& feature_flags,
-                       std::vector<VulkanGpuDeviceInfo> host_gpus,
-                       std::optional<VulkanGpuDeviceInfo> probed_host_gpu) {
-    const RequestedGpuMode requested_mode =
-            ResolveRequestedGpuMode(CliGpuMode(opts), avd.Hw().hw_gpu_mode, feature_flags);
+GpuSelection SelectGpu(GpuSelectionInputs inputs) {
+    const RequestedGpuMode requested_mode = ResolveRequestedGpuMode(
+            inputs.cli_gpu_mode, inputs.avd.Hw().hw_gpu_mode, inputs.feature_flags);
     std::string chosen_gpu_mode(RequestedGpuModeToString(requested_mode));
 
     // XR AVDs always target hardware rendering; startup compatibility checks
@@ -477,45 +579,34 @@ GpuSelection SelectGpu(const ::android::goldfish::Avd& avd, const AndroidOptions
         use_host_gpu = true;
         break;
     case RequestedGpuMode::kAuto:
-        use_host_gpu = (avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr) ||
-                       !IsHostGpuDenyListed(host_gpus, probed_host_gpu);
+        use_host_gpu = (inputs.avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr) ||
+                       !IsHostGpuDenyListed(inputs.host_gpus, inputs.selected_host_gpu);
         break;
     case RequestedGpuMode::kSoftware:
         use_host_gpu = false;
         break;
     }
-    if (use_host_gpu && !UsesVirtioGpu(avd, feature_flags)) {
+    if (use_host_gpu && !UsesVirtioGpu(inputs.avd, inputs.feature_flags)) {
         // The legacy goldfish_pipe path cannot drive the host GPU yet; every
         // software mode on this emulator resolves to lavapipe (SwiftShader is
         // being removed, b/570473107), so fall back to it instead of silently
         // picking a different renderer than the one that was asked for.
         LOG(WARNING) << "Host GPU rendering is not available below API "
                      << ::android::goldfish::kVirtioReadyApiLevel << " without Minigbm yet (this "
-                     << "AVD is API " << avd.ApiLevel() << "); requested GPU mode '"
+                     << "AVD is API " << inputs.avd.ApiLevel() << "); requested GPU mode '"
                      << chosen_gpu_mode << "' falls back to lavapipe.";
         use_host_gpu = false;
     }
 
-    std::string chosen_emu_renderer;
-    std::string chosen_vulkan_icd;
-    std::optional<VulkanGpuDeviceInfo> selected_gpu;
-    if (use_host_gpu) {
-        chosen_emu_renderer = "host";
-        chosen_vulkan_icd = std::string(GetHostVulkanIcd());
-        selected_gpu = probed_host_gpu;
-    } else {
-        // Use lavapipe for software or invalid modes.
-        chosen_emu_renderer = "lavapipe";
-        chosen_vulkan_icd = "lavapipe";
-    }
-
+    std::optional<VulkanGpuDeviceInfo> active_vulkan_gpu =
+            use_host_gpu ? inputs.selected_host_gpu : std::nullopt;
     return {
         .chosen_gpu_mode = std::move(chosen_gpu_mode),
-        .emu_renderer = std::move(chosen_emu_renderer),
-        .vulkan_icd = std::move(chosen_vulkan_icd),
-        .host_gpus = std::move(host_gpus),
-        .selected_gpu = std::move(selected_gpu),
-        .probed_host_gpu = std::move(probed_host_gpu),
+        .emu_renderer = use_host_gpu ? "host" : "lavapipe",
+        .vulkan_icd = use_host_gpu ? std::string(GetHostVulkanIcd()) : "lavapipe",
+        .host_gpus = std::move(inputs.host_gpus),
+        .selected_host_gpu = std::move(inputs.selected_host_gpu),
+        .active_vulkan_gpu = std::move(active_vulkan_gpu),
     };
 }
 
@@ -524,12 +615,12 @@ namespace {
 // Vendor-specific workarounds for the selected physical host GPU in host rendering mode.
 void ApplyVendorVulkanMemoryWorkarounds(const GpuSelection& selection,
                                         ::android::goldfish::FeatureFlags& feature_flags) {
-    if (selection.emu_renderer != "host" || !selection.selected_gpu.has_value()) {
+    if (!selection.UsesHostGpu() || !selection.selected_host_gpu.has_value()) {
         return;
     }
 
     using S = android_studio::EmulatorFeatureFlagState;
-    const GpuVendor vendor = DetectGpuVendor(selection.selected_gpu->properties);
+    const GpuVendor vendor = DetectGpuVendor(selection.selected_host_gpu->properties);
 
     const auto os_type = System::Get()->GetOsType();
     if (os_type == ::android::base::OsType::kLinux) {
@@ -584,9 +675,9 @@ bool NeedsVulkanAllocateHostMemoryForAlignment(
     if (!UsesVirtioGpu(avd, feature_flags)) {
         return false;
     }
-    const bool is_hardware_gpu =
-            selection.emu_renderer == "host" && selection.selected_gpu.has_value() &&
-            selection.selected_gpu->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
+    const bool is_hardware_gpu = selection.UsesHostGpu() &&
+                                 selection.selected_host_gpu.has_value() &&
+                                 !IsSoftwareVulkanDevice(*selection.selected_host_gpu);
     return !is_hardware_gpu;
 }
 

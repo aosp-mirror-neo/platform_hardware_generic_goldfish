@@ -15,7 +15,6 @@
 #pragma once
 
 #include <functional>
-#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -45,10 +44,9 @@ struct PrelaunchExit {
 
 using PrelaunchResult = std::variant<PrelaunchSession, PrelaunchExit>;
 
-using GpuSelectorFn = std::function<::goldfish::gpu::GpuSelection(
-        const Avd&, const AndroidOptions&, const FeatureFlags&,
-        std::vector<::goldfish::gpu::VulkanGpuDeviceInfo>,
-        std::optional<::goldfish::gpu::VulkanGpuDeviceInfo>)>;
+/// Injectable GPU selection callback used by PreparePrelaunchSession() (defaults to SelectGpu).
+using GpuSelectorFn =
+        std::function<::goldfish::gpu::GpuSelection(::goldfish::gpu::GpuSelectionInputs)>;
 
 struct PrelaunchInputs {
     Avd& avd;

@@ -653,8 +653,8 @@ MainResult RunMain(int argc, char** argv) {
         };
     }
     auto& prelaunch_session = std::get<android::goldfish::PrelaunchSession>(prelaunch);
-    if (prelaunch_session.gpu_selection.emu_renderer != "host") {
-        prelaunch_session.gpu_selection.selected_gpu =
+    if (!prelaunch_session.gpu_selection.UsesHostGpu()) {
+        prelaunch_session.gpu_selection.active_vulkan_gpu =
                 goldfish::gpu::SelectVulkanGpuDevice(goldfish::gpu::ProbeVulkanGpuDevices(
                         vulkan_libdir, prelaunch_session.gpu_selection.vulkan_icd));
     }

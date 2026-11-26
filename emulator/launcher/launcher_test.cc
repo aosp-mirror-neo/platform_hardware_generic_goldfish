@@ -988,7 +988,7 @@ TEST_F(LauncherTest, CompletesCrashAnnotationsForwardsEnvAndAttachesSnapshots) {
     gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
     gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
     std::snprintf(gpu.properties.deviceName, sizeof(gpu.properties.deviceName), "llvmpipe");
-    gpu_selection.selected_gpu = gpu;
+    gpu_selection.active_vulkan_gpu = gpu;
     gpu_selection.host_gpus = {gpu};
 
     // Pre-populate core_version and avd_summary while leaving sibling fields empty to verify

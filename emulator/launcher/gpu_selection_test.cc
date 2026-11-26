@@ -17,10 +17,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -35,7 +33,6 @@
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
-#include "android/cmdline_definitions.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/constants.h"
 #include "android/goldfish/device_type.h"
@@ -44,24 +41,33 @@
 #include "android/goldfish/mock_avd.h"
 #include "android/status/status_matcher_macros.h"
 #include "emulator/launcher/gpu_info.h"
+#include "emulator/launcher/testing/gpu_test_helpers.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "vulkan/vulkan.h"
 
 namespace goldfish::gpu::test {
 
 using ::absl::ScopedMockLog;
+using ::android::base::operator""_GiB;
+using ::android::base::operator""_MiB;
+using ::android::base::StorageCapacity;
 using ::android::goldfish::DeviceType;
 using ::android::goldfish::FeatureFlags;
 using ::android::goldfish::HardwareConfig;
 using ::android::goldfish::kVirtioReadyApiLevel;
 using ::android::goldfish::MockAvd;
 using ::android::goldfish::SystemImagePaths;
+using ::goldfish::gpu::testing::MakeTestVulkanGpu;
+using ::goldfish::gpu::testing::PackNvidiaDriverVersion;
+using ::goldfish::gpu::testing::SetVulkanDeviceName;
 using ::testing::_;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -72,31 +78,31 @@ VulkanGpuDeviceInfo MakeGpuDevice(std::string_view name, uint32_t vendor_id, uin
                                   VkPhysicalDeviceType device_type, uint32_t api_version,
                                   uint32_t driver_version, uint64_t memory_bytes,
                                   bool has_graphics_queue = true) {
-    VulkanGpuDeviceInfo dev{};
-    dev.properties.apiVersion = api_version;
-    dev.properties.driverVersion = driver_version;
-    dev.properties.vendorID = vendor_id;
-    dev.properties.deviceID = device_id;
-    dev.properties.deviceType = device_type;
-    const size_t copy_len = std::min(name.size(), sizeof(dev.properties.deviceName) - 1);
-    std::memcpy(dev.properties.deviceName, name.data(), copy_len);
-    dev.properties.deviceName[copy_len] = '\0';
-    dev.device_local_memory_bytes = memory_bytes;
-    dev.has_graphics_queue_family = has_graphics_queue;
-    return dev;
+    return MakeTestVulkanGpu({
+        .name = name,
+        .vendor_id = vendor_id,
+        .device_id = device_id,
+        .device_type = device_type,
+        .api_version = api_version,
+        .driver_version = driver_version,
+        .vram = StorageCapacity(memory_bytes),
+        .max_memory_allocation_count = 4096U,
+        .has_graphics_queue = has_graphics_queue,
+        .has_external_memory = false,
+        .has_swapchain = false,
+        .has_sampler_ycbcr_conversion = false,
+    });
 }
 
-VulkanGpuDeviceInfo MakeCapableNvidiaDevice(uint32_t driver_major = 553U,
-                                            uint32_t driver_minor = 35U) {
-    const uint32_t packed_nvidia_driver =
-            ((driver_major & 0x3ffU) << 22) | ((driver_minor & 0xffU) << 14);
-    VulkanGpuDeviceInfo dev = MakeGpuDevice(
-            "NVIDIA GeForce RTX 4080", 0x10deU, 0x2704U, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-            VK_MAKE_API_VERSION(0, 1, 3, 250), packed_nvidia_driver, 17179869184ULL, true);
-    dev.has_external_memory = true;
-    dev.has_swapchain = true;
-    dev.has_sampler_ycbcr_conversion = true;
-    return dev;
+VulkanGpuDeviceInfo MakeCapableNvidiaDevice(uint32_t driver_major, uint32_t driver_minor) {
+    return MakeTestVulkanGpu({
+        .driver_version = PackNvidiaDriverVersion(driver_major, driver_minor),
+        .max_memory_allocation_count = 4096U,
+    });
+}
+
+VulkanGpuDeviceInfo MakeCapableNvidiaDevice() {
+    return MakeCapableNvidiaDevice(553U, 35U);
 }
 
 }  // namespace
@@ -111,6 +117,25 @@ class GpuSelectionTest : public ::testing::Test {
         EXPECT_CALL(avd_, GetSystemImagePaths()).WillRepeatedly(ReturnRef(system_image_paths_));
     }
 
+    GpuSelection SelectGpuForDevices(std::string_view cli_gpu_mode,
+                                     std::vector<VulkanGpuDeviceInfo> host_gpus) {
+        return SelectGpuForDevices(cli_gpu_mode, std::move(host_gpus), DefaultIsAppleSilicon());
+    }
+
+    GpuSelection SelectGpuForDevices(std::string_view cli_gpu_mode,
+                                     std::vector<VulkanGpuDeviceInfo> host_gpus,
+                                     bool is_apple_silicon) {
+        std::optional<VulkanGpuDeviceInfo> selected = SelectVulkanGpuDevice(host_gpus);
+        return SelectGpu({
+            .avd = avd_,
+            .feature_flags = feature_flags_,
+            .cli_gpu_mode = cli_gpu_mode,
+            .host_gpus = std::move(host_gpus),
+            .selected_host_gpu = std::move(selected),
+            .is_apple_silicon = is_apple_silicon,
+        });
+    }
+
     ::android::base::TestSystem sys_{""};
     NiceMock<MockAvd> avd_;
     SystemImagePaths system_image_paths_;
@@ -123,12 +148,15 @@ class GpuSelectionTest : public ::testing::Test {
 #if defined(__APPLE__)
 TEST_F(GpuSelectionTest, MacOsMoltenVkSelection) {
     sys_.EnvSet("ANDROID_EMU_VK_SELECT_ICD", "moltenvk");
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
 
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
+    const GpuSelection selection = SelectGpu({
+        .avd = avd_,
+        .feature_flags = feature_flags_,
+        .cli_gpu_mode = "host",
+    });
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
+    EXPECT_TRUE(selection.UsesHostGpu());
     EXPECT_EQ(selection.vulkan_icd, "moltenvk");
 }
 #endif
@@ -161,14 +189,11 @@ TEST_F(GpuSelectionTest, SelectsBestGpuInHostMode) {
                       17179869184ULL),
     };
 
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
-    const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-    const GpuSelection selection =
-            SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus), probed_gpu);
+    const GpuSelection selection = SelectGpuForDevices("host", std::move(host_gpus));
 
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
+    EXPECT_TRUE(selection.UsesHostGpu());
 #if defined(__APPLE__)
     EXPECT_EQ(selection.vulkan_icd, "kosmickrisp");
 #else
@@ -181,9 +206,11 @@ TEST_F(GpuSelectionTest, SelectsBestGpuInHostMode) {
     EXPECT_EQ(selection.host_gpus[1].DeviceName(), "NVIDIA GeForce RTX 4080");
     EXPECT_EQ(selection.host_gpus[1].device_local_memory_bytes, 17179869184ULL);
 
-    ASSERT_TRUE(selection.selected_gpu.has_value());
-    EXPECT_EQ(selection.selected_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
-    EXPECT_EQ(selection.selected_gpu->device_local_memory_bytes, 17179869184ULL);
+    ASSERT_TRUE(selection.selected_host_gpu.has_value());
+    EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_EQ(selection.selected_host_gpu->device_local_memory_bytes, 17179869184ULL);
+    ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
 }
 
 TEST_F(GpuSelectionTest, SelectGpuRespectsEnvVarOverrideByIndexAndName) {
@@ -196,23 +223,24 @@ TEST_F(GpuSelectionTest, SelectGpuRespectsEnvVarOverrideByIndexAndName) {
                       17179869184ULL),
     };
 
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
-
     sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "0");
     {
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, feature_flags_, host_gpus, SelectVulkanGpuDevice(host_gpus));
-        ASSERT_TRUE(selection.selected_gpu.has_value());
-        EXPECT_EQ(selection.selected_gpu->DeviceName(), "Intel(R) UHD Graphics");
+        const GpuSelection selection = SelectGpuForDevices("host", host_gpus);
+        EXPECT_TRUE(selection.UsesHostGpu());
+        ASSERT_TRUE(selection.selected_host_gpu.has_value());
+        EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "Intel(R) UHD Graphics");
+        ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+        EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), "Intel(R) UHD Graphics");
     }
 
     sys_.EnvSet("ANDROID_EMU_VK_SELECT_GPU", "uhd graphics");
     {
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, feature_flags_, host_gpus, SelectVulkanGpuDevice(host_gpus));
-        ASSERT_TRUE(selection.selected_gpu.has_value());
-        EXPECT_EQ(selection.selected_gpu->DeviceName(), "Intel(R) UHD Graphics");
+        const GpuSelection selection = SelectGpuForDevices("host", host_gpus);
+        EXPECT_TRUE(selection.UsesHostGpu());
+        ASSERT_TRUE(selection.selected_host_gpu.has_value());
+        EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "Intel(R) UHD Graphics");
+        ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+        EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), "Intel(R) UHD Graphics");
     }
 }
 
@@ -223,20 +251,18 @@ TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInDefaultSoftwareM
                       17179869184ULL),
     };
 
-    AndroidOptions opts{};
-    const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-    const GpuSelection selection =
-            SelectGpu(avd_, opts, feature_flags_, std::move(host_gpus), probed_gpu);
+    const GpuSelection selection = SelectGpuForDevices("", std::move(host_gpus));
 
     EXPECT_EQ(selection.chosen_gpu_mode, "auto");
     EXPECT_EQ(selection.emu_renderer, "lavapipe");
     EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+    EXPECT_FALSE(selection.UsesHostGpu());
 
     ASSERT_EQ(selection.host_gpus.size(), 1U);
     EXPECT_EQ(selection.host_gpus[0].DeviceName(), "NVIDIA GeForce RTX 4080");
-    ASSERT_TRUE(selection.probed_host_gpu.has_value());
-    EXPECT_EQ(selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
-    EXPECT_FALSE(selection.selected_gpu.has_value());
+    ASSERT_TRUE(selection.selected_host_gpu.has_value());
+    EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
 }
 
 TEST_F(GpuSelectionTest, ParseGpuModeRecognizesAllSupportedModesAndAliases) {
@@ -514,75 +540,96 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
     {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
-        AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+        });
         EXPECT_EQ(selection.chosen_gpu_mode, "host");
         EXPECT_EQ(selection.emu_renderer, "host");
+        EXPECT_TRUE(selection.UsesHostGpu());
     }
 
     // Explicit -gpu host overrides ForceGpuSoftware feature flag.
     {
-        char gpu_mode[] = "host";
-        AndroidOptions opts{.gpu = gpu_mode};
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_SOFTWARE, true);
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = "host",
+        });
         EXPECT_EQ(selection.chosen_gpu_mode, "host");
         EXPECT_EQ(selection.emu_renderer, "host");
+        EXPECT_TRUE(selection.UsesHostGpu());
     }
 
     // ForceGpuSoftware overrides AVD hw.gpu.mode=host when no CLI -gpu is given.
     {
         hw_.hw_gpu_mode = "host";
-        AndroidOptions opts{};
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_SOFTWARE, true);
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+        });
         EXPECT_EQ(selection.chosen_gpu_mode, "software");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
-        EXPECT_FALSE(selection.selected_gpu.has_value());
+        EXPECT_FALSE(selection.UsesHostGpu());
+        EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
         hw_.hw_gpu_mode.clear();
     }
 
     // -gpu software/lavapipe/swiftshader/swangle override ForceGpuHost and select lavapipe.
     for (std::string_view mode : {"software", "lavapipe", "swiftshader", "swangle"}) {
         SCOPED_TRACE(mode);
-        std::string mode_storage(mode);
-        AndroidOptions opts{.gpu = mode_storage.data()};
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
 
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = mode,
+        });
         EXPECT_EQ(selection.chosen_gpu_mode, "software");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
-        EXPECT_FALSE(selection.selected_gpu.has_value());
+        EXPECT_FALSE(selection.UsesHostGpu());
+        EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
     }
 
     // -gpu auto overrides hw.gpu.mode=host when no ForceGpu* flag is set, but still honors
     // explicit ForceGpuHost/ForceGpuSoftware overrides.
     {
         hw_.hw_gpu_mode = "host";
-        char gpu_mode[] = "auto";
-        AndroidOptions opts{.gpu = gpu_mode};
 
-        const GpuSelection auto_selection = SelectGpu(avd_, opts, FeatureFlags{}, {}, std::nullopt);
+        const FeatureFlags clean_flags;
+        const GpuSelection auto_selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = clean_flags,
+            .cli_gpu_mode = "auto",
+        });
         EXPECT_EQ(auto_selection.chosen_gpu_mode, "auto");
         EXPECT_EQ(auto_selection.emu_renderer, "lavapipe");
         EXPECT_EQ(auto_selection.vulkan_icd, "lavapipe");
 
         FeatureFlags forced_host_flags;
         forced_host_flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
-        const GpuSelection forced_host_selection =
-                SelectGpu(avd_, opts, forced_host_flags, {}, std::nullopt);
+        const GpuSelection forced_host_selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = forced_host_flags,
+            .cli_gpu_mode = "auto",
+        });
         EXPECT_EQ(forced_host_selection.chosen_gpu_mode, "host");
         EXPECT_EQ(forced_host_selection.emu_renderer, "host");
 
         FeatureFlags forced_sw_flags;
         forced_sw_flags.SetEnabledOverride(S::FORCE_GPU_SOFTWARE, true);
-        const GpuSelection forced_sw_selection =
-                SelectGpu(avd_, opts, forced_sw_flags, {}, std::nullopt);
+        const GpuSelection forced_sw_selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = forced_sw_flags,
+            .cli_gpu_mode = "auto",
+        });
         EXPECT_EQ(forced_sw_selection.chosen_gpu_mode, "software");
         EXPECT_EQ(forced_sw_selection.emu_renderer, "lavapipe");
         hw_.hw_gpu_mode.clear();
@@ -602,21 +649,23 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
 TEST_F(GpuSelectionTest, Api36HostGpuModeFallsBackToLavapipeWithWarning) {
     EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(36));
 
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
-
     ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
                          AllOf(HasSubstr("Host GPU rendering is not available below API 37"),
                                HasSubstr("'host'"), HasSubstr("lavapipe"))));
     log.StartCapturingLogs();
-    const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
+    const GpuSelection selection = SelectGpu({
+        .avd = avd_,
+        .feature_flags = feature_flags_,
+        .cli_gpu_mode = "host",
+    });
     log.StopCapturingLogs();
 
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "lavapipe");
     EXPECT_EQ(selection.vulkan_icd, "lavapipe");
-    EXPECT_FALSE(selection.selected_gpu.has_value());
+    EXPECT_FALSE(selection.UsesHostGpu());
+    EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
 }
 
 TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
@@ -626,8 +675,10 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
     // hw.gpu.mode=host from the AVD config.
     {
         hw_.hw_gpu_mode = "host";
-        AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = feature_flags_,
+        });
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         hw_.hw_gpu_mode.clear();
@@ -637,8 +688,10 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
     {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
-        AndroidOptions opts{};
-        const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+        });
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
@@ -646,9 +699,7 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
     // Default (auto) mode without any -gpu option or flag, even with a capable host GPU.
     {
         sys_.SetOsType(::android::base::OsType::kLinux);
-        AndroidOptions opts{};
-        const VulkanGpuDeviceInfo nvidia = MakeCapableNvidiaDevice();
-        const GpuSelection selection = SelectGpu(avd_, opts, feature_flags_, {nvidia}, nvidia);
+        const GpuSelection selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice()});
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     }
@@ -661,11 +712,14 @@ TEST_F(GpuSelectionTest, Api36WithMinigbmFeatureAllowsHostGpu) {
     FeatureFlags flags;
     flags.SetEnabledOverride(S::MINIGBM, true);
 
-    char gpu_mode[] = "host";
-    AndroidOptions opts{.gpu = gpu_mode};
-    const GpuSelection selection = SelectGpu(avd_, opts, flags, {}, std::nullopt);
+    const GpuSelection selection = SelectGpu({
+        .avd = avd_,
+        .feature_flags = flags,
+        .cli_gpu_mode = "host",
+    });
     EXPECT_EQ(selection.chosen_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
+    EXPECT_TRUE(selection.UsesHostGpu());
     EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
 }
 
@@ -682,17 +736,20 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
                           17179869184ULL),
         };
 
-        char gpu_mode[] = "host";
-        AndroidOptions opts{.gpu = gpu_mode};
         FeatureFlags flags;
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
 
-        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-        ASSERT_TRUE(probed_gpu.has_value());
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
+        const std::optional<VulkanGpuDeviceInfo> selected_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(selected_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*selected_gpu));
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = "host",
+            .host_gpus = std::move(host_gpus),
+            .selected_host_gpu = selected_gpu,
+        });
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
@@ -708,16 +765,19 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
                           1, 4294967296ULL),
         };
 
-        char gpu_mode[] = "host";
-        AndroidOptions opts{.gpu = gpu_mode};
         FeatureFlags flags;
         flags.SetEnabledOverride(S::VULKAN_ALLOCATE_HOST_MEMORY, false);
 
-        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-        ASSERT_TRUE(probed_gpu.has_value());
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
+        const std::optional<VulkanGpuDeviceInfo> selected_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(selected_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*selected_gpu));
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = "host",
+            .host_gpus = std::move(host_gpus),
+            .selected_host_gpu = selected_gpu,
+        });
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_DEVICE_MEMORY_ONLY));
@@ -739,13 +799,16 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
             ::android::SetCurrentCpuAcceleratorForTesting(::android::CPU_ACCELERATOR_AEHD,
                                                           ::android::ANDROID_CPU_ACCELERATION_READY,
                                                           "AEHD");
-            char gpu_mode[] = "host";
-            AndroidOptions opts{.gpu = gpu_mode};
             FeatureFlags flags;
 
             flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(host_gpus[0]));
-            const GpuSelection selection =
-                    SelectGpu(avd_, opts, flags, host_gpus, SelectVulkanGpuDevice(host_gpus));
+            const GpuSelection selection = SelectGpu({
+                .avd = avd_,
+                .feature_flags = flags,
+                .cli_gpu_mode = "host",
+                .host_gpus = host_gpus,
+                .selected_host_gpu = SelectVulkanGpuDevice(host_gpus),
+            });
             ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_TRUE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -756,13 +819,16 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
             ::android::SetCurrentCpuAcceleratorForTesting(::android::CPU_ACCELERATOR_WHPX,
                                                           ::android::ANDROID_CPU_ACCELERATION_READY,
                                                           "WHPX");
-            char gpu_mode[] = "host";
-            AndroidOptions opts{.gpu = gpu_mode};
             FeatureFlags flags;
 
             flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(host_gpus[0]));
-            const GpuSelection selection =
-                    SelectGpu(avd_, opts, flags, host_gpus, SelectVulkanGpuDevice(host_gpus));
+            const GpuSelection selection = SelectGpu({
+                .avd = avd_,
+                .feature_flags = flags,
+                .cli_gpu_mode = "host",
+                .host_gpus = host_gpus,
+                .selected_host_gpu = SelectVulkanGpuDevice(host_gpus),
+            });
             ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
             EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -795,11 +861,15 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         hw_.hw_gpu_mode = "host";
         EXPECT_FALSE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
 
-        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-        ASSERT_TRUE(probed_gpu.has_value());
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
-        const GpuSelection selection =
-                SelectGpu(avd_, AndroidOptions{}, flags, host_gpus, probed_gpu);
+        const std::optional<VulkanGpuDeviceInfo> selected_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(selected_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*selected_gpu));
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .host_gpus = host_gpus,
+            .selected_host_gpu = selected_gpu,
+        });
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
@@ -809,10 +879,14 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
 
         // Explicit `-gpu host` overrides the server GPU ForceGpuSoftware pattern.
-        char host_mode[] = "host";
-        AndroidOptions host_opts{.gpu = host_mode};
-        ApplyCliGpuModeOverrides(host_opts.gpu, flags);
-        const GpuSelection forced_host = SelectGpu(avd_, host_opts, flags, host_gpus, probed_gpu);
+        ApplyCliGpuModeOverrides("host", flags);
+        const GpuSelection forced_host = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = "host",
+            .host_gpus = host_gpus,
+            .selected_host_gpu = selected_gpu,
+        });
         EXPECT_FALSE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_HOST));
         EXPECT_EQ(forced_host.emu_renderer, "host");
@@ -829,15 +903,18 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
                           17179869184ULL),
         };
 
-        char gpu_mode[] = "host";
-        AndroidOptions opts{.gpu = gpu_mode};
         FeatureFlags flags;
 
-        const std::optional<VulkanGpuDeviceInfo> probed_gpu = SelectVulkanGpuDevice(host_gpus);
-        ASSERT_TRUE(probed_gpu.has_value());
-        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*probed_gpu));
-        const GpuSelection selection =
-                SelectGpu(avd_, opts, flags, std::move(host_gpus), probed_gpu);
+        const std::optional<VulkanGpuDeviceInfo> selected_gpu = SelectVulkanGpuDevice(host_gpus);
+        ASSERT_TRUE(selected_gpu.has_value());
+        flags.ApplyGpuFeaturePatterns(ToHostGpuInfo(*selected_gpu));
+        const GpuSelection selection = SelectGpu({
+            .avd = avd_,
+            .feature_flags = flags,
+            .cli_gpu_mode = "host",
+            .host_gpus = std::move(host_gpus),
+            .selected_host_gpu = selected_gpu,
+        });
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_EQ(selection.emu_renderer, "host");
@@ -857,12 +934,14 @@ TEST_F(GpuSelectionTest, VulkanAllocateHostMemoryForAlignmentOnWindowsVirtioGpu)
     const VulkanGpuDeviceInfo intel = make_gpu(0x8086, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     const VulkanGpuDeviceInfo unknown = make_gpu(0x1234, VK_PHYSICAL_DEVICE_TYPE_OTHER);
     const VulkanGpuDeviceInfo cpu = make_gpu(0x10005, VK_PHYSICAL_DEVICE_TYPE_CPU);
+    VulkanGpuDeviceInfo mesa_llvmpipe = make_gpu(0x10005, VK_PHYSICAL_DEVICE_TYPE_OTHER);
+    SetVulkanDeviceName(mesa_llvmpipe, "Mesa llvmpipe");
 
     struct Case {
         std::string_view name;
         OsType os = OsType::kWindows;
         std::string_view renderer = "host";
-        std::optional<VulkanGpuDeviceInfo> selected_gpu;
+        std::optional<VulkanGpuDeviceInfo> selected_host_gpu;
         int api_level = kVirtioReadyApiLevel;
         bool minigbm = false;
         bool expected;
@@ -871,14 +950,21 @@ TEST_F(GpuSelectionTest, VulkanAllocateHostMemoryForAlignmentOnWindowsVirtioGpu)
         {.name = "windows lavapipe", .renderer = "lavapipe", .expected = true},
         {.name = "windows lavapipe with probed cpu device",
          .renderer = "lavapipe",
-         .selected_gpu = cpu,
+         .selected_host_gpu = cpu,
+         .expected = true},
+        {.name = "windows lavapipe fallback with probed hardware gpu",
+         .renderer = "lavapipe",
+         .selected_host_gpu = nvidia,
          .expected = true},
         {.name = "windows host without selected gpu", .expected = true},
-        {.name = "windows host cpu device", .selected_gpu = cpu, .expected = true},
-        {.name = "windows host amd", .selected_gpu = amd, .expected = false},
-        {.name = "windows host nvidia", .selected_gpu = nvidia, .expected = false},
-        {.name = "windows host intel", .selected_gpu = intel, .expected = false},
-        {.name = "windows host unknown vendor", .selected_gpu = unknown, .expected = false},
+        {.name = "windows host cpu device", .selected_host_gpu = cpu, .expected = true},
+        {.name = "windows host mesa llvmpipe",
+         .selected_host_gpu = mesa_llvmpipe,
+         .expected = true},
+        {.name = "windows host amd", .selected_host_gpu = amd, .expected = false},
+        {.name = "windows host nvidia", .selected_host_gpu = nvidia, .expected = false},
+        {.name = "windows host intel", .selected_host_gpu = intel, .expected = false},
+        {.name = "windows host unknown vendor", .selected_host_gpu = unknown, .expected = false},
         {.name = "windows lavapipe legacy goldfish_pipe",
          .renderer = "lavapipe",
          .api_level = kVirtioReadyApiLevel - 1,
@@ -905,7 +991,7 @@ TEST_F(GpuSelectionTest, VulkanAllocateHostMemoryForAlignmentOnWindowsVirtioGpu)
         sys_.SetOsType(c.os);
         const GpuSelection selection = {
             .emu_renderer = std::string(c.renderer),
-            .selected_gpu = c.selected_gpu,
+            .selected_host_gpu = c.selected_host_gpu,
         };
         EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(c.api_level));
         FeatureFlags flags;
@@ -937,116 +1023,133 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
     sys_.SetOsType(::android::base::OsType::kLinux);
     hw_.hw_gpu_mode = "auto";
 
-    AndroidOptions opts{};
     EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
-    const VulkanGpuDeviceInfo phone_gpu = MakeCapableNvidiaDevice(553U, 35U);
     const GpuSelection phone_selection =
-            SelectGpu(avd_, opts, feature_flags_, {phone_gpu}, phone_gpu);
+            SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 35U)});
     EXPECT_EQ(phone_selection.emu_renderer, "lavapipe");
     EXPECT_EQ(phone_selection.vulkan_icd, "lavapipe");
-    ASSERT_TRUE(phone_selection.probed_host_gpu.has_value());
-    EXPECT_EQ(phone_selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
-    EXPECT_FALSE(phone_selection.selected_gpu.has_value());
+    EXPECT_FALSE(phone_selection.UsesHostGpu());
+    ASSERT_TRUE(phone_selection.selected_host_gpu.has_value());
+    EXPECT_EQ(phone_selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_FALSE(phone_selection.active_vulkan_gpu.has_value());
 
     EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kXr));
-    const VulkanGpuDeviceInfo xr_gpu = MakeCapableNvidiaDevice(553U, 34U);
-    const GpuSelection xr_selection = SelectGpu(avd_, opts, feature_flags_, {xr_gpu}, xr_gpu);
+    const GpuSelection xr_selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 34U)});
     EXPECT_EQ(xr_selection.emu_renderer, "host");
-    ASSERT_TRUE(xr_selection.probed_host_gpu.has_value());
-    EXPECT_EQ(xr_selection.probed_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
-    ASSERT_TRUE(xr_selection.selected_gpu.has_value());
-    EXPECT_EQ(xr_selection.selected_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_TRUE(xr_selection.UsesHostGpu());
+    ASSERT_TRUE(xr_selection.selected_host_gpu.has_value());
+    EXPECT_EQ(xr_selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    ASSERT_TRUE(xr_selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(xr_selection.active_vulkan_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
 }
 
 TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDriverFloors) {
-    AndroidOptions default_opts{};
-    const HostVulkanDriverEvalOptions eval_opts =
-            MakeHostVulkanDriverEvalOptions(default_opts, feature_flags_);
-    EXPECT_TRUE(eval_opts.guest_angle_enabled);
-    EXPECT_TRUE(eval_opts.vulkan_swapchain_enabled);
+    const HostGpuRequirements explicit_reqs =
+            HostGpuRequirements::ForExplicitHostMode(feature_flags_,
+                                                     /*vulkan_composition_enabled=*/true);
+    EXPECT_TRUE(explicit_reqs.guest_angle_enabled);
+    EXPECT_TRUE(explicit_reqs.vulkan_swapchain_enabled);
+    EXPECT_FALSE(explicit_reqs.reject_software_device);
+    EXPECT_EQ(explicit_reqs.min_vulkan_minor, 0U);
+    EXPECT_EQ(explicit_reqs.min_device_local_memory.Bytes(), 0ULL);
 
     // Capable NVIDIA >= 553.35 passes; 553.34 fails with formatted driver version floor.
-    EXPECT_EQ(EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 35U), "Pixel_9",
-                                       ::android::base::OsType::kLinux, eval_opts)
-                      .status,
-              HostGpuDriverStatus::kSupported);
+    const HostGpuDriverEvaluation ok_nvidia =
+            EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 35U), "Pixel_9",
+                                     ::android::base::OsType::kLinux, explicit_reqs);
+    EXPECT_EQ(ok_nvidia.status, HostGpuDriverStatus::kSupported);
+    EXPECT_EQ(ok_nvidia.vendor, GpuVendor::kNvidia);
+
     const HostGpuDriverEvaluation old_nvidia =
             EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 34U), "Pixel_9",
-                                     ::android::base::OsType::kLinux, eval_opts);
+                                     ::android::base::OsType::kLinux, explicit_reqs);
     EXPECT_EQ(old_nvidia.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
     EXPECT_THAT(old_nvidia.user_message, HasSubstr("Minimum driver version required: `553.35.0`"));
 
     // Windows AMD requires Vulkan >= 1.3.0; Windows Intel requires Vulkan >= 1.3.240.
-    VulkanGpuDeviceInfo win_amd =
-            MakeGpuDevice("AMD Radeon RX 6800", 0x1002U, 0x73bfU,
-                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 2, 290),
-                          VK_MAKE_API_VERSION(0, 24, 1, 0), 17179869184ULL, true);
-    win_amd.has_external_memory = true;
-    win_amd.has_swapchain = true;
-    win_amd.has_sampler_ycbcr_conversion = true;
+    VulkanGpuDeviceInfo win_amd = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_id = 0x73bfU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 290),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 1, 0),
+    });
     EXPECT_EQ(EvaluateHostVulkanDriver(win_amd, "Pixel_9", ::android::base::OsType::kWindows,
-                                       eval_opts)
+                                       explicit_reqs)
                       .status,
               HostGpuDriverStatus::kUnsupportedDriverOrApi);
     win_amd.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
-    EXPECT_EQ(EvaluateHostVulkanDriver(win_amd, "Pixel_9", ::android::base::OsType::kWindows,
-                                       eval_opts)
-                      .status,
-              HostGpuDriverStatus::kSupported);
+    const HostGpuDriverEvaluation ok_amd = EvaluateHostVulkanDriver(
+            win_amd, "Pixel_9", ::android::base::OsType::kWindows, explicit_reqs);
+    EXPECT_EQ(ok_amd.status, HostGpuDriverStatus::kSupported);
+    EXPECT_EQ(ok_amd.vendor, GpuVendor::kAmd);
 
-    VulkanGpuDeviceInfo win_intel =
-            MakeGpuDevice("Intel(R) Arc(TM) A770", 0x8086U, 0x56a0U,
-                          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 3, 239),
-                          VK_MAKE_API_VERSION(0, 31, 0, 101), 17179869184ULL, true);
-    win_intel.has_external_memory = true;
-    win_intel.has_swapchain = true;
-    win_intel.has_sampler_ycbcr_conversion = true;
+    VulkanGpuDeviceInfo win_intel = MakeTestVulkanGpu({
+        .name = "Intel(R) Arc(TM) A770",
+        .vendor_id = 0x8086U,
+        .device_id = 0x56a0U,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 239),
+        .driver_version = VK_MAKE_API_VERSION(0, 31, 0, 101),
+    });
     EXPECT_EQ(EvaluateHostVulkanDriver(win_intel, "Pixel_9", ::android::base::OsType::kWindows,
-                                       eval_opts)
+                                       explicit_reqs)
                       .status,
               HostGpuDriverStatus::kUnsupportedDriverOrApi);
     win_intel.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 240);
+    const HostGpuDriverEvaluation ok_intel = EvaluateHostVulkanDriver(
+            win_intel, "Pixel_9", ::android::base::OsType::kWindows, explicit_reqs);
+    EXPECT_EQ(ok_intel.status, HostGpuDriverStatus::kSupported);
+    EXPECT_EQ(ok_intel.vendor, GpuVendor::kIntel);
+
+    // Higher min_vulkan_minor (e.g. 1.4.0) does not inherit Windows Intel's 1.3.240 patch floor.
+    HostGpuRequirements vk14_reqs = explicit_reqs;
+    vk14_reqs.min_vulkan_minor = 4U;
+    win_intel.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 4, 0);
     EXPECT_EQ(EvaluateHostVulkanDriver(win_intel, "Pixel_9", ::android::base::OsType::kWindows,
-                                       eval_opts)
+                                       vk14_reqs)
                       .status,
               HostGpuDriverStatus::kSupported);
 
-    // Linux AMD RADV VANGOGH is explicitly rejected.
-    VulkanGpuDeviceInfo linux_vangogh =
-            MakeGpuDevice("AMD Custom GPU 0405 (RADV VANGOGH)", 0x1002U, 0x0405U,
-                          VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                          VK_MAKE_API_VERSION(0, 24, 1, 0), 17179869184ULL, true);
-    linux_vangogh.has_external_memory = true;
-    linux_vangogh.has_swapchain = true;
-    linux_vangogh.has_sampler_ycbcr_conversion = true;
-    EXPECT_EQ(EvaluateHostVulkanDriver(linux_vangogh, "Pixel_9", ::android::base::OsType::kLinux,
-                                       eval_opts)
-                      .status,
-              HostGpuDriverStatus::kUnsupportedDriverOrApi);
+    // Linux AMD RADV VANGOGH is explicitly rejected without falsely blaming API or driver floors.
+    const VulkanGpuDeviceInfo linux_vangogh = MakeTestVulkanGpu({
+        .name = "AMD Custom GPU 0405 (RADV VANGOGH)",
+        .vendor_id = 0x1002U,
+        .device_id = 0x0405U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 250),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 1, 0),
+    });
+    const HostGpuDriverEvaluation vangogh_auto_eval = EvaluateHostVulkanDriver(
+            linux_vangogh, "Pixel_9", ::android::base::OsType::kLinux,
+            HostGpuRequirements::ForAutoMode(feature_flags_, /*vulkan_composition_enabled=*/true));
+    EXPECT_EQ(vangogh_auto_eval.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
+    EXPECT_THAT(vangogh_auto_eval.user_message,
+                Not(HasSubstr("Minimum Vulkan API version required")));
+    EXPECT_THAT(vangogh_auto_eval.user_message, Not(HasSubstr("Minimum driver version required")));
 
     // Missing extensions / features and -no-vulkan-composition / -feature -GuestAngle overrides.
     VulkanGpuDeviceInfo missing_caps = MakeCapableNvidiaDevice(553U, 35U);
     missing_caps.has_sampler_ycbcr_conversion = false;
     EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                                       eval_opts)
+                                       explicit_reqs)
                       .status,
               HostGpuDriverStatus::kMissingYcbcrConversion);
 
     missing_caps.has_swapchain = false;
     EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                                       eval_opts)
+                                       explicit_reqs)
                       .status,
               HostGpuDriverStatus::kMissingSwapchain);
-    AndroidOptions no_vk_comp_opts{.no_vulkan_composition = true};
-    EXPECT_EQ(EvaluateHostVulkanDriver(
-                      missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                      MakeHostVulkanDriverEvalOptions(no_vk_comp_opts, feature_flags_))
-                      .status,
-              HostGpuDriverStatus::kMissingYcbcrConversion);
+    EXPECT_EQ(
+            EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
+                                     HostGpuRequirements::ForExplicitHostMode(
+                                             feature_flags_, /*vulkan_composition_enabled=*/false))
+                    .status,
+            HostGpuDriverStatus::kMissingYcbcrConversion);
 
     missing_caps.has_external_memory = false;
     EXPECT_EQ(EvaluateHostVulkanDriver(missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                                       eval_opts)
+                                       explicit_reqs)
                       .status,
               HostGpuDriverStatus::kMissingExternalMemory);
 
@@ -1055,9 +1158,178 @@ TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDr
                                             false);
     EXPECT_EQ(EvaluateHostVulkanDriver(
                       missing_caps, "Pixel_9", ::android::base::OsType::kLinux,
-                      MakeHostVulkanDriverEvalOptions(default_opts, no_guest_angle_flags))
+                      HostGpuRequirements::ForExplicitHostMode(no_guest_angle_flags,
+                                                               /*vulkan_composition_enabled=*/true))
                       .status,
               HostGpuDriverStatus::kSupported);
+}
+
+TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesAutoModeRequirements) {
+    const HostGpuRequirements auto_reqs =
+            HostGpuRequirements::ForAutoMode(feature_flags_, /*vulkan_composition_enabled=*/true);
+    const HostGpuRequirements explicit_reqs = HostGpuRequirements::ForExplicitHostMode(
+            feature_flags_, /*vulkan_composition_enabled=*/true);
+
+    // 1. Software rasterizers (CPU deviceType or llvmpipe name) are rejected in auto mode but
+    // allowed in explicit host mode.
+    {
+        const VulkanGpuDeviceInfo host_llvmpipe = MakeTestVulkanGpu({
+            .name = "llvmpipe (LLVM 21.1.8, 256 bits)",
+            .vendor_id = 0x10005U,
+            .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        });
+        const HostGpuDriverEvaluation auto_eval = EvaluateHostVulkanDriver(
+                host_llvmpipe, "Pixel_9", ::android::base::OsType::kLinux, auto_reqs);
+        EXPECT_EQ(auto_eval.status, HostGpuDriverStatus::kSoftwareDevice);
+        EXPECT_THAT(auto_eval.user_message, HasSubstr("software rasterizer."));
+        EXPECT_EQ(EvaluateHostVulkanDriver(host_llvmpipe, "Pixel_9",
+                                           ::android::base::OsType::kLinux, explicit_reqs)
+                          .status,
+                  HostGpuDriverStatus::kSupported);
+
+        VulkanGpuDeviceInfo mesa_llvmpipe = host_llvmpipe;
+        mesa_llvmpipe.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+        SetVulkanDeviceName(mesa_llvmpipe, "Mesa llvmpipe");
+        EXPECT_EQ(EvaluateHostVulkanDriver(mesa_llvmpipe, "Pixel_9",
+                                           ::android::base::OsType::kLinux, auto_reqs)
+                          .status,
+                  HostGpuDriverStatus::kSoftwareDevice);
+
+        VulkanGpuDeviceInfo host_swiftshader = host_llvmpipe;
+        SetVulkanDeviceName(host_swiftshader, "SwiftShader Device (Subzero)");
+        EXPECT_EQ(EvaluateHostVulkanDriver(host_swiftshader, "Pixel_9",
+                                           ::android::base::OsType::kLinux, auto_reqs)
+                          .status,
+                  HostGpuDriverStatus::kSoftwareDevice);
+    }
+
+    // 2. Auto mode enforces Vulkan 1.3.0 across all OSes/vendors, reporting only the failing
+    // floor(s) — or both when both API and driver versions fail simultaneously.
+    {
+        const VulkanGpuDeviceInfo linux_amd_vk12 = MakeTestVulkanGpu({
+            .name = "AMD Radeon RX 6800",
+            .vendor_id = 0x1002U,
+            .device_id = 0x73bfU,
+            .api_version = VK_MAKE_API_VERSION(0, 1, 2, 290),
+            .driver_version = VK_MAKE_API_VERSION(0, 24, 1, 0),
+            .vram = 8_GiB,
+        });
+
+        const HostGpuDriverEvaluation vk12_eval = EvaluateHostVulkanDriver(
+                linux_amd_vk12, "Pixel_9", ::android::base::OsType::kLinux, auto_reqs);
+        EXPECT_EQ(vk12_eval.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
+        EXPECT_THAT(vk12_eval.user_message,
+                    HasSubstr("Minimum Vulkan API version required: `1.3.0`."));
+        EXPECT_THAT(vk12_eval.user_message, Not(HasSubstr("Minimum driver version required")));
+        EXPECT_EQ(EvaluateHostVulkanDriver(linux_amd_vk12, "Pixel_9",
+                                           ::android::base::OsType::kLinux, explicit_reqs)
+                          .status,
+                  HostGpuDriverStatus::kSupported);
+
+        const HostGpuDriverEvaluation old_nvidia =
+                EvaluateHostVulkanDriver(MakeCapableNvidiaDevice(553U, 34U), "Pixel_9",
+                                         ::android::base::OsType::kLinux, auto_reqs);
+        EXPECT_EQ(old_nvidia.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
+        EXPECT_THAT(old_nvidia.user_message,
+                    HasSubstr("Minimum driver version required: `553.35.0`."));
+        EXPECT_THAT(old_nvidia.user_message, Not(HasSubstr("Minimum Vulkan API version required")));
+
+        VulkanGpuDeviceInfo old_nvidia_vk12 = MakeCapableNvidiaDevice(553U, 34U);
+        old_nvidia_vk12.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 250);
+        const HostGpuDriverEvaluation both_too_old = EvaluateHostVulkanDriver(
+                old_nvidia_vk12, "Pixel_9", ::android::base::OsType::kLinux, auto_reqs);
+        EXPECT_EQ(both_too_old.status, HostGpuDriverStatus::kUnsupportedDriverOrApi);
+        EXPECT_THAT(both_too_old.user_message,
+                    AllOf(HasSubstr("Minimum Vulkan API version required: `1.3.0`."),
+                          HasSubstr("Minimum driver version required: `553.35.0`.")));
+    }
+
+    // 3. Auto mode requires >= 2000 MiB device-local memory.
+    {
+        const VulkanGpuDeviceInfo low_vram = MakeTestVulkanGpu({.vram = 1999_MiB});
+        const HostGpuDriverEvaluation low_eval = EvaluateHostVulkanDriver(
+                low_vram, "Pixel_9", ::android::base::OsType::kLinux, auto_reqs);
+        EXPECT_EQ(low_eval.status, HostGpuDriverStatus::kInsufficientMemory);
+        EXPECT_THAT(low_eval.user_message,
+                    HasSubstr("has 1999 MiB of device-local memory; at least 2000 MiB is "
+                              "required."));
+
+        const VulkanGpuDeviceInfo min_vram = MakeTestVulkanGpu({.vram = 2000_MiB});
+        EXPECT_EQ(EvaluateHostVulkanDriver(min_vram, "Pixel_9", ::android::base::OsType::kLinux,
+                                           auto_reqs)
+                          .status,
+                  HostGpuDriverStatus::kSupported);
+    }
+
+    // 4. Auto mode requires >= 4096 for image, framebuffer, and allocation limits (4095 fails,
+    // 4096 passes).
+    {
+        struct LimitCase {
+            std::string_view name;
+            uint32_t VkPhysicalDeviceLimits::* field;
+        };
+        constexpr LimitCase kCases[] = {
+            {"maxImageDimension2D", &VkPhysicalDeviceLimits::maxImageDimension2D},
+            {"maxFramebufferWidth", &VkPhysicalDeviceLimits::maxFramebufferWidth},
+            {"maxFramebufferHeight", &VkPhysicalDeviceLimits::maxFramebufferHeight},
+            {"maxMemoryAllocationCount", &VkPhysicalDeviceLimits::maxMemoryAllocationCount},
+        };
+        for (const LimitCase& c : kCases) {
+            SCOPED_TRACE(c.name);
+            VulkanGpuDeviceInfo below = MakeCapableNvidiaDevice();
+            below.properties.limits.*c.field = 4095U;
+            const HostGpuDriverEvaluation eval = EvaluateHostVulkanDriver(
+                    below, "Pixel_9", ::android::base::OsType::kLinux, auto_reqs);
+            EXPECT_EQ(eval.status, HostGpuDriverStatus::kInsufficientDeviceLimits);
+            EXPECT_THAT(eval.user_message, HasSubstr(std::string("reports ") + std::string(c.name) +
+                                                     " = 4095; at least 4096 is required."));
+
+            VulkanGpuDeviceInfo at_floor = MakeCapableNvidiaDevice();
+            at_floor.properties.limits.*c.field = 4096U;
+            EXPECT_EQ(EvaluateHostVulkanDriver(at_floor, "Pixel_9", ::android::base::OsType::kLinux,
+                                               auto_reqs)
+                              .status,
+                      HostGpuDriverStatus::kSupported);
+        }
+    }
+
+    // 5. With GuestAngle disabled, auto mode skips GuestAngle extension/driver checks but still
+    // enforces software-device, min_vulkan_minor, VRAM, and device-limit checks.
+    {
+        FeatureFlags no_guest_angle = feature_flags_;
+        no_guest_angle.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+                                          false);
+        const HostGpuRequirements no_angle_auto = HostGpuRequirements::ForAutoMode(
+                no_guest_angle, /*vulkan_composition_enabled=*/true);
+
+        VulkanGpuDeviceInfo legacy_gpu = MakeCapableNvidiaDevice(553U, 34U);
+        legacy_gpu.has_external_memory = false;
+        legacy_gpu.has_swapchain = false;
+        legacy_gpu.has_sampler_ycbcr_conversion = false;
+        EXPECT_EQ(EvaluateHostVulkanDriver(legacy_gpu, "Pixel_9", ::android::base::OsType::kLinux,
+                                           no_angle_auto)
+                          .status,
+                  HostGpuDriverStatus::kSupported);
+
+        VulkanGpuDeviceInfo legacy_vk12 = legacy_gpu;
+        legacy_vk12.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 250);
+        EXPECT_EQ(EvaluateHostVulkanDriver(legacy_vk12, "Pixel_9", ::android::base::OsType::kLinux,
+                                           no_angle_auto)
+                          .status,
+                  HostGpuDriverStatus::kUnsupportedDriverOrApi);
+
+        legacy_gpu.device_local_memory_bytes = (1000_MiB).Bytes();
+        EXPECT_EQ(EvaluateHostVulkanDriver(legacy_gpu, "Pixel_9", ::android::base::OsType::kLinux,
+                                           no_angle_auto)
+                          .status,
+                  HostGpuDriverStatus::kInsufficientMemory);
+    }
+
+    // 6. ShouldSkipGpuChecks reads ANDROID_EMU_SKIP_GPU_CHECKS=1.
+    EXPECT_FALSE(ShouldSkipGpuChecks());
+    sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", "1");
+    EXPECT_TRUE(ShouldSkipGpuChecks());
+    sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", "");
 }
 
 }  // namespace goldfish::gpu::test

@@ -447,16 +447,12 @@ void FillDetails(android_studio::EmulatorDetails& details, const Avd& avd,
 
     int i = 0;
     for (const auto& gpu : gpu_selection.host_gpus) {
-        const auto& props = gpu.properties;
-        const std::string_view device_name = gpu.DeviceName();
-        VLOG(1) << absl::StrFormat(
-                "Found Vulkan device: %d: name: '%s', apiVersion: %d.%d.%d, vendorID: 0x%x, "
-                "deviceID: 0x%x, driverVersion: 0x%x",
-                i++, device_name, VK_API_VERSION_MAJOR(props.apiVersion),
-                VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
-                props.vendorID, props.deviceID, props.driverVersion);
-
         const HostGpuInfo info = ::goldfish::gpu::ToHostGpuInfo(gpu);
+        VLOG(1) << absl::StrFormat(
+                "Found Vulkan device: %d: name: '%s', apiVersion: %s, vendorID: %s, "
+                "deviceID: %s, driverVersion: %s",
+                i++, info.model, info.version, info.make, info.device_id, info.revision_id);
+
         auto* host_gpu = details.add_host_gpu();
         host_gpu->set_device_id(info.device_id);
         host_gpu->set_make(info.make);
@@ -466,9 +462,9 @@ void FillDetails(android_studio::EmulatorDetails& details, const Avd& avd,
         host_gpu->set_version(info.version);
     }
 
-    if (gpu_selection.selected_gpu.has_value()) {
-        const auto& props = gpu_selection.selected_gpu->properties;
-        const std::string_view device_name = gpu_selection.selected_gpu->DeviceName();
+    if (gpu_selection.active_vulkan_gpu.has_value()) {
+        const auto& props = gpu_selection.active_vulkan_gpu->properties;
+        const std::string_view device_name = gpu_selection.active_vulkan_gpu->DeviceName();
         auto* vk_gpu = details.mutable_active_vulkan_host_gpu();
         vk_gpu->set_vendor_id(static_cast<int32_t>(props.vendorID));
         vk_gpu->set_device_id(static_cast<int32_t>(props.deviceID));
@@ -484,7 +480,7 @@ void FillDetails(android_studio::EmulatorDetails& details, const Avd& avd,
         vk_gpu->set_api_version(static_cast<int32_t>(props.apiVersion));
         vk_gpu->set_driver_version(static_cast<int32_t>(props.driverVersion));
         vk_gpu->set_gpu_memory(
-                static_cast<int64_t>(gpu_selection.selected_gpu->device_local_memory_bytes));
+                static_cast<int64_t>(gpu_selection.active_vulkan_gpu->device_local_memory_bytes));
         vk_gpu->set_device_name(std::string(device_name));
     }
 
