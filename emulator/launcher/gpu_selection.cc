@@ -289,22 +289,67 @@ std::optional<size_t> SelectVulkanGpuDeviceIndex(std::span<const VulkanGpuDevice
     return selected_index;
 }
 
-bool IsHostGpuDenyListed(std::span<const VulkanGpuDeviceInfo> host_gpus,
-                         const std::optional<VulkanGpuDeviceInfo>& selected_host_gpu) {
-    // TODO(b/520445586) Check server side gpu list and driver capabilities using |host_gpus| and
-    // |selected_host_gpu| to determine if host is denylisted for GPU. Using software rendering by
-    // default for now.
-    (void)host_gpus;
-    (void)selected_host_gpu;
-    return true;
-}
-
 // Whether `avd` uses the virtio-gpu device rather than the legacy goldfish_pipe GPU path.
 bool UsesVirtioGpu(const ::android::goldfish::Avd& avd,
                    const ::android::goldfish::FeatureFlags& feature_flags) {
     return ::android::goldfish::UseVirtioGpu(
             avd.ApiLevel(),
             feature_flags.IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM));
+}
+
+// Evaluates whether the host GPU can be used in `auto` mode. Returns
+// `std::nullopt` when host rendering is supported, or a human-readable reason
+// and recommendation explaining why software rendering must be used.
+std::optional<std::string> AutoModeHostGpuFallbackReason(const GpuSelectionInputs& inputs) {
+    if (inputs.avd.DeviceType() == ::android::goldfish::DeviceType::kXr) {
+        // XR AVDs always target hardware rendering; startup compatibility checks
+        // report any missing GPU capabilities or VRAM directly to the user.
+        return std::nullopt;
+    }
+    const auto os_type = System::Get()->GetOsType();
+    if (os_type == ::android::base::OsType::kMac && !inputs.is_apple_silicon) {
+        return "Host Vulkan rendering is not supported on Intel Mac. Pass `-gpu software` to "
+               "silence this warning.";
+    }
+    if (!inputs.selected_host_gpu.has_value()) {
+        if (!inputs.host_gpus.empty()) {
+            return absl::StrFormat(
+                    "None of the %zu probed Vulkan GPU(s) expose a graphics queue. Pass `-gpu "
+                    "software` to silence this warning.",
+                    inputs.host_gpus.size());
+        }
+        if (os_type == ::android::base::OsType::kMac && GetHostVulkanIcd() == "kosmickrisp") {
+            return "Could not detect a Vulkan-capable host GPU via KosmicKrisp (requires "
+                   "macOS 26 / Metal 4 or newer). Upgrade macOS or pass `-gpu software` to "
+                   "silence this warning.";
+        }
+        return "Could not detect a Vulkan-capable host GPU. Update your GPU drivers or pass "
+               "`-gpu software` to silence this warning.";
+    }
+    if (ShouldSkipGpuChecks()) {
+        return std::nullopt;
+    }
+
+    const HostGpuDriverEvaluation eval = EvaluateHostVulkanDriver(
+            *inputs.selected_host_gpu, inputs.avd.Name(), os_type,
+            HostGpuRequirements::ForAutoMode(inputs.feature_flags,
+                                             inputs.vulkan_composition_enabled));
+    switch (eval.status) {
+    case HostGpuDriverStatus::kSupported:
+        return std::nullopt;
+    case HostGpuDriverStatus::kSoftwareDevice:
+    case HostGpuDriverStatus::kInsufficientMemory:
+    case HostGpuDriverStatus::kInsufficientDeviceLimits:
+        return absl::StrCat(eval.user_message, " Pass `-gpu software` to silence this warning.");
+    case HostGpuDriverStatus::kMissingExternalMemory:
+    case HostGpuDriverStatus::kMissingSwapchain:
+    case HostGpuDriverStatus::kMissingYcbcrConversion:
+    case HostGpuDriverStatus::kUnsupportedDriverOrApi:
+        return absl::StrCat(
+                eval.user_message,
+                " Update your GPU drivers or pass `-gpu software` to silence this warning.");
+    }
+    return absl::StrCat(eval.user_message, " Pass `-gpu software` to silence this warning.");
 }
 
 std::string_view RequestedGpuModeToString(RequestedGpuMode mode) {
@@ -569,39 +614,40 @@ std::optional<VulkanGpuDeviceInfo> SelectVulkanGpuDevice(
 GpuSelection SelectGpu(GpuSelectionInputs inputs) {
     const RequestedGpuMode requested_mode = ResolveRequestedGpuMode(
             inputs.cli_gpu_mode, inputs.avd.Hw().hw_gpu_mode, inputs.feature_flags);
-    std::string chosen_gpu_mode(RequestedGpuModeToString(requested_mode));
+    std::string requested_gpu_mode(RequestedGpuModeToString(requested_mode));
 
-    // XR AVDs always target hardware rendering; startup compatibility checks
-    // report any missing GPU capabilities or VRAM directly to the user.
     bool use_host_gpu = false;
+    const bool uses_virtio_gpu = UsesVirtioGpu(inputs.avd, inputs.feature_flags);
     switch (requested_mode) {
     case RequestedGpuMode::kHost:
         use_host_gpu = true;
         break;
     case RequestedGpuMode::kAuto:
-        use_host_gpu = (inputs.avd.DeviceType() == ::android::goldfish::DeviceType::kXr) ||
-                       !IsHostGpuDenyListed(inputs.host_gpus, inputs.selected_host_gpu);
+        if (!uses_virtio_gpu) {
+            LOG(WARNING) << "Host GPU rendering is not enabled in auto mode below API "
+                         << ::android::goldfish::kVirtioReadyApiLevel
+                         << " without Minigbm yet (this AVD is API " << inputs.avd.ApiLevel()
+                         << "); falling back to software rendering. Pass `-gpu software` to "
+                            "silence this warning.";
+            use_host_gpu = false;
+        } else if (std::optional<std::string> fallback_reason =
+                           AutoModeHostGpuFallbackReason(inputs);
+                   fallback_reason.has_value()) {
+            LOG(WARNING) << "Falling back to software rendering: " << *fallback_reason;
+            use_host_gpu = false;
+        } else {
+            use_host_gpu = true;
+        }
         break;
     case RequestedGpuMode::kSoftware:
         use_host_gpu = false;
         break;
     }
-    if (use_host_gpu && !UsesVirtioGpu(inputs.avd, inputs.feature_flags)) {
-        // The legacy goldfish_pipe path cannot drive the host GPU yet; every
-        // software mode on this emulator resolves to lavapipe (SwiftShader is
-        // being removed, b/570473107), so fall back to it instead of silently
-        // picking a different renderer than the one that was asked for.
-        LOG(WARNING) << "Host GPU rendering is not available below API "
-                     << ::android::goldfish::kVirtioReadyApiLevel << " without Minigbm yet (this "
-                     << "AVD is API " << inputs.avd.ApiLevel() << "); requested GPU mode '"
-                     << chosen_gpu_mode << "' falls back to lavapipe.";
-        use_host_gpu = false;
-    }
 
     std::optional<VulkanGpuDeviceInfo> active_vulkan_gpu =
             use_host_gpu ? inputs.selected_host_gpu : std::nullopt;
     return {
-        .chosen_gpu_mode = std::move(chosen_gpu_mode),
+        .requested_gpu_mode = std::move(requested_gpu_mode),
         .emu_renderer = use_host_gpu ? "host" : "lavapipe",
         .vulkan_icd = use_host_gpu ? std::string(GetHostVulkanIcd()) : "lavapipe",
         .host_gpus = std::move(inputs.host_gpus),

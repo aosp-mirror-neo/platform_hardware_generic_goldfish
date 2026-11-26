@@ -91,7 +91,8 @@ absl::Status GpuDevice::initialize(const EmulatorConfig& emulator) {
     LOG(INFO) << "Using virtio-gpu device: virtio-gpu-gfxstream";
 
     const ::goldfish::gpu::GpuSelection& selection = emulator.gpu_selection();
-    LOG(INFO) << "Selected GPU mode: " << selection.chosen_gpu_mode;
+    LOG(INFO) << "Requested GPU mode: " << selection.requested_gpu_mode
+              << " (renderer: " << selection.emu_renderer << ")";
     LOG(INFO) << "Using Vulkan ICD: "
               << (selection.vulkan_icd.empty() ? "System Default" : selection.vulkan_icd);
     mEmuRenderer = selection.emu_renderer;

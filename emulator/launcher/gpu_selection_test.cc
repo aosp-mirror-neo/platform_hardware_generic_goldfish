@@ -154,7 +154,7 @@ TEST_F(GpuSelectionTest, MacOsMoltenVkSelection) {
         .feature_flags = feature_flags_,
         .cli_gpu_mode = "host",
     });
-    EXPECT_EQ(selection.chosen_gpu_mode, "host");
+    EXPECT_EQ(selection.requested_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
     EXPECT_TRUE(selection.UsesHostGpu());
     EXPECT_EQ(selection.vulkan_icd, "moltenvk");
@@ -191,7 +191,7 @@ TEST_F(GpuSelectionTest, SelectsBestGpuInHostMode) {
 
     const GpuSelection selection = SelectGpuForDevices("host", std::move(host_gpus));
 
-    EXPECT_EQ(selection.chosen_gpu_mode, "host");
+    EXPECT_EQ(selection.requested_gpu_mode, "host");
     EXPECT_EQ(selection.emu_renderer, "host");
     EXPECT_TRUE(selection.UsesHostGpu());
 #if defined(__APPLE__)
@@ -244,7 +244,9 @@ TEST_F(GpuSelectionTest, SelectGpuRespectsEnvVarOverrideByIndexAndName) {
     }
 }
 
-TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInDefaultSoftwareMode) {
+TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInSoftwareFallbackMode) {
+    // MakeGpuDevice() leaves GuestAngle Vulkan capabilities false and passes an unpacked legacy
+    // driver version, so auto mode rejects the host GPU and falls back to lavapipe.
     std::vector<VulkanGpuDeviceInfo> host_gpus = {
         MakeGpuDevice("NVIDIA GeForce RTX 4080", 0x10de, 0x2704,
                       VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_MAKE_API_VERSION(0, 1, 3, 250), 535,
@@ -253,7 +255,7 @@ TEST_F(GpuSelectionTest, SelectsLavapipeWithoutSoftwareProbingInDefaultSoftwareM
 
     const GpuSelection selection = SelectGpuForDevices("", std::move(host_gpus));
 
-    EXPECT_EQ(selection.chosen_gpu_mode, "auto");
+    EXPECT_EQ(selection.requested_gpu_mode, "auto");
     EXPECT_EQ(selection.emu_renderer, "lavapipe");
     EXPECT_EQ(selection.vulkan_icd, "lavapipe");
     EXPECT_FALSE(selection.UsesHostGpu());
@@ -536,7 +538,7 @@ TEST_F(GpuSelectionTest, ApplyMinigbmVulkanSnapshotsDefault) {
 TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
     using S = android_studio::EmulatorFeatureFlagState;
 
-    // ForceGpuHost overrides default auto (lavapipe) mode to host mode.
+    // ForceGpuHost overrides auto mode (even without a capable host GPU) to host mode.
     {
         FeatureFlags flags;
         flags.SetEnabledOverride(S::FORCE_GPU_HOST, true);
@@ -544,7 +546,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .avd = avd_,
             .feature_flags = flags,
         });
-        EXPECT_EQ(selection.chosen_gpu_mode, "host");
+        EXPECT_EQ(selection.requested_gpu_mode, "host");
         EXPECT_EQ(selection.emu_renderer, "host");
         EXPECT_TRUE(selection.UsesHostGpu());
     }
@@ -558,7 +560,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .feature_flags = flags,
             .cli_gpu_mode = "host",
         });
-        EXPECT_EQ(selection.chosen_gpu_mode, "host");
+        EXPECT_EQ(selection.requested_gpu_mode, "host");
         EXPECT_EQ(selection.emu_renderer, "host");
         EXPECT_TRUE(selection.UsesHostGpu());
     }
@@ -572,7 +574,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .avd = avd_,
             .feature_flags = flags,
         });
-        EXPECT_EQ(selection.chosen_gpu_mode, "software");
+        EXPECT_EQ(selection.requested_gpu_mode, "software");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         EXPECT_FALSE(selection.UsesHostGpu());
@@ -591,7 +593,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .feature_flags = flags,
             .cli_gpu_mode = mode,
         });
-        EXPECT_EQ(selection.chosen_gpu_mode, "software");
+        EXPECT_EQ(selection.requested_gpu_mode, "software");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         EXPECT_FALSE(selection.UsesHostGpu());
@@ -609,7 +611,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .feature_flags = clean_flags,
             .cli_gpu_mode = "auto",
         });
-        EXPECT_EQ(auto_selection.chosen_gpu_mode, "auto");
+        EXPECT_EQ(auto_selection.requested_gpu_mode, "auto");
         EXPECT_EQ(auto_selection.emu_renderer, "lavapipe");
         EXPECT_EQ(auto_selection.vulkan_icd, "lavapipe");
 
@@ -620,7 +622,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .feature_flags = forced_host_flags,
             .cli_gpu_mode = "auto",
         });
-        EXPECT_EQ(forced_host_selection.chosen_gpu_mode, "host");
+        EXPECT_EQ(forced_host_selection.requested_gpu_mode, "host");
         EXPECT_EQ(forced_host_selection.emu_renderer, "host");
 
         FeatureFlags forced_sw_flags;
@@ -630,7 +632,7 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
             .feature_flags = forced_sw_flags,
             .cli_gpu_mode = "auto",
         });
-        EXPECT_EQ(forced_sw_selection.chosen_gpu_mode, "software");
+        EXPECT_EQ(forced_sw_selection.requested_gpu_mode, "software");
         EXPECT_EQ(forced_sw_selection.emu_renderer, "lavapipe");
         hw_.hw_gpu_mode.clear();
     }
@@ -644,31 +646,26 @@ TEST_F(GpuSelectionTest, ForceGpuModeFeatureFlags) {
     }
 }
 
-// Host GPU is not available on the goldfish_pipe (API < 37) path yet: -gpu host
-// falls back to lavapipe with a warning, never to SwiftShader (b/570473107).
-TEST_F(GpuSelectionTest, Api36HostGpuModeFallsBackToLavapipeWithWarning) {
+// Enforced `-gpu host` always selects the host GPU even below API 37 without Minigbm.
+TEST_F(GpuSelectionTest, Api36HostGpuModeUsesHostGpu) {
     EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(36));
 
+    const VulkanGpuDeviceInfo gpu = MakeCapableNvidiaDevice();
     ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
-                         AllOf(HasSubstr("Host GPU rendering is not available below API 37"),
-                               HasSubstr("'host'"), HasSubstr("lavapipe"))));
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
     log.StartCapturingLogs();
-    const GpuSelection selection = SelectGpu({
-        .avd = avd_,
-        .feature_flags = feature_flags_,
-        .cli_gpu_mode = "host",
-    });
+    const GpuSelection selection = SelectGpuForDevices("host", {gpu});
     log.StopCapturingLogs();
 
-    EXPECT_EQ(selection.chosen_gpu_mode, "host");
-    EXPECT_EQ(selection.emu_renderer, "lavapipe");
-    EXPECT_EQ(selection.vulkan_icd, "lavapipe");
-    EXPECT_FALSE(selection.UsesHostGpu());
-    EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(selection.requested_gpu_mode, "host");
+    EXPECT_EQ(selection.emu_renderer, "host");
+    EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
+    EXPECT_TRUE(selection.UsesHostGpu());
+    ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), gpu.DeviceName());
 }
 
-TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
+TEST_F(GpuSelectionTest, Api36ForcedHostGpuModesUseHostGpuWhileAutoFallsBackToLavapipe) {
     using S = android_studio::EmulatorFeatureFlagState;
     EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(36));
 
@@ -679,8 +676,10 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
             .avd = avd_,
             .feature_flags = feature_flags_,
         });
-        EXPECT_EQ(selection.emu_renderer, "lavapipe");
-        EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+        EXPECT_EQ(selection.requested_gpu_mode, "host");
+        EXPECT_EQ(selection.emu_renderer, "host");
+        EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
+        EXPECT_TRUE(selection.UsesHostGpu());
         hw_.hw_gpu_mode.clear();
     }
 
@@ -692,8 +691,10 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
             .avd = avd_,
             .feature_flags = flags,
         });
-        EXPECT_EQ(selection.emu_renderer, "lavapipe");
-        EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+        EXPECT_EQ(selection.requested_gpu_mode, "host");
+        EXPECT_EQ(selection.emu_renderer, "host");
+        EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
+        EXPECT_TRUE(selection.UsesHostGpu());
     }
 
     // Default (auto) mode without any -gpu option or flag, even with a capable host GPU.
@@ -702,25 +703,29 @@ TEST_F(GpuSelectionTest, Api36DefaultAndForcedHostGpuModesFallBackToLavapipe) {
         const GpuSelection selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice()});
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+        EXPECT_FALSE(selection.UsesHostGpu());
     }
 }
 
-TEST_F(GpuSelectionTest, Api36WithMinigbmFeatureAllowsHostGpu) {
+TEST_F(GpuSelectionTest, Api36WithMinigbmFeatureAllowsHostGpuInAutoMode) {
     using S = android_studio::EmulatorFeatureFlagState;
+    sys_.SetOsType(::android::base::OsType::kLinux);
     EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(36));
+    feature_flags_.SetEnabledOverride(S::MINIGBM, true);
 
-    FeatureFlags flags;
-    flags.SetEnabledOverride(S::MINIGBM, true);
+    const VulkanGpuDeviceInfo gpu = MakeCapableNvidiaDevice();
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
+    log.StartCapturingLogs();
+    const GpuSelection selection = SelectGpuForDevices("auto", {gpu});
+    log.StopCapturingLogs();
 
-    const GpuSelection selection = SelectGpu({
-        .avd = avd_,
-        .feature_flags = flags,
-        .cli_gpu_mode = "host",
-    });
-    EXPECT_EQ(selection.chosen_gpu_mode, "host");
+    EXPECT_EQ(selection.requested_gpu_mode, "auto");
     EXPECT_EQ(selection.emu_renderer, "host");
     EXPECT_TRUE(selection.UsesHostGpu());
     EXPECT_EQ(selection.vulkan_icd, GetHostVulkanIcd());
+    ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), gpu.DeviceName());
 }
 
 TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
@@ -873,7 +878,7 @@ TEST_F(GpuSelectionTest, VendorSpecificVulkanMemoryWorkaroundsAndGpuPatterns) {
         ApplyVulkanMemoryWorkarounds(selection, avd_, flags);
 
         EXPECT_TRUE(flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
-        EXPECT_EQ(selection.chosen_gpu_mode, "software");
+        EXPECT_EQ(selection.requested_gpu_mode, "software");
         EXPECT_EQ(selection.emu_renderer, "lavapipe");
         EXPECT_EQ(selection.vulkan_icd, "lavapipe");
         EXPECT_FALSE(flags.IsEnabled(S::VULKAN_ALLOCATE_HOST_MEMORY));
@@ -1019,20 +1024,78 @@ TEST_F(GpuSelectionTest, VulkanAllocateHostMemoryForAlignmentOnWindowsVirtioGpu)
     ::android::ResetCurrentCpuAccelerator(prev_accel);
 }
 
-TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
+TEST_F(GpuSelectionTest, Api36AutoModeFallsBackToLavapipeWithWarning) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    EXPECT_CALL(avd_, ApiLevel()).WillRepeatedly(Return(36));
+    hw_.hw_gpu_mode = "auto";
+
+    for (DeviceType device_type : {DeviceType::kPhone, DeviceType::kXr}) {
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(device_type));
+        for (std::string_view skip_checks : {"", "1"}) {
+            SCOPED_TRACE(skip_checks);
+            sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", std::string(skip_checks));
+            ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+            EXPECT_CALL(log,
+                        Log(absl::LogSeverity::kWarning, _,
+                            AllOf(HasSubstr("Host GPU rendering is not enabled in auto mode below "
+                                            "API 37"),
+                                  HasSubstr("falling back to software rendering"),
+                                  HasSubstr("`-gpu software`"))))
+                    .Times(1);
+            log.StartCapturingLogs();
+            const GpuSelection selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice()});
+            log.StopCapturingLogs();
+
+            EXPECT_EQ(selection.requested_gpu_mode, "auto");
+            EXPECT_EQ(selection.emu_renderer, "lavapipe");
+            EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+            EXPECT_FALSE(selection.UsesHostGpu());
+            EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
+        }
+    }
+    sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", "");
+}
+
+TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuWhenDriverCapabilitiesPass) {
     sys_.SetOsType(::android::base::OsType::kLinux);
     hw_.hw_gpu_mode = "auto";
 
-    EXPECT_CALL(avd_, DeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
-    const GpuSelection phone_selection =
-            SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 35U)});
-    EXPECT_EQ(phone_selection.emu_renderer, "lavapipe");
-    EXPECT_EQ(phone_selection.vulkan_icd, "lavapipe");
-    EXPECT_FALSE(phone_selection.UsesHostGpu());
-    ASSERT_TRUE(phone_selection.selected_host_gpu.has_value());
-    EXPECT_EQ(phone_selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
-    EXPECT_FALSE(phone_selection.active_vulkan_gpu.has_value());
+    const GpuSelection selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 35U)});
+    EXPECT_EQ(selection.requested_gpu_mode, "auto");
+    EXPECT_EQ(selection.emu_renderer, "host");
+    EXPECT_TRUE(selection.UsesHostGpu());
+    ASSERT_TRUE(selection.selected_host_gpu.has_value());
+    EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    ASSERT_TRUE(selection.active_vulkan_gpu.has_value());
+    EXPECT_EQ(selection.active_vulkan_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+}
 
+TEST_F(GpuSelectionTest, AutoModeFallsBackToLavapipeWhenNvidiaDriverTooOld) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         AllOf(HasSubstr("Falling back to software rendering:"),
+                               HasSubstr("Minimum driver version required: `553.35.0`"),
+                               HasSubstr("Update your GPU drivers"), HasSubstr("`-gpu software`"))))
+            .Times(1);
+    log.StartCapturingLogs();
+    const GpuSelection selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 34U)});
+    log.StopCapturingLogs();
+
+    EXPECT_EQ(selection.requested_gpu_mode, "auto");
+    EXPECT_EQ(selection.emu_renderer, "lavapipe");
+    EXPECT_EQ(selection.vulkan_icd, "lavapipe");
+    EXPECT_FALSE(selection.UsesHostGpu());
+    ASSERT_TRUE(selection.selected_host_gpu.has_value());
+    EXPECT_EQ(selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+    EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
+}
+
+TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrEvenWhenDriverCapabilitiesFail) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
     EXPECT_CALL(avd_, DeviceType()).WillRepeatedly(Return(DeviceType::kXr));
     const GpuSelection xr_selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 34U)});
     EXPECT_EQ(xr_selection.emu_renderer, "host");
@@ -1041,6 +1104,289 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
     EXPECT_EQ(xr_selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
     ASSERT_TRUE(xr_selection.active_vulkan_gpu.has_value());
     EXPECT_EQ(xr_selection.active_vulkan_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
+}
+
+TEST_F(GpuSelectionTest, AutoModeRejectsSoftwareHostDeviceAndSelectsLavapipe) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+
+    VulkanGpuDeviceInfo cpu_device = MakeCapableNvidiaDevice();
+    SetVulkanDeviceName(cpu_device, "Software Adapter");
+    cpu_device.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
+
+    VulkanGpuDeviceInfo llvmpipe_device = MakeCapableNvidiaDevice();
+    SetVulkanDeviceName(llvmpipe_device, "Mesa llvmpipe (LLVM 15.0.7, 256 bits)");
+    llvmpipe_device.properties.vendorID = 0x10005U;
+    llvmpipe_device.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+
+    for (const VulkanGpuDeviceInfo& sw_dev : {cpu_device, llvmpipe_device}) {
+        SCOPED_TRACE(std::string(sw_dev.DeviceName()));
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("software rasterizer"), HasSubstr("`-gpu software`"),
+                                   Not(HasSubstr("Update your GPU drivers")))))
+                .Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection selection = SelectGpuForDevices("", {sw_dev});
+        log.StopCapturingLogs();
+
+        EXPECT_EQ(selection.emu_renderer, "lavapipe");
+        EXPECT_FALSE(selection.UsesHostGpu());
+        EXPECT_FALSE(selection.active_vulkan_gpu.has_value());
+    }
+}
+
+TEST_F(GpuSelectionTest, AutoModeSkipGpuChecksBypassesDriverCheckButStillRequiresDeviceAndOs) {
+    sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", "1");
+    hw_.hw_gpu_mode = "auto";
+
+    // Driver floor failure on Linux is bypassed when a host GPU is present.
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    const GpuSelection old_driver_sel =
+            SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 34U)});
+    EXPECT_EQ(old_driver_sel.emu_renderer, "host");
+    EXPECT_TRUE(old_driver_sel.UsesHostGpu());
+
+    // Empty host_gpus still falls back to lavapipe instead of trying to run host without a GPU.
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             HasSubstr("Could not detect a Vulkan-capable host GPU.")))
+                .Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection no_gpu_sel = SelectGpuForDevices("", {});
+        log.StopCapturingLogs();
+        EXPECT_EQ(no_gpu_sel.emu_renderer, "lavapipe");
+        EXPECT_FALSE(no_gpu_sel.UsesHostGpu());
+    }
+
+    // Intel Mac still falls back to lavapipe even with ANDROID_EMU_SKIP_GPU_CHECKS=1.
+    sys_.SetOsType(::android::base::OsType::kMac);
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("Intel Mac"))).Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection intel_mac_sel =
+                SelectGpuForDevices("", {MakeCapableNvidiaDevice()}, false);
+        log.StopCapturingLogs();
+        EXPECT_EQ(intel_mac_sel.emu_renderer, "lavapipe");
+        EXPECT_FALSE(intel_mac_sel.UsesHostGpu());
+    }
+
+    sys_.EnvSet("ANDROID_EMU_SKIP_GPU_CHECKS", "");
+}
+
+TEST_F(GpuSelectionTest, AutoModeOnMacEvaluatesAppleSiliconCapabilitiesAndRejectsIntel) {
+    sys_.SetOsType(::android::base::OsType::kMac);
+    hw_.hw_gpu_mode = "auto";
+
+    const VulkanGpuDeviceInfo apple_m4 = MakeTestVulkanGpu({
+        .name = "Apple M4 Pro",
+        .vendor_id = 0x106bU,
+        .device_id = 0x0001U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 290),
+        .driver_version = VK_MAKE_API_VERSION(0, 1, 0, 0),
+    });
+
+    // Intel Mac always falls back to lavapipe with a warning.
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("Intel Mac"), HasSubstr("`-gpu software`"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection intel_sel = SelectGpuForDevices("", {apple_m4}, false);
+        log.StopCapturingLogs();
+        EXPECT_EQ(intel_sel.emu_renderer, "lavapipe");
+        EXPECT_FALSE(intel_sel.UsesHostGpu());
+    }
+
+    // Apple Silicon with capable Vulkan 1.3 GPU selects host.
+    const GpuSelection arm_sel = SelectGpuForDevices("", {apple_m4}, true);
+    EXPECT_EQ(arm_sel.emu_renderer, "host");
+    EXPECT_TRUE(arm_sel.UsesHostGpu());
+    ASSERT_TRUE(arm_sel.active_vulkan_gpu.has_value());
+    EXPECT_EQ(arm_sel.active_vulkan_gpu->DeviceName(), "Apple M4 Pro");
+
+    // Apple Silicon reporting Vulkan 1.2 falls back to lavapipe.
+    VulkanGpuDeviceInfo apple_vk12 = apple_m4;
+    apple_vk12.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 290);
+    const GpuSelection vk12_sel = SelectGpuForDevices("", {apple_vk12}, true);
+    EXPECT_EQ(vk12_sel.emu_renderer, "lavapipe");
+    EXPECT_FALSE(vk12_sel.UsesHostGpu());
+
+    // Compute-only probed GPU on Apple Silicon logs the missing-graphics-queue message, not the
+    // KosmicKrisp no-GPU message.
+    {
+        VulkanGpuDeviceInfo compute_only = apple_m4;
+        compute_only.has_graphics_queue_family = false;
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(
+                log,
+                Log(absl::LogSeverity::kWarning, _,
+                    AllOf(HasSubstr("None of the 1 probed Vulkan GPU(s) expose a graphics queue."),
+                          Not(HasSubstr("KosmicKrisp")))))
+                .Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection compute_sel = SelectGpuForDevices("", {compute_only}, true);
+        log.StopCapturingLogs();
+        EXPECT_EQ(compute_sel.emu_renderer, "lavapipe");
+        EXPECT_FALSE(compute_sel.UsesHostGpu());
+    }
+
+#if defined(__APPLE__)
+    // Empty host_gpus with default KosmicKrisp ICD surfaces the macOS 26 / Metal 4 warning
+    // without recommending MoltenVK.
+    {
+        sys_.EnvSet("ANDROID_EMU_VK_SELECT_ICD", "");
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("KosmicKrisp"), HasSubstr("macOS 26 / Metal 4"),
+                                   HasSubstr("Upgrade macOS"), HasSubstr("`-gpu software`"),
+                                   Not(HasSubstr("moltenvk")))))
+                .Times(1);
+        log.StartCapturingLogs();
+        const GpuSelection empty_sel = SelectGpuForDevices("", {}, true);
+        log.StopCapturingLogs();
+        EXPECT_EQ(empty_sel.emu_renderer, "lavapipe");
+        EXPECT_FALSE(empty_sel.UsesHostGpu());
+    }
+#endif
+}
+
+TEST_F(GpuSelectionTest, AutoModeEnforcesVulkan13VramAndDeviceLimits) {
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+
+    // Vulkan 1.2 fails auto mode, while explicit -gpu host still selects host.
+    VulkanGpuDeviceInfo amd_vk12 = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_id = 0x73bfU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 290),
+        .driver_version = VK_MAKE_API_VERSION(0, 24, 0, 0),
+    });
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("Minimum Vulkan API version required: `1.3.0`"),
+                                   HasSubstr("Update your GPU drivers"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        EXPECT_FALSE(SelectGpuForDevices("", {amd_vk12}).UsesHostGpu());
+        log.StopCapturingLogs();
+
+        EXPECT_TRUE(SelectGpuForDevices("host", {amd_vk12}).UsesHostGpu());
+    }
+
+    // VRAM threshold: 1999 MiB fails with a non-driver-update warning; 2000 MiB passes.
+    {
+        VulkanGpuDeviceInfo low_vram = MakeCapableNvidiaDevice();
+        low_vram.device_local_memory_bytes = (1999_MiB).Bytes();
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("1999 MiB"), HasSubstr("at least 2000 MiB"),
+                                   Not(HasSubstr("Update your GPU drivers")))))
+                .Times(1);
+        log.StartCapturingLogs();
+        EXPECT_FALSE(SelectGpuForDevices("", {low_vram}).UsesHostGpu());
+        log.StopCapturingLogs();
+
+        low_vram.device_local_memory_bytes = (2000_MiB).Bytes();
+        EXPECT_TRUE(SelectGpuForDevices("", {low_vram}).UsesHostGpu());
+    }
+
+    // Representative device limit check: maxImageDimension2D below 4096 falls back to lavapipe.
+    {
+        VulkanGpuDeviceInfo low_limit = MakeCapableNvidiaDevice();
+        low_limit.properties.limits.maxImageDimension2D = 2048U;
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log,
+                    Log(absl::LogSeverity::kWarning, _,
+                        AllOf(HasSubstr("Falling back to software rendering:"),
+                              HasSubstr("maxImageDimension2D = 2048"), HasSubstr("at least 4096"),
+                              Not(HasSubstr("Update your GPU drivers")))))
+                .Times(1);
+        log.StartCapturingLogs();
+        EXPECT_FALSE(SelectGpuForDevices("", {low_limit}).UsesHostGpu());
+        log.StopCapturingLogs();
+
+        low_limit.properties.limits.maxImageDimension2D = 4096U;
+        EXPECT_TRUE(SelectGpuForDevices("", {low_limit}).UsesHostGpu());
+    }
+
+    // Missing swapchain fails auto mode when Vulkan composition is enabled, but passes when
+    // disabled (-no-vulkan-composition).
+    {
+        VulkanGpuDeviceInfo no_swapchain = MakeCapableNvidiaDevice();
+        no_swapchain.has_swapchain = false;
+        EXPECT_FALSE(SelectGpuForDevices("", {no_swapchain}).UsesHostGpu());
+        EXPECT_TRUE(SelectGpu({
+                                  .avd = avd_,
+                                  .feature_flags = feature_flags_,
+                                  .vulkan_composition_enabled = false,
+                                  .host_gpus = {no_swapchain},
+                                  .selected_host_gpu = no_swapchain,
+                              })
+                            .UsesHostGpu());
+    }
+
+    // Compute-only devices report the probed count and fall back to lavapipe.
+    {
+        VulkanGpuDeviceInfo compute_only = MakeCapableNvidiaDevice();
+        compute_only.has_graphics_queue_family = false;
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("Falling back to software rendering:"),
+                                   HasSubstr("None of the 2 probed Vulkan GPU(s) expose a graphics "
+                                             "queue."))))
+                .Times(1);
+        log.StartCapturingLogs();
+        EXPECT_FALSE(SelectGpuForDevices("", {compute_only, compute_only}).UsesHostGpu());
+        log.StopCapturingLogs();
+    }
+
+    // Empty host_gpus logs the generic no-GPU warning with driver update advice.
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log,
+                    Log(absl::LogSeverity::kWarning, _,
+                        AllOf(HasSubstr("Falling back to software rendering:"),
+                              HasSubstr("Could not detect a Vulkan-capable host GPU."),
+                              HasSubstr("Update your GPU drivers"), HasSubstr("`-gpu software`"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        EXPECT_FALSE(SelectGpuForDevices("", {}).UsesHostGpu());
+        log.StopCapturingLogs();
+    }
+}
+
+TEST_F(GpuSelectionTest, AutoModeSkipsGuestAngleDriverFloorsWhenGuestAngleDisabled) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    sys_.SetOsType(::android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+    feature_flags_.SetEnabledOverride(S::GUEST_ANGLE, false);
+
+    // Vulkan 1.3 GPU passes even with older NVIDIA driver and no GuestAngle extensions.
+    VulkanGpuDeviceInfo legacy_vk13 = MakeCapableNvidiaDevice(535U, 0U);
+    legacy_vk13.has_external_memory = false;
+    legacy_vk13.has_swapchain = false;
+    legacy_vk13.has_sampler_ycbcr_conversion = false;
+    EXPECT_TRUE(SelectGpuForDevices("", {legacy_vk13}).UsesHostGpu());
+
+    // Vulkan 1.2 still fails auto mode's min_vulkan_minor=3 floor.
+    VulkanGpuDeviceInfo legacy_vk12 = legacy_vk13;
+    legacy_vk12.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 290);
+    EXPECT_FALSE(SelectGpuForDevices("", {legacy_vk12}).UsesHostGpu());
+
+    // Empty host_gpus still falls back to lavapipe.
+    EXPECT_FALSE(SelectGpuForDevices("", {}).UsesHostGpu());
 }
 
 TEST_F(GpuSelectionTest, EvaluateHostVulkanDriverEnforcesCapabilitiesAndVendorDriverFloors) {

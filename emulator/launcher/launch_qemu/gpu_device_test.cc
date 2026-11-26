@@ -220,7 +220,7 @@ TEST(GpuDeviceTest, HostGpuModeAndLauncherDirEnv) {
     FakeEmulator emu;
     emu.emulator_paths().launcher_directory = "/path/to/launcher";
     emu.gpu_selection() = {
-        .chosen_gpu_mode = "host",
+        .requested_gpu_mode = "host",
         .emu_renderer = "host",
 #if defined(__APPLE__)
         .vulkan_icd = "kosmickrisp",

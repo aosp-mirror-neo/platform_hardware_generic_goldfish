@@ -73,7 +73,7 @@ class FakeEmulator {
     MetricsConfig mMetricsConfig;
     FeatureFlags mFeatureFlags;
     ::goldfish::gpu::GpuSelection mGpuSelection{
-        .chosen_gpu_mode = "auto",
+        .requested_gpu_mode = "auto",
         .emu_renderer = "lavapipe",
         .vulkan_icd = "lavapipe",
     };

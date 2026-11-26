@@ -171,8 +171,8 @@ std::string FormatSystemImageBuildForCrashAnnotation(const Avd& avd) {
 std::string FormatGpuModeForCrashAnnotation(const Avd& avd,
                                             const ::goldfish::gpu::GpuSelection& gpu_selection) {
     const HardwareConfig& hw = avd.Hw();
-    const std::string_view raw_mode = !gpu_selection.chosen_gpu_mode.empty()
-                                              ? std::string_view(gpu_selection.chosen_gpu_mode)
+    const std::string_view raw_mode = !gpu_selection.requested_gpu_mode.empty()
+                                              ? std::string_view(gpu_selection.requested_gpu_mode)
                                               : std::string_view(hw.hw_gpu_mode);
     const std::string_view mode = NormalizeGpuModeForCrashAnnotation(raw_mode);
     if (!gpu_selection.emu_renderer.empty()) {
