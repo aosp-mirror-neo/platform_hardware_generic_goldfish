@@ -71,6 +71,7 @@
 #include "launcher_crash_annotations.h"
 #include "legacy_console_controller.h"
 #include "logging.h"
+#include "output_buffer.h"
 
 namespace android::goldfish {
 namespace {
@@ -494,14 +495,15 @@ class Launcher {
 
     void device_hub_exit(int64_t exit_status, int term_signal) {
         device_hub_process_.reset();
+        const OutputBuffer::Contents output = device_hub_output_.Take();
         const bool shutdown_in_progress = shutting_down_ || qemu_shutdown_requested_;
         if (is_embedded_device_hub_) {
             ::goldfish::launcher::device_hub::LogEmbeddedExit(exit_status, term_signal,
-                                                              shutdown_in_progress);
+                                                              shutdown_in_progress, output);
             return;
         }
         const auto outcome = ::goldfish::launcher::device_hub::ClassifyWindowedExit(
-                exit_status, term_signal, shutdown_in_progress);
+                exit_status, term_signal, shutdown_in_progress, output);
         switch (outcome.disposition) {
         case ::goldfish::launcher::device_hub::ExitDisposition::kIgnoredDuringShutdown:
             return;
@@ -522,6 +524,7 @@ class Launcher {
         if (shutting_down_ || qemu_shutdown_requested_) {
             return;
         }
+        device_hub_output_.Clear();
         const ::goldfish::launcher::device_hub::LaunchOptions launch_options{
             .device_hub_binary = config_.emulator_paths.android_device_hub_binary,
             .serial_number = ports_.serial_number,
@@ -532,6 +535,7 @@ class Launcher {
                         config_.emulator_paths.lib64_directory,
                     },
             .verbose = config_.opts.verbose != 0,
+            .output_callback = [this](std::string_view chunk) { device_hub_output_.Append(chunk); },
         };
         auto device_hub_config =
                 is_embedded_device_hub_
@@ -788,6 +792,9 @@ class Launcher {
 
     std::thread netsimd_connector_thread_;
 
+    // Declared before `device_hub_process_` so `~Launcher()` destroys the child
+    // process (cancelling pipe callbacks) before destroying the output buffer.
+    OutputBuffer device_hub_output_{OutputBuffer::kDefaultCapacity};
     std::unique_ptr<::goldfish::async::ManagedProcess> device_hub_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> netsimd_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> emulator_process_;

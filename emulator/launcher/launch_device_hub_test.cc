@@ -30,9 +30,7 @@
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "goldfish/async/launch_config.h"
-#ifdef _WIN32
-#include "goldfish/parsing/utf16.h"
-#endif
+#include "output_buffer.h"
 
 namespace goldfish::launcher::device_hub {
 namespace {
@@ -52,24 +50,12 @@ constexpr char kPathSep[] = ";";
 constexpr char kPathSep[] = ":";
 #endif
 
-std::filesystem::path MakePathFromUtf8(std::string_view utf8) {
-#ifdef _WIN32
-    return std::filesystem::path(::goldfish::parsing::Utf8ToUtf16(utf8));
-#else
-    return std::filesystem::path(utf8);
-#endif
-}
-
-// Non-ASCII UTF-8 paths expressed with explicit hex escapes so behavior does
-// not depend on MSVC source code-page handling.
-constexpr std::string_view kNonAsciiBinaryUtf8 =
-        "/tmp/t\xC3\xA4st_\xE4\xB8\xAD\xE6\x96\x87_\xF0\x9F\x9A\x80/android-device-hub";
-constexpr std::string_view kNonAsciiDiscoveryUtf8 =
-        "/tmp/\xE6\xB5\x8B\xE8\xAF\x95_\xF0\x9F\x9A\x80_\xC3\xA9/avd/running";
+constexpr std::string_view kNonAsciiBinaryUtf8 = "/tmp/täst_中文_🚀/android-device-hub";
+constexpr std::string_view kNonAsciiDiscoveryUtf8 = "/tmp/测试_🚀_é/avd/running";
 
 TEST(LaunchDeviceHubTest, BuildsWindowedConfigWithProtocolV1InheritedEnvAndDiscoveryDir) {
-    const std::filesystem::path binary_path = MakePathFromUtf8(kNonAsciiBinaryUtf8);
-    const std::filesystem::path discovery_dir = MakePathFromUtf8(kNonAsciiDiscoveryUtf8);
+    const std::filesystem::path binary_path(kNonAsciiBinaryUtf8);
+    const std::filesystem::path discovery_dir(kNonAsciiDiscoveryUtf8);
     auto config = BuildWindowedLaunchConfig({
         .device_hub_binary = binary_path,
         .serial_number = 5554,
@@ -89,8 +75,8 @@ TEST(LaunchDeviceHubTest, BuildsWindowedConfigWithProtocolV1InheritedEnvAndDisco
 }
 
 TEST(LaunchDeviceHubTest, BuildsEmbeddedConfigWithStudioEmbeddedModeInheritedEnvAndDiscoveryDir) {
-    const std::filesystem::path binary_path = MakePathFromUtf8(kNonAsciiBinaryUtf8);
-    const std::filesystem::path discovery_dir = MakePathFromUtf8(kNonAsciiDiscoveryUtf8);
+    const std::filesystem::path binary_path(kNonAsciiBinaryUtf8);
+    const std::filesystem::path discovery_dir(kNonAsciiDiscoveryUtf8);
     auto config = BuildEmbeddedLaunchConfig({
         .device_hub_binary = binary_path,
         .serial_number = 5554,
@@ -126,14 +112,12 @@ TEST(LaunchDeviceHubTest, OmitsDiscoveryDirEnvWhenEmpty) {
 TEST(LaunchDeviceHubTest, StripsExcludedLibraryDirsAndPreservesCallerEntries) {
     android::base::TestSystem sys("");
     const std::string lib_var = android::base::System::k_library_search_list_env_var_name;
-    constexpr std::string_view kEmuLibUtf8 =
-            "/opt/\xE6\xB5\x8B\xE8\xAF\x95_\xF0\x9F\x9A\x80_\xC3\xA9/emulator/lib";
-    constexpr std::string_view kEmuLib64Utf8 =
-            "/opt/\xE6\xB5\x8B\xE8\xAF\x95_\xF0\x9F\x9A\x80_\xC3\xA9/emulator/lib64";
-    constexpr std::string_view kCallerDirA = "/custom/\xE7\x94\xA8\xE6\x88\xB7_\xC3\xA9/libs";
+    constexpr std::string_view kEmuLibUtf8 = "/opt/测试_🚀_é/emulator/lib";
+    constexpr std::string_view kEmuLib64Utf8 = "/opt/测试_🚀_é/emulator/lib64";
+    constexpr std::string_view kCallerDirA = "/custom/用户_é/libs";
     constexpr std::string_view kCallerDirB = "/usr/local/lib";
-    const std::filesystem::path emu_lib = MakePathFromUtf8(kEmuLibUtf8);
-    const std::filesystem::path emu_lib64 = MakePathFromUtf8(kEmuLib64Utf8);
+    const std::filesystem::path emu_lib(kEmuLibUtf8);
+    const std::filesystem::path emu_lib64(kEmuLib64Utf8);
 
     // Trailing slash variant on emu_lib should still be stripped.
     sys.EnvSet(lib_var, absl::StrCat(kEmuLib64Utf8, kPathSep, kEmuLibUtf8, "/", kPathSep,
@@ -248,65 +232,138 @@ TEST(LaunchDeviceHubTest, RejectsInvalidBinaryPathOrSerialPort) {
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 70000")));
 }
 
-TEST(LaunchDeviceHubTest, ClassifiesWindowedExitOutcomes) {
+TEST(LaunchDeviceHubTest, ConfiguresPipeCallbackWhenNotVerboseAndIgnoresCallbackWhenVerbose) {
+    std::string captured;
+    auto piped_config = BuildWindowedLaunchConfig({
+        .device_hub_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
+        .serial_number = 5554,
+        .verbose = false,
+        .output_callback = [&](std::string_view chunk) { captured.append(chunk); },
+    });
+    ASSERT_TRUE(piped_config.ok()) << piped_config.status();
+    EXPECT_EQ(piped_config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kPipe);
+    EXPECT_TRUE(piped_config->redirect_stderr_to_stdout);
+    ASSERT_NE(piped_config->pipe_stdout_callback, nullptr);
+    EXPECT_EQ(piped_config->pipe_stderr_callback, nullptr);
+    piped_config->pipe_stdout_callback("electron startup error");
+    EXPECT_EQ(captured, "electron startup error");
+
+    auto verbose_config = BuildEmbeddedLaunchConfig({
+        .device_hub_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
+        .serial_number = 5554,
+        .verbose = true,
+        .output_callback = [&](std::string_view chunk) { captured.append(chunk); },
+    });
+    ASSERT_TRUE(verbose_config.ok()) << verbose_config.status();
+    EXPECT_EQ(verbose_config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kInherit);
+    EXPECT_EQ(verbose_config->pipe_stdout_callback, nullptr);
+    EXPECT_EQ(verbose_config->pipe_stderr_callback, nullptr);
+}
+
+TEST(LaunchDeviceHubTest, ClassifiesWindowedExitOutcomesAndLogsBufferedOutputOnFailure) {
+    using Contents = android::goldfish::OutputBuffer::Contents;
+
     const ExitOutcome during_shutdown = ClassifyWindowedExit(
-            /*exit_status=*/1, /*term_signal=*/0, /*shutdown_in_progress=*/true);
+            /*exit_status=*/1, /*term_signal=*/0, /*shutdown_in_progress=*/true,
+            Contents{.text = "ignored during shutdown\n"});
     EXPECT_EQ(during_shutdown.disposition, ExitDisposition::kIgnoredDuringShutdown);
     EXPECT_TRUE(during_shutdown.status.ok());
 
     const ExitOutcome clean_close = ClassifyWindowedExit(
-            /*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false);
+            /*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+            Contents{.text = "ignored on clean close\n"});
     EXPECT_EQ(clean_close.disposition, ExitDisposition::kStopEmulatorCleanly);
     EXPECT_TRUE(clean_close.status.ok());
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kError, _,
+                    HasSubstr("Android Device Hub UI process exited unexpectedly with status 42")))
+            .Times(1);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         HasSubstr("Android Device Hub UI process exited unexpectedly with status 42")))
+                         HasSubstr("[android-device-hub] ... (earlier output truncated) ...")))
+            .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                         HasSubstr("[android-device-hub] Missing X server or $DISPLAY")))
             .Times(1);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
                          HasSubstr("terminated unexpectedly with signal 9")))
             .Times(1);
     log.StartCapturingLogs();
     const ExitOutcome non_zero = ClassifyWindowedExit(
-            /*exit_status=*/42, /*term_signal=*/0, /*shutdown_in_progress=*/false);
+            /*exit_status=*/42, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+            Contents{.text = "Missing X server or $DISPLAY\r\n", .truncated = true});
     const ExitOutcome signaled = ClassifyWindowedExit(
-            /*exit_status=*/0, /*term_signal=*/9, /*shutdown_in_progress=*/false);
+            /*exit_status=*/0, /*term_signal=*/9, /*shutdown_in_progress=*/false, Contents{});
     log.StopCapturingLogs();
 
     EXPECT_EQ(non_zero.disposition, ExitDisposition::kUnexpectedFailure);
     EXPECT_THAT(non_zero.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("-no-window")));
     EXPECT_EQ(signaled.disposition, ExitDisposition::kUnexpectedFailure);
     EXPECT_THAT(signaled.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("signal 9")));
+
+    // When output overflows the ring buffer and the retained tail contains only
+    // whitespace/newlines, do not emit a header with only a truncation banner.
+    absl::ScopedMockLog blank_tail_log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(blank_tail_log,
+                Log(absl::LogSeverity::kError, _,
+                    HasSubstr("Android Device Hub UI process exited unexpectedly with status 7")))
+            .Times(1);
+    EXPECT_CALL(blank_tail_log,
+                Log(absl::LogSeverity::kError, _, HasSubstr("Android Device Hub output:")))
+            .Times(0);
+    EXPECT_CALL(blank_tail_log,
+                Log(absl::LogSeverity::kError, _, HasSubstr("earlier output truncated")))
+            .Times(0);
+    blank_tail_log.StartCapturingLogs();
+    const ExitOutcome blank_tail = ClassifyWindowedExit(
+            /*exit_status=*/7, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+            Contents{.text = "   \r\n\n", .truncated = true});
+    blank_tail_log.StopCapturingLogs();
+    EXPECT_EQ(blank_tail.disposition, ExitDisposition::kUnexpectedFailure);
 }
 
-TEST(LaunchDeviceHubTest, LogsWarningOnlyForUnexpectedEmbeddedExitOutsideShutdown) {
+TEST(LaunchDeviceHubTest,
+     LogsWarningAndBufferedOutputOnlyForUnexpectedEmbeddedExitOutsideShutdown) {
+    using Contents = android::goldfish::OutputBuffer::Contents;
+
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("ignored"))).Times(0);
     EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
                          HasSubstr("Embedded Android Device Hub helper exited unexpectedly with "
                                    "status 17")))
+            .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         HasSubstr("[android-device-hub] helper crash line")))
             .Times(1);
     EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
                          HasSubstr("Embedded Android Device Hub helper terminated unexpectedly "
                                    "with signal 11")))
             .Times(1);
     log.StartCapturingLogs();
-    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/true);
-    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false);
-    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/false);
-    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/11, /*shutdown_in_progress=*/false);
+    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/true,
+                    Contents{.text = "ignored during shutdown\n"});
+    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+                    Contents{.text = "ignored on clean exit\n"});
+    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+                    Contents{.text = "helper crash line\n"});
+    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/11, /*shutdown_in_progress=*/false,
+                    Contents{});
     log.StopCapturingLogs();
 }
 
 #ifdef _WIN32
 TEST(LaunchDeviceHubTest, FormatsWindowsNtStatusExitCodesInHexAlongsideDecimal) {
+    using Contents = android::goldfish::OutputBuffer::Contents;
     const ExitOutcome unsigned_outcome = ClassifyWindowedExit(
-            /*exit_status=*/0xC0000135LL, /*term_signal=*/0, /*shutdown_in_progress=*/false);
+            /*exit_status=*/0xC0000135LL, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+            Contents{});
     EXPECT_THAT(unsigned_outcome.status.message(), HasSubstr("(0xC0000135)"));
 
     const ExitOutcome signed_outcome = ClassifyWindowedExit(
             /*exit_status=*/static_cast<int32_t>(0xC0000135U), /*term_signal=*/0,
-            /*shutdown_in_progress=*/false);
+            /*shutdown_in_progress=*/false, Contents{});
     EXPECT_THAT(signed_outcome.status.message(), HasSubstr("(0xC0000135)"));
 }
 #endif

@@ -18,18 +18,22 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <chrono>
+#ifndef _WIN32
+#include <csignal>
+#endif
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -71,204 +75,195 @@ std::filesystem::path GetSleepExePath() {
     return std::filesystem::path(android::base::System::Get()->EnvGet("SLEEP_EMU_PATH"));
 }
 
-TEST(LibuvProcessLauncherTest, PipedChildDestroyedAfterLoopShutdownClosesCleanly) {
-    const std::filesystem::path sleep_exe = GetSleepExePath();
-    ASSERT_FALSE(sleep_exe.empty());
-    ASSERT_TRUE(android::base::file::exists(sleep_exe));
+class LibuvProcessLauncherTest : public ::testing::Test {
+  protected:
+    struct ExitCapture {
+        int64_t exit_status = -1;
+        int term_signal = 0;
+        std::string stdout_text;
+        std::string stderr_text;
+    };
 
+    void SetUp() override {
+        sleep_exe_ = GetSleepExePath();
+        ASSERT_FALSE(sleep_exe_.empty());
+        ASSERT_TRUE(android::base::file::exists(sleep_exe_));
+        loop_ = LibuvEventLoop::Create("ProcessLauncherTest");
+        launcher_ = std::make_unique<UvProcessLauncher>(*loop_);
+        runner_ = std::thread([this] { (void)loop_->Run(); });
+    }
+
+    void TearDown() override {
+        StopLoop();
+        launcher_.reset();
+        VerifyLoopClosesCleanly();
+    }
+
+    void StopLoop() {
+        if (runner_.joinable()) {
+            EXPECT_THAT(loop_->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout),
+                        absl_testing::IsOk());
+            runner_.join();
+        }
+    }
+
+    void VerifyLoopClosesCleanly() {
+        if (!loop_) {
+            return;
+        }
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("Failed to close uv_loop")))
+                .Times(0);
+        log.StartCapturingLogs();
+        loop_.reset();
+        log.StopCapturingLogs();
+    }
+
+    absl::StatusOr<std::unique_ptr<ManagedProcess>> LaunchDetachedDaemon() {
+        return loop_->PostAndWait([this]() -> absl::StatusOr<std::unique_ptr<ManagedProcess>> {
+            LaunchConfig config;
+            config.exe_path = sleep_exe_;
+            config.args = {"--sleep=50ms"};
+            config.daemon = true;
+            config.stdio_mode = LaunchConfig::StdioMode::kPipe;
+            auto process = launcher_->Launch(config, [](int64_t /*status*/, int /*signal*/) {});
+            if (process.ok()) {
+                launcher_->ForgetProcess(**process);
+            }
+            return process;
+        });
+    }
+
+    // Launches `config` with `StdioMode::kPipe`, destroys `ManagedProcess` inside
+    // `ExitCallback` (mirroring `Launcher::device_hub_exit`), and returns output
+    // captured prior to `ExitCallback`.
+    absl::StatusOr<ExitCapture> RunPipedToExit(LaunchConfig config) {
+        absl::Notification exited;
+        ExitCapture result;
+        std::string live_stdout;
+        std::string live_stderr;
+        std::unique_ptr<ManagedProcess> active_child;
+
+        config.stdio_mode = LaunchConfig::StdioMode::kPipe;
+        config.pipe_stdout_callback = [&](std::string_view chunk) { live_stdout.append(chunk); };
+        if (!config.redirect_stderr_to_stdout) {
+            config.pipe_stderr_callback = [&](std::string_view chunk) {
+                live_stderr.append(chunk);
+            };
+        }
+
+        absl::Status launch_status = loop_->PostAndWait([&]() -> absl::Status {
+            auto proc = launcher_->Launch(config, [&](int64_t status, int signal) {
+                result = {
+                    .exit_status = status,
+                    .term_signal = signal,
+                    .stdout_text = live_stdout,
+                    .stderr_text = live_stderr,
+                };
+                active_child.reset();
+                exited.Notify();
+            });
+            if (!proc.ok()) {
+                return proc.status();
+            }
+            active_child = *std::move(proc);
+            return absl::OkStatus();
+        });
+        if (!launch_status.ok()) {
+            return launch_status;
+        }
+        if (!exited.WaitForNotificationWithTimeout(kExitTimeout)) {
+            StopLoop();
+            active_child.reset();
+            return absl::DeadlineExceededError("Timed out waiting for child exit");
+        }
+        return result;
+    }
+
+    std::vector<std::string> RunAndCapturePrintedEnv(LaunchConfig config,
+                                                     const std::vector<std::string>& env_names,
+                                                     const std::filesystem::path& stdout_path) {
+        config.exe_path = sleep_exe_;
+        config.args = {"--sleep=10ms", absl::StrCat("--print_env=", absl::StrJoin(env_names, ","))};
+        config.daemon = false;
+        config.stdio_mode = LaunchConfig::StdioMode::kPipe;
+        config.pipe_stdout_path = stdout_path;
+
+        auto result = RunPipedToExit(std::move(config));
+        EXPECT_THAT(result, absl_testing::IsOk());
+        if (!result.ok()) {
+            return {};
+        }
+        EXPECT_EQ(result->exit_status, 0);
+
+        auto content = android::base::file::read_whole_file(stdout_path, /*binary=*/true);
+        EXPECT_THAT(content, absl_testing::IsOk());
+        if (!content.ok()) {
+            return {};
+        }
+        return absl::StrSplit(*content, absl::ByAnyChar("\r\n"), absl::SkipEmpty());
+    }
+
+    std::filesystem::path sleep_exe_;
+    std::unique_ptr<LibuvEventLoop> loop_;
+    std::unique_ptr<UvProcessLauncher> launcher_;
+    std::thread runner_;
+};
+
+TEST_F(LibuvProcessLauncherTest, PipedChildDestroyedAfterLoopShutdownClosesCleanly) {
     android::base::TestTempDir temp_dir("process_launcher_test");
     const std::filesystem::path stdout_path =
             temp_dir.MakeSubPath(std::filesystem::path(std::u8string_view(u8"stdout-テスト.log")));
 
-    auto loop = LibuvEventLoop::Create("ProcessLauncherTest");
-    auto launcher = std::make_unique<UvProcessLauncher>(*loop);
-    std::thread runner([&]() { (void)loop->Run(); });
-
     absl::Notification exited;
     std::atomic<int64_t> exit_code{-1};
 
-    absl::StatusOr<std::unique_ptr<ManagedProcess>> child = loop->PostAndWait([&]() {
+    absl::StatusOr<std::unique_ptr<ManagedProcess>> child = loop_->PostAndWait([&]() {
         LaunchConfig config;
-        config.exe_path = sleep_exe;
+        config.exe_path = sleep_exe_;
         config.args = {"--sleep=10ms", "--msg_std_out=hello-テスト"};
         config.daemon = false;
         config.stdio_mode = LaunchConfig::StdioMode::kPipe;
         config.pipe_stdout_path = stdout_path;
-        return launcher->Launch(config, [&](int64_t status, int /*term_signal*/) {
+        return launcher_->Launch(config, [&](int64_t status, int /*term_signal*/) {
             exit_code.store(status);
             exited.Notify();
         });
     });
     ASSERT_THAT(child, absl_testing::IsOk());
-
     ASSERT_TRUE(exited.WaitForNotificationWithTimeout(kExitTimeout));
     EXPECT_EQ(exit_code.load(), 0);
 
-    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
-    runner.join();
-
     // Mirror Launcher teardown order: ManagedProcess and UvProcessLauncher are
     // destroyed after Run() has exited, then LibuvEventLoop is destroyed.
+    StopLoop();
     child->reset();
-    launcher.reset();
+    launcher_.reset();
     EXPECT_TRUE(android::base::file::exists(stdout_path));
-
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("Failed to close uv_loop")))
-            .Times(0);
-    log.StartCapturingLogs();
-
-    loop.reset();
-
-    log.StopCapturingLogs();
+    VerifyLoopClosesCleanly();
 }
 
-TEST(LibuvProcessLauncherTest, DetachedProcessDestroyedAfterLoopShutdownClosesCleanly) {
-    const std::filesystem::path sleep_exe = GetSleepExePath();
-    ASSERT_FALSE(sleep_exe.empty());
-    ASSERT_TRUE(android::base::file::exists(sleep_exe));
-
-    auto loop = LibuvEventLoop::Create("DetachedProcessTest");
-    auto launcher = std::make_unique<UvProcessLauncher>(*loop);
-    std::thread runner([&]() { (void)loop->Run(); });
-
-    absl::StatusOr<std::unique_ptr<ManagedProcess>> child =
-            loop->PostAndWait([&]() -> absl::StatusOr<std::unique_ptr<ManagedProcess>> {
-                LaunchConfig config;
-                config.exe_path = sleep_exe;
-                config.args = {"--sleep=50ms"};
-                config.daemon = true;
-                config.stdio_mode = LaunchConfig::StdioMode::kPipe;
-                auto process = launcher->Launch(config, [](int64_t /*status*/, int /*signal*/) {});
-                if (process.ok()) {
-                    launcher->ForgetProcess(**process);
-                }
-                return process;
-            });
+TEST_F(LibuvProcessLauncherTest, DetachedProcessDestroyedAfterLoopShutdownClosesCleanly) {
+    absl::StatusOr<std::unique_ptr<ManagedProcess>> child = LaunchDetachedDaemon();
     ASSERT_THAT(child, absl_testing::IsOk());
 
-    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
-    runner.join();
-
+    StopLoop();
     child->reset();
-    launcher.reset();
-
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("Failed to close uv_loop")))
-            .Times(0);
-    log.StartCapturingLogs();
-
-    loop.reset();
-
-    log.StopCapturingLogs();
+    launcher_.reset();
+    VerifyLoopClosesCleanly();
 }
 
-TEST(LibuvProcessLauncherTest, LoopDestroyedBeforeDetachedProcessAndLauncherClosesCleanly) {
-    const std::filesystem::path sleep_exe = GetSleepExePath();
-    ASSERT_FALSE(sleep_exe.empty());
-    ASSERT_TRUE(android::base::file::exists(sleep_exe));
-
-    auto loop = LibuvEventLoop::Create("ReverseTeardownTest");
-    auto launcher = std::make_unique<UvProcessLauncher>(*loop);
-    std::thread runner([&]() { (void)loop->Run(); });
-
-    absl::StatusOr<std::unique_ptr<ManagedProcess>> child =
-            loop->PostAndWait([&]() -> absl::StatusOr<std::unique_ptr<ManagedProcess>> {
-                LaunchConfig config;
-                config.exe_path = sleep_exe;
-                config.args = {"--sleep=50ms"};
-                config.daemon = true;
-                config.stdio_mode = LaunchConfig::StdioMode::kPipe;
-                auto process = launcher->Launch(config, [](int64_t /*status*/, int /*signal*/) {});
-                if (process.ok()) {
-                    launcher->ForgetProcess(**process);
-                }
-                return process;
-            });
+TEST_F(LibuvProcessLauncherTest, LoopDestroyedBeforeDetachedProcessAndLauncherClosesCleanly) {
+    absl::StatusOr<std::unique_ptr<ManagedProcess>> child = LaunchDetachedDaemon();
     ASSERT_THAT(child, absl_testing::IsOk());
 
-    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
-    runner.join();
-
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("Failed to close uv_loop")))
-            .Times(0);
-    log.StartCapturingLogs();
-
-    loop.reset();
-
-    log.StopCapturingLogs();
-
+    StopLoop();
+    VerifyLoopClosesCleanly();
     child->reset();
-    launcher.reset();
+    launcher_.reset();
 }
 
-std::vector<std::string> RunAndCapturePrintedEnv(LaunchConfig config,
-                                                 const std::vector<std::string>& env_names,
-                                                 const std::filesystem::path& stdout_path) {
-    config.exe_path = GetSleepExePath();
-    config.args = {"--sleep=10ms", absl::StrCat("--print_env=", absl::StrJoin(env_names, ","))};
-    config.daemon = false;
-    config.stdio_mode = LaunchConfig::StdioMode::kPipe;
-    config.pipe_stdout_path = stdout_path;
-
-    auto loop = LibuvEventLoop::Create("EnvLaunchTest");
-    auto launcher = std::make_unique<UvProcessLauncher>(*loop);
-    std::thread runner([&]() { (void)loop->Run(); });
-
-    absl::Notification exited;
-    std::atomic<int64_t> exit_code{-1};
-
-    auto child = loop->PostAndWait([&]() {
-        return launcher->Launch(config, [&](int64_t status, int /*term_signal*/) {
-            exit_code.store(status);
-            exited.Notify();
-        });
-    });
-    EXPECT_THAT(child, absl_testing::IsOk());
-    if (child.ok()) {
-        EXPECT_TRUE(exited.WaitForNotificationWithTimeout(kExitTimeout));
-        EXPECT_EQ(exit_code.load(), 0);
-
-        // Wait for all piped stdout/stderr streams to reach EOF and close on
-        // the event loop thread before calling ShutdownAndWait(), since libuv
-        // can dispatch process exit_cb before the final pipe read / EOF event.
-        const absl::Time deadline = absl::Now() + kExitTimeout;
-        while (absl::Now() < deadline) {
-            auto has_active_pipes =
-                    loop->PostAndWait([&]() { return launcher->HasActivePipesForTesting(); });
-            if (!has_active_pipes.ok() || !*has_active_pipes) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        auto remaining_pipes =
-                loop->PostAndWait([&]() { return launcher->HasActivePipesForTesting(); });
-        EXPECT_THAT(remaining_pipes, absl_testing::IsOkAndHolds(false));
-    }
-
-    EXPECT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
-    runner.join();
-
-    if (child.ok()) {
-        child->reset();
-    }
-    launcher.reset();
-    loop.reset();
-
-    if (!child.ok()) {
-        return {};
-    }
-
-    auto content = android::base::file::read_whole_file(stdout_path, /*binary=*/true);
-    EXPECT_THAT(content, absl_testing::IsOk());
-    if (!content.ok()) {
-        return {};
-    }
-    return absl::StrSplit(*content, absl::ByAnyChar("\r\n"), absl::SkipEmpty());
-}
-
-TEST(LibuvProcessLauncherTest, InheritEnvironmentMergesParentAndOverrides) {
+TEST_F(LibuvProcessLauncherTest, InheritEnvironmentMergesParentAndOverrides) {
     constexpr const char* kParentOnlyVar = "GOLDFISH_TEST_PARENT_ONLY";
     constexpr const char* kOverriddenVar = "GOLDFISH_TEST_OVERRIDDEN";
     constexpr const char* kChildOnlyVar = "GOLDFISH_TEST_CHILD_ONLY";
@@ -300,7 +295,7 @@ TEST(LibuvProcessLauncherTest, InheritEnvironmentMergesParentAndOverrides) {
                                    absl::StrCat(kChildOnlyVar, "=added_value")));
 }
 
-TEST(LibuvProcessLauncherTest, NonEmptyEnvironmentWithoutInheritReplacesParentEnvironment) {
+TEST_F(LibuvProcessLauncherTest, NonEmptyEnvironmentWithoutInheritReplacesParentEnvironment) {
     constexpr const char* kParentOnlyVar = "GOLDFISH_TEST_ISOLATED_PARENT";
     constexpr const char* kChildOnlyVar = "GOLDFISH_TEST_ISOLATED_CHILD";
 
@@ -323,7 +318,7 @@ TEST(LibuvProcessLauncherTest, NonEmptyEnvironmentWithoutInheritReplacesParentEn
                                    absl::StrCat(kChildOnlyVar, "=only_child")));
 }
 
-TEST(LibuvProcessLauncherTest, EmptyEnvironmentInheritsParentUnchanged) {
+TEST_F(LibuvProcessLauncherTest, EmptyEnvironmentInheritsParentUnchanged) {
     constexpr const char* kParentOnlyVar = "GOLDFISH_TEST_EMPTY_ENV_PARENT";
 
     ASSERT_EQ(uv_os_setenv(kParentOnlyVar, "still_present"), 0);
@@ -341,7 +336,7 @@ TEST(LibuvProcessLauncherTest, EmptyEnvironmentInheritsParentUnchanged) {
 }
 
 #ifdef _WIN32
-TEST(LibuvProcessLauncherTest, InheritEnvironmentOverridesCaseInsensitivelyOnWindows) {
+TEST_F(LibuvProcessLauncherTest, InheritEnvironmentOverridesCaseInsensitivelyOnWindows) {
     // Exercise both lower->UPPER and UPPER->lower overrides so duplicate
     // inherited entries would fail regardless of sort tie-breaking order.
     constexpr const char* kLowerParentVar = "goldfish_test_case_a";
@@ -377,7 +372,7 @@ TEST(LibuvProcessLauncherTest, InheritEnvironmentOverridesCaseInsensitivelyOnWin
                                    absl::StrCat(kLowerOverrideVar, "=override_lower")));
 }
 #else
-TEST(LibuvProcessLauncherTest, InheritEnvironmentPreservesDistinctCaseOnPosix) {
+TEST_F(LibuvProcessLauncherTest, InheritEnvironmentPreservesDistinctCaseOnPosix) {
     constexpr const char* kLowerVar = "goldfish_test_case_var";
     constexpr const char* kUpperVar = "GOLDFISH_TEST_CASE_VAR";
 
@@ -398,6 +393,200 @@ TEST(LibuvProcessLauncherTest, InheritEnvironmentPreservesDistinctCaseOnPosix) {
             RunAndCapturePrintedEnv(std::move(config), {kLowerVar, kUpperVar}, stdout_path);
     EXPECT_THAT(lines, ElementsAre(absl::StrCat(kLowerVar, "=parent_lower"),
                                    absl::StrCat(kUpperVar, "=child_upper")));
+}
+#endif
+
+TEST_F(LibuvProcessLauncherTest, PipeOutputCallbackDeliversAllOutputBeforeExitCallback) {
+    // Windows Server 2019 CI bots (build 10.0.17763) predate Windows 10 1903
+    // <activeCodePage>UTF-8</activeCodePage> manifest support and convert
+    // narrow argv via the legacy ANSI code page.
+    const std::string_view stdout_payload =
+            android::base::System::IsUtf8CodePage() ? "stdout-测试_🚀_é" : "stdout-ascii-fallback";
+    constexpr std::string_view kStderrPayload = "stderr-fatal-error";
+
+    for (int iter = 0; iter < 15; ++iter) {
+        LaunchConfig config;
+        config.exe_path = sleep_exe_;
+        config.args = {
+            "--sleep=0ms",
+            "--exit=7",
+            absl::StrCat("--msg_std_out=", stdout_payload, "\n"),
+            absl::StrCat("--msg_std_err=", kStderrPayload, "\n"),
+        };
+        config.redirect_stderr_to_stdout = true;
+
+        auto result = RunPipedToExit(std::move(config));
+        ASSERT_THAT(result, absl_testing::IsOk()) << "iter=" << iter;
+        EXPECT_EQ(result->exit_status, 7) << "iter=" << iter;
+        // Match without trailing '\n' because `sleep_emu` writes in text mode
+        // (`\r\n` on Windows, `\n` on POSIX).
+        EXPECT_THAT(result->stdout_text, HasSubstr(stdout_payload)) << "iter=" << iter;
+        EXPECT_THAT(result->stdout_text, HasSubstr(kStderrPayload)) << "iter=" << iter;
+    }
+}
+
+TEST_F(LibuvProcessLauncherTest, SeparateStdoutAndStderrCallbacksReceiveDistinctStreams) {
+    const std::string_view stdout_payload =
+            android::base::System::IsUtf8CodePage() ? "only-stdout-测试_🚀_é" : "only-stdout-ascii";
+    constexpr std::string_view kStderrPayload = "only-stderr-diagnostic";
+
+    LaunchConfig config;
+    config.exe_path = sleep_exe_;
+    config.args = {
+        "--sleep=0ms",
+        "--exit=3",
+        absl::StrCat("--msg_std_out=", stdout_payload, "\n"),
+        absl::StrCat("--msg_std_err=", kStderrPayload, "\n"),
+    };
+    config.redirect_stderr_to_stdout = false;
+
+    auto result = RunPipedToExit(std::move(config));
+    ASSERT_THAT(result, absl_testing::IsOk());
+    EXPECT_EQ(result->exit_status, 3);
+    EXPECT_THAT(result->stdout_text, HasSubstr(stdout_payload));
+    EXPECT_THAT(result->stdout_text, testing::Not(HasSubstr(kStderrPayload)));
+    EXPECT_THAT(result->stderr_text, HasSubstr(kStderrPayload));
+    EXPECT_THAT(result->stderr_text, testing::Not(HasSubstr(stdout_payload)));
+}
+
+TEST_F(LibuvProcessLauncherTest,
+       DestroyingManagedProcessBeforeExitStopsPipeCallbackAndCleansUpPipes) {
+    absl::Notification saw_initial_output;
+    std::atomic<bool> destroyed{false};
+    std::atomic<int> callbacks_after_destroy{0};
+    std::atomic<int> exit_callbacks{0};
+    std::unique_ptr<ManagedProcess> active_child;
+
+    absl::Status launch_status = loop_->PostAndWait([&]() -> absl::Status {
+        LaunchConfig config;
+        config.exe_path = sleep_exe_;
+        config.args = {"--sleep=2s", "--msg_std_out=initial-line\n"};
+        config.stdio_mode = LaunchConfig::StdioMode::kPipe;
+        config.redirect_stderr_to_stdout = true;
+        config.pipe_stdout_callback = [&](std::string_view /*chunk*/) {
+            if (destroyed.load(std::memory_order_acquire)) {
+                callbacks_after_destroy.fetch_add(1);
+            }
+            if (!saw_initial_output.HasBeenNotified()) {
+                saw_initial_output.Notify();
+            }
+        };
+        auto proc = launcher_->Launch(
+                config, [&](int64_t /*status*/, int /*signal*/) { exit_callbacks.fetch_add(1); });
+        if (!proc.ok()) {
+            return proc.status();
+        }
+        active_child = *std::move(proc);
+        return absl::OkStatus();
+    });
+    ASSERT_THAT(launch_status, absl_testing::IsOk());
+    ASSERT_TRUE(saw_initial_output.WaitForNotificationWithTimeout(kExitTimeout));
+
+    ASSERT_THAT(loop_->PostAndWait([&]() {
+        active_child->Kill(SIGTERM);
+        destroyed.store(true, std::memory_order_release);
+        active_child.reset();
+    }),
+                absl_testing::IsOk());
+
+    StopLoop();
+    EXPECT_EQ(callbacks_after_destroy.load(), 0);
+    EXPECT_EQ(exit_callbacks.load(), 0);
+}
+
+TEST_F(LibuvProcessLauncherTest, SpawnFailureWithPipeModeCleansUpHandlesCleanly) {
+    android::base::TestTempDir temp_dir("spawn_failure_test");
+    const std::filesystem::path missing_exe = temp_dir.MakeSubPath("does_not_exist_binary");
+
+    LaunchConfig config;
+    config.exe_path = missing_exe;
+    EXPECT_FALSE(RunPipedToExit(std::move(config)).ok());
+}
+
+#ifndef _WIN32
+TEST_F(LibuvProcessLauncherTest, DrainTimeoutDeliversExitWhenGrandchildHoldsPipeOpen) {
+    ASSERT_TRUE(android::base::file::exists("/bin/sh"));
+
+    int child_pid = 0;
+    absl::Cleanup kill_group = [&]() {
+        if (child_pid > 0) {
+            // Reap the detached process group so the grandchild sleep does not outlive the test.
+            kill(-child_pid, SIGKILL);
+        }
+    };
+
+    absl::Notification saw_parent_output;
+    absl::Notification exited;
+    int64_t observed_status = -1;
+    std::string collected_output;
+    std::string output_at_exit;
+    std::unique_ptr<ManagedProcess> active_child;
+    const absl::Time launch_start = absl::Now();
+
+    absl::Status launch_status = loop_->PostAndWait([&]() -> absl::Status {
+        LaunchConfig config;
+        config.exe_path = "/bin/sh";
+        // Spawn a background grandchild inheriting stdout/stderr for 5s (without
+        // reopening `/dev/stdout`, which fails with `ENXIO` on Linux socketpairs),
+        // write output from the shell, and exit immediately with status 9.
+        config.args = {
+            "-c",
+            "(\"$0\" --sleep=5s; printf 'after-timeout\\n') & "
+            "printf 'parent-before-timeout\\n'; exit 9",
+            sleep_exe_.string(),
+        };
+        config.new_process_group = true;
+        config.stdio_mode = LaunchConfig::StdioMode::kPipe;
+        config.redirect_stderr_to_stdout = true;
+        config.pipe_stdout_callback = [&](std::string_view chunk) {
+            collected_output.append(chunk);
+            if (!saw_parent_output.HasBeenNotified() &&
+                collected_output.find("parent-before-timeout\n") != std::string::npos) {
+                saw_parent_output.Notify();
+            }
+        };
+        auto proc = launcher_->Launch(config, [&](int64_t status, int /*term_signal*/) {
+            observed_status = status;
+            output_at_exit = collected_output;
+            active_child.reset();
+            exited.Notify();
+        });
+        if (!proc.ok()) {
+            return proc.status();
+        }
+        active_child = *std::move(proc);
+        child_pid = active_child->GetPid();
+        return absl::OkStatus();
+    });
+    ASSERT_THAT(launch_status, absl_testing::IsOk());
+    ASSERT_TRUE(saw_parent_output.WaitForNotificationWithTimeout(kExitTimeout));
+
+    // Wait until the shell process itself has exited and been reaped by libuv
+    // while the grandchild still holds the pipe open, then verify `Kill()`
+    // during the 200 ms pipe drain window is a safe no-op on the reaped PID.
+    const absl::Time reap_deadline = absl::Now() + kExitTimeout;
+    while (kill(child_pid, 0) == 0 && !exited.HasBeenNotified() && absl::Now() < reap_deadline) {
+        absl::SleepFor(absl::Milliseconds(2));
+    }
+    ASSERT_THAT(loop_->PostAndWait([&]() {
+        if (active_child != nullptr) {
+            active_child->Kill(SIGTERM);
+        }
+    }),
+                absl_testing::IsOk());
+
+    // The 200 ms drain timer must deliver exit well before the 5s grandchild finishes.
+    ASSERT_TRUE(exited.WaitForNotificationWithTimeout(absl::Seconds(2)));
+    const absl::Duration elapsed = absl::Now() - launch_start;
+    EXPECT_GE(elapsed, absl::Milliseconds(150));
+    EXPECT_EQ(observed_status, 9);
+    EXPECT_THAT(output_at_exit, HasSubstr("parent-before-timeout\n"));
+    EXPECT_THAT(output_at_exit, testing::Not(HasSubstr("after-timeout")));
+
+    if (child_pid > 0) {
+        kill(-child_pid, SIGKILL);
+        child_pid = 0;
+    }
 }
 #endif
 

@@ -22,6 +22,7 @@
 #include "absl/status/statusor.h"
 
 #include "goldfish/async/launch_config.h"
+#include "output_buffer.h"
 
 namespace goldfish::launcher::device_hub {
 
@@ -59,6 +60,9 @@ struct LaunchOptions {
     // When true, inherit launcher stdio so Device Hub startup diagnostics are
     // visible under `-verbose`.
     bool verbose = false;
+    // Optional callback invoked on the event loop thread with raw stdout/stderr
+    // chunks when `verbose` is false. Ignored when `verbose` is true.
+    ::goldfish::async::LaunchConfig::OutputCallback output_callback;
 };
 
 // Builds the subprocess configuration for launching Android Device Hub in
@@ -73,11 +77,16 @@ absl::StatusOr<::goldfish::async::LaunchConfig> BuildEmbeddedLaunchConfig(
         const LaunchOptions& options);
 
 // Classifies and logs Android Device Hub process termination for a standalone
-// windowed session.
-ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress);
+// windowed session, logging any captured `[android-device-hub]` output at
+// `LOG(ERROR)` on unexpected exit.
+ExitOutcome ClassifyWindowedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress,
+                                 const android::goldfish::OutputBuffer::Contents& output);
 
 // Logs process termination for the embedded Android Studio Extended Controls
-// helper without treating helper crashes or exits as fatal to the emulator.
-void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress);
+// helper without treating helper crashes or exits as fatal to the emulator,
+// logging any captured `[android-device-hub]` output at `LOG(WARNING)` on
+// unexpected exit.
+void LogEmbeddedExit(int64_t exit_status, int term_signal, bool shutdown_in_progress,
+                     const android::goldfish::OutputBuffer::Contents& output);
 
 }  // namespace goldfish::launcher::device_hub
