@@ -74,6 +74,20 @@ GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
 }
 
 absl::Status GpuDevice::initialize(const EmulatorConfig& emulator) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto& ff = emulator.feature_flags();
+    if (ff.IsEnabled(S::MINIGBM) && !ff.IsEnabled(S::GUEST_ANGLE)) {
+        return absl::InvalidArgumentError(
+                ff.IsOverridden(S::GUEST_ANGLE)
+                        ? "GuestAngle feature is required when Minigbm is enabled and cannot be "
+                          "disabled; remove the GuestAngle override (e.g. -feature -GuestAngle or "
+                          "advancedFeatures.ini) or disable Minigbm on API < 37."
+                        : "GuestAngle feature is required when Minigbm is enabled, but is not "
+                          "enabled by the system image, host advancedFeatures.ini, or feature "
+                          "patterns; enable GuestAngle (e.g. -feature GuestAngle) or omit "
+                          "Minigbm.");
+    }
+
     LOG(INFO) << "Using virtio-gpu device: virtio-gpu-gfxstream";
 
     const ::goldfish::gpu::GpuSelection& selection = emulator.gpu_selection();
@@ -234,7 +248,8 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     }
 
     // Snapshots can also be taken at runtime (gRPC, console), not only at exit.
-    // VulkanSnapshots is only enabled on virtio-gpu-gfxstream; legacy
+    // VulkanSnapshots defaults on via FeatureFlags whenever Minigbm is enabled
+    // (unless explicitly overridden off or disabled with -no-snapshot); legacy
     // goldfish_pipe keeps VulkanSnapshots disabled.
     if (!legacy_goldfish_gpu && mSnapshotDevice.snapshots_enabled() &&
         ff.IsEnabled(S::VULKAN_SNAPSHOTS)) {

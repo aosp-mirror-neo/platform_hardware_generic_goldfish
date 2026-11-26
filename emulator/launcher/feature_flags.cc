@@ -623,6 +623,8 @@ absl::StatusOr<FeatureFlags> FeatureFlags::Create(const Options& options) {
         const auto it = map.find(feature);
         return it != map.end() && it->second == FeatureStatus::On;
     };
+    flags.host_vulkan_snapshots_default_ =
+            is_enabled_in(host_ini_map, android_studio::EmulatorFeatureFlagState::VULKAN_SNAPSHOTS);
     for (auto& [feature, state] : flags.features_) {
         if (IsGuestFeature(feature)) {
             state.is_enabled_by_guest = is_enabled_in(guest_ini_map, feature);
@@ -669,6 +671,8 @@ absl::StatusOr<FeatureFlags> FeatureFlags::Create(const Options& options) {
             LoadPatternsWithFallback(options.cached_patterns_path, options.default_patterns_path);
     if (flags.patterns_.has_value()) {
         flags.ApplyFeaturePatterns();
+    } else {
+        flags.SyncMinigbmVulkanSnapshotsDefault();
     }
 
     return flags;
@@ -783,6 +787,15 @@ void FeatureFlags::ApplyFeatureAction(std::string_view name, bool enable) {
     }
 }
 
+void FeatureFlags::SyncMinigbmVulkanSnapshotsDefault() {
+    using S = android_studio::EmulatorFeatureFlagState;
+    // Default VulkanSnapshots on whenever Minigbm is enabled (unless explicitly
+    // overridden via user INI, AVD config, env, or -feature); if a feature pattern
+    // later disables Minigbm, restore the host INI default for VulkanSnapshots.
+    SetIfNotOverridden(S::VULKAN_SNAPSHOTS,
+                       host_vulkan_snapshots_default_ || IsEnabled(S::MINIGBM));
+}
+
 void FeatureFlags::ApplyFeaturePatterns() {
     if (!patterns_.has_value()) {
         return;
@@ -804,6 +817,7 @@ void FeatureFlags::ApplyFeaturePatterns() {
             ApplyFeatureAction(emulator_features::Feature_Name(action.feature()), action.enable());
         }
     }
+    SyncMinigbmVulkanSnapshotsDefault();
 }
 
 void FeatureFlags::ApplyHostFeaturePatterns(const HostInfo& host_info) {
