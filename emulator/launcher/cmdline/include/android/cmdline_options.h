@@ -166,6 +166,9 @@ OPT_PARAM(audio, "<backend>", "use specific audio backend")
 OPT_PARAM_OBSOLETE(radio, "<device>")
 OPT_PARAM(port, "<port>", "TCP port that will be used for the console")
 OPT_PARAM(ports, "<consoleport>,<adbport>", "TCP ports used for the console and adb bridge")
+OPT_PARAM(ports_search_range, "<start>,<end>",
+          "half-open TCP port range [start, end) searched for a free console port "
+          "(default 5554,5585)")
 OPT_PARAM(modem_simulator_port, "<port>", "TCP port that will be used for android modem simulator")
 OPT_PARAM(onion, "<image>", "use overlay PNG image over screen")
 OPT_PARAM(onion_alpha, "<%age>", "specify onion-skin translucency")

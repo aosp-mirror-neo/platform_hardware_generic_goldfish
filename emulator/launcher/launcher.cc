@@ -29,6 +29,7 @@
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
@@ -75,6 +76,68 @@
 
 namespace android::goldfish {
 namespace {
+
+constexpr int kMinTcpPort = 1;
+constexpr int kMaxTcpPort = 65535;
+constexpr int kMaxPortsRangeStart = kMaxTcpPort - 1;
+constexpr int kMinPortsRangeEnd = kMinTcpPort + 1;
+constexpr int kDefaultPortsRangeStart = 5554;
+constexpr int kDefaultPortsRangeEnd = 5585;
+
+static_assert(kDefaultPortsRangeStart >= kMinTcpPort &&
+              kDefaultPortsRangeStart <= kMaxPortsRangeStart);
+static_assert(kDefaultPortsRangeEnd >= kMinPortsRangeEnd && kDefaultPortsRangeEnd <= kMaxTcpPort);
+static_assert(kDefaultPortsRangeStart < kDefaultPortsRangeEnd);
+
+struct PortRange {
+    int start = -1;
+    int end = -1;
+};
+
+// Parses and validates "-ports-search-range <start>,<end>" (half-open
+// [start, end)), returning the default range [5554, 5585) when raw_value is
+// null.
+absl::StatusOr<PortRange> ParsePortsSearchRangeOption(const char* raw_value) {
+    if (raw_value == nullptr) {
+        return PortRange{.start = kDefaultPortsRangeStart, .end = kDefaultPortsRangeEnd};
+    }
+    const std::vector<std::string_view> parts = absl::StrSplit(raw_value, ',');
+    if (parts.size() != 2) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse -ports-search-range '", raw_value,
+                             "': expected '<start>,<end>' (e.g. 5554,5585)."));
+    }
+    PortRange range;
+    if (!absl::SimpleAtoi(parts[0], &range.start)) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse start port from -ports-search-range '", raw_value,
+                             "': expected an integer TCP port in [", kMinTcpPort, ", ",
+                             kMaxPortsRangeStart, "]."));
+    }
+    if (!absl::SimpleAtoi(parts[1], &range.end)) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse end port from -ports-search-range '", raw_value,
+                             "': expected an integer TCP port in [", kMinPortsRangeEnd, ", ",
+                             kMaxTcpPort, "]."));
+    }
+    if (range.start < kMinTcpPort || range.start > kMaxPortsRangeStart) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Invalid -ports-search-range start value ", range.start,
+                             ": port must be in [", kMinTcpPort, ", ", kMaxPortsRangeStart, "]."));
+    }
+    if (range.end < kMinPortsRangeEnd || range.end > kMaxTcpPort) {
+        return absl::InvalidArgumentError(absl::StrCat("Invalid -ports-search-range end value ",
+                                                       range.end, ": port must be in [",
+                                                       kMinPortsRangeEnd, ", ", kMaxTcpPort, "]."));
+    }
+    if (range.start >= range.end) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Invalid -ports-search-range [", range.start, ", ", range.end,
+                             "): start (", range.start, ") must be less than end (", range.end,
+                             ") so at least one console/ADB port pair fits in the range."));
+    }
+    return range;
+}
 
 absl::Status send_emulator_grpc_shutdown(int serial_number,
                                          const std::filesystem::path& discovery_directory) {
@@ -367,16 +430,25 @@ class Launcher {
     }
 
     absl::Status hunt_for_free_telnet_port(
-            ::goldfish::telnet::LegacyConsoleController& console_controller) {
-        constexpr int kStartingPort = 5554;
-        for (int port = kStartingPort; port < 5585; port += 2) {
+            ::goldfish::telnet::LegacyConsoleController& console_controller,
+            const PortRange ports_range) {
+        int port = ports_range.start;
+        for (; port < ports_range.end; port += 2) {
             if (auto s = console_controller.Start(port); s.ok()) {
                 ports_.serial_number = port;
                 ports_.adb_port = port + 1;
                 return absl::OkStatus();
             }
         }
-        return absl::UnavailableError("No available emulator serial console port (5554-5584)");
+        const int last_console_port = port - 2;
+        const std::string probed_ports =
+                ports_range.start == last_console_port
+                        ? absl::StrCat(ports_range.start)
+                        : absl::StrCat(ports_range.start, "-", last_console_port);
+        return absl::UnavailableError(absl::StrCat(
+                "No available emulator serial console port (", probed_ports, ") in range [",
+                ports_range.start, ", ", ports_range.end,
+                "). Close a running emulator or adjust -ports-search-range (or pass -port)."));
     }
 
     absl::Status setup_emulator_ports(const AndroidOptions& opts,
@@ -418,7 +490,9 @@ class Launcher {
                 return s;
             }
         } else {
-            RETURN_IF_ERROR(hunt_for_free_telnet_port(*console_controller));
+            ASSIGN_OR_RETURN(const PortRange ports_range,
+                             ParsePortsSearchRangeOption(opts.ports_search_range));
+            RETURN_IF_ERROR(hunt_for_free_telnet_port(*console_controller, ports_range));
         }
 
         if (ports_.adb_port < 5555 || ports_.adb_port > 5585) {

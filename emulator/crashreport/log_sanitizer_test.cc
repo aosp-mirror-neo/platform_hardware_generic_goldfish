@@ -70,6 +70,7 @@ constexpr auto kSafeDiagnosticParamFlags = std::to_array<std::string_view>({
     "partition_size",
     "port",
     "ports",
+    "ports_search_range",
     "quit_after_boot",
     "renderer_features",
     "scale",

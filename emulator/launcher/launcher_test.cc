@@ -1413,6 +1413,256 @@ TEST_F(LauncherTest, HuntsForFreePort) {
     trigger.join();
 }
 
+TEST_F(LauncherTest, HuntsForFreePortWithCustomPortsSearchRange) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("5558,5585");
+
+    // Ports below range start (e.g. 5554, 5556) must not be probed.
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5554), _, _)).Times(0);
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5556), _, _)).Times(0);
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5558), _, _))
+            .Times(2)
+            .WillRepeatedly(Return(std::make_shared<MockAsyncSocketServer>()));
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(testing::Contains(testing::HasSubstr("avdstart")),
+                                   testing::Contains(testing::HasSubstr("serial_number=5558")),
+                                   testing::Contains(testing::HasSubstr("adb_port=5559")))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    RunLauncher(std::move(avd));
+    trigger.join();
+}
+
+TEST_F(LauncherTest, HuntsForFreePortSkipsBusyPortsInCustomRange) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("5600,5605");
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5554), _, _)).Times(0);
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5600), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5602), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5604), _, _))
+            .Times(2)
+            .WillRepeatedly(Return(std::make_shared<MockAsyncSocketServer>()));
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(testing::Contains(testing::HasSubstr("avdstart")),
+                                   testing::Contains(testing::HasSubstr("serial_number=5604")),
+                                   testing::Contains(testing::HasSubstr("adb_port=5605")))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    RunLauncher(std::move(avd));
+    trigger.join();
+}
+
+TEST_F(LauncherTest, ReturnsUnavailableWhenDefaultPortsSearchRangeIsExhausted) {
+    auto avd = CreateMockAvd();
+
+    // Default range is [5554, 5585): probes even ports 5554..5584, never 5586.
+    for (int port = 5554; port < 5585; port += 2) {
+        EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(port), _, _))
+                .WillOnce(Return(nullptr));
+    }
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5586), _, _)).Times(0);
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               testing::AllOf(testing::HasSubstr("(5554-5584)"),
+                                                              testing::HasSubstr("[5554, 5585)"))));
+}
+
+TEST_F(LauncherTest, ReturnsUnavailableWhenCustomPortsSearchRangeIsExhausted) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("5558,5562");
+
+    // Loop checks port < ports_range.end (5558 and 5560); 5562 must not be probed.
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5558), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5560), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5562), _, _)).Times(0);
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               testing::AllOf(testing::HasSubstr("(5558-5560)"),
+                                                              testing::HasSubstr("[5558, 5562)"))));
+}
+
+TEST_F(LauncherTest, ReturnsUnavailableAtUpperTcpPortBoundary) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("65534,65535");
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(65534), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status,
+                absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                       testing::AllOf(testing::HasSubstr("(65534)"),
+                                                      testing::HasSubstr("[65534, 65535)"))));
+}
+
+TEST_F(LauncherTest, ReturnsUnavailableAtLowerTcpPortBoundary) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("1,2");
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(1), _, _)).WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(3), _, _)).Times(0);
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               testing::AllOf(testing::HasSubstr("(1)"),
+                                                              testing::HasSubstr("[1, 2)"))));
+}
+
+TEST_F(LauncherTest, HuntsForFreePortWithOddStartStepsByTwo) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("5555,5558");
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5555), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5557), _, _))
+            .WillOnce(Return(nullptr));
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5559), _, _)).Times(0);
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               testing::AllOf(testing::HasSubstr("(5555-5557)"),
+                                                              testing::HasSubstr("[5555, 5558)"))));
+}
+
+TEST_F(LauncherTest, HuntsForFreePortAtUpperTcpPortBoundary) {
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>("65534,65535");
+    // Avoid default gRPC port derivation (serial_number + 3000 = 68534 > 65535).
+    opts.no_grpc = 1;
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(65534), _, _))
+            .Times(2)
+            .WillRepeatedly(Return(std::make_shared<MockAsyncSocketServer>()));
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(testing::Contains(testing::HasSubstr("avdstart")),
+                                   testing::Contains(testing::HasSubstr("serial_number=65534")),
+                                   testing::Contains(testing::HasSubstr("adb_port=65535")))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    RunLauncher(std::move(avd));
+    trigger.join();
+}
+
+TEST_F(LauncherTest, ExplicitPortOptionTakesPrecedenceOverPortsSearchRange) {
+    auto avd = CreateMockAvd();
+    opts.port = const_cast<char*>("5562");
+    opts.ports_search_range = const_cast<char*>("5600,5610");
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5600), _, _)).Times(0);
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, IsPort(5562), _, _))
+            .Times(2)
+            .WillRepeatedly(Return(std::make_shared<MockAsyncSocketServer>()));
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(testing::Contains(testing::HasSubstr("avdstart")),
+                                   testing::Contains(testing::HasSubstr("serial_number=5562")),
+                                   testing::Contains(testing::HasSubstr("adb_port=5563")))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    RunLauncher(std::move(avd));
+    trigger.join();
+}
+
+struct InvalidPortsSearchRangeCase {
+    std::string name;
+    const char* ports_search_range;
+    std::string expected_message_substr;
+};
+
+class InvalidPortsSearchRangeTest
+        : public LauncherTest,
+          public testing::WithParamInterface<InvalidPortsSearchRangeCase> {};
+
+TEST_P(InvalidPortsSearchRangeTest, ReturnsInvalidArgumentWithoutProbingPorts) {
+    const auto& tc = GetParam();
+    auto avd = CreateMockAvd();
+    opts.ports_search_range = const_cast<char*>(tc.ports_search_range);
+
+    EXPECT_CALL(*mock_socket_factory, CreateServer(_, _, _, _)).Times(0);
+    EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
+
+    absl::StatusOr<int> status = RunLauncherStatus(std::move(avd));
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                               testing::HasSubstr(tc.expected_message_substr)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        PortsSearchRangeValidation, InvalidPortsSearchRangeTest,
+        testing::Values(
+                InvalidPortsSearchRangeCase{"Empty", "", "<start>,<end>"},
+                InvalidPortsSearchRangeCase{"MissingEnd", "5558", "<start>,<end>"},
+                InvalidPortsSearchRangeCase{"TooManyValues", "5558,5585,5590", "<start>,<end>"},
+                InvalidPortsSearchRangeCase{"EmptyStart", ",5585", "start port"},
+                InvalidPortsSearchRangeCase{"EmptyEnd", "5558,", "end port"},
+                InvalidPortsSearchRangeCase{"NonNumericStart", "not-a-port,5585", "start port"},
+                InvalidPortsSearchRangeCase{"StartOverflow", "99999999999,5585", "start port"},
+                InvalidPortsSearchRangeCase{"NonNumericEnd", "5554,not-a-port", "end port"},
+                InvalidPortsSearchRangeCase{"BracketSyntax", "[5558, 5585)", "start port"},
+                InvalidPortsSearchRangeCase{"StartZero", "0,5585", "start value"},
+                InvalidPortsSearchRangeCase{"StartNegative", "-5,5585", "start value"},
+                InvalidPortsSearchRangeCase{"StartAtMaxTcpPort", "65535,65535", "start value"},
+                InvalidPortsSearchRangeCase{"StartAboveMax", "65536,65535", "start value"},
+                InvalidPortsSearchRangeCase{"EndZero", "5554,0", "end value"},
+                InvalidPortsSearchRangeCase{"EndAtMinTcpPort", "1,1", "end value"},
+                InvalidPortsSearchRangeCase{"EndAboveMax", "5554,65536", "end value"},
+                InvalidPortsSearchRangeCase{"StartEqualsEnd", "5560,5560", "must be less than"},
+                InvalidPortsSearchRangeCase{"StartGreaterThanEnd", "5585,5554",
+                                            "must be less than"}),
+        [](const testing::TestParamInfo<InvalidPortsSearchRangeCase>& info) {
+            return info.param.name;
+        });
+
 TEST_F(LauncherTest, RespectsNoSnapshotUpdateTimeFlag) {
     opts.no_snapshot_update_time = true;
     auto avd = CreateMockAvd();
