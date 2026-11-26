@@ -344,7 +344,7 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
     hw.hw_lcd_height = 2400;
 
     // Default flags: GuestVulkanOnly, VulkanNativeSwapchain, VulkanVirtualQueue,
-    // VulkanSnapshots, VulkanUseDedicatedAhbMemoryType enabled;
+    // Minigbm, VulkanSnapshots, VulkanUseDedicatedAhbMemoryType enabled;
     // VulkanBatchedDescriptorSetUpdate disabled.
     {
         FakeEmulator emu;
@@ -361,6 +361,7 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
                                 AllOf(HasSubstr("GuestVulkanOnly:enabled"),
                                       HasSubstr("VulkanNativeSwapchain:enabled"),
                                       HasSubstr("VulkanVirtualQueue:enabled"),
+                                      HasSubstr("Minigbm:enabled"),
                                       HasSubstr("VulkanSnapshots:enabled"),
                                       HasSubstr("VulkanBatchedDescriptorSetUpdate:disabled"),
                                       HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled"),
@@ -411,28 +412,28 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
                               HasSubstr("VulkanProtectedMemoryEmulation:enabled"))));
     }
 
-    // With skiagl, VulkanVirtualQueue is disabled by default unless explicitly overridden on;
-    // with graphite, VulkanVirtualQueue is enabled with default feature flags.
+    // VulkanVirtualQueue follows its feature flag regardless of systemui_renderer (skiagl or
+    // graphite).
     {
         char skiagl[] = "skiagl";
+        FakeEmulator skiagl_on_emu(AndroidOptions{.systemui_renderer = skiagl});
+        EXPECT_CALL(skiagl_on_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(skiagl_on_emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+
+        SnapshotDevice snapshot_dev;
+        EXPECT_OK(snapshot_dev.initialize(skiagl_on_emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(skiagl_on_emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(skiagl_on_emu.config()),
+                    ElementsAre(Eq("-device"), HasSubstr("VulkanVirtualQueue:enabled")));
+
         FakeEmulator skiagl_off_emu(AndroidOptions{.systemui_renderer = skiagl});
+        skiagl_off_emu.feature_flags().SetEnabledOverride(S::VULKAN_VIRTUAL_QUEUE, false);
         EXPECT_CALL(skiagl_off_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
         EXPECT_CALL(skiagl_off_emu.mock_avd(), GetContentPath())
                 .WillRepeatedly(Return(avd_content));
-
-        SnapshotDevice snapshot_dev;
-        EXPECT_OK(snapshot_dev.initialize(skiagl_off_emu.config()));
-        GpuDevice dev("gpu0", snapshot_dev);
-        EXPECT_OK(dev.initialize(skiagl_off_emu.config()));
         EXPECT_THAT(dev.getQemuParameters(skiagl_off_emu.config()),
                     ElementsAre(Eq("-device"), Not(HasSubstr("VulkanVirtualQueue:enabled"))));
-
-        FakeEmulator skiagl_on_emu(AndroidOptions{.systemui_renderer = skiagl});
-        skiagl_on_emu.feature_flags().SetEnabledOverride(S::VULKAN_VIRTUAL_QUEUE, true);
-        EXPECT_CALL(skiagl_on_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
-        EXPECT_CALL(skiagl_on_emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
-        EXPECT_THAT(dev.getQemuParameters(skiagl_on_emu.config()),
-                    ElementsAre(Eq("-device"), HasSubstr("VulkanVirtualQueue:enabled")));
 
         char graphite[] = "graphite";
         FakeEmulator graphite_emu(AndroidOptions{.systemui_renderer = graphite});
@@ -492,7 +493,8 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
     EXPECT_THAT(params, testing::Contains(HasSubstr("RefCountPipe:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("YuvCache:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("HostComposition:enabled")));
-    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanVirtualQueue:enabled"))));
+    EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanVirtualQueue:enabled")));
+    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("Minigbm:enabled"))));
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
     EXPECT_THAT(params,
@@ -533,7 +535,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled")));
         EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
         EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
-        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanVirtualQueue:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanVirtualQueue:enabled")));
     }
 
     // -no-snapshot omits VulkanSnapshots:enabled on legacy goldfish_pipe.
@@ -779,6 +781,7 @@ TEST(GpuDeviceTest, Api36WithMinigbmFeatureUsesVirtioGpuGfxstream) {
     EXPECT_THAT(params[1], HasSubstr("Vulkan:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanSnapshots:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanVirtualQueue:enabled"));
+    EXPECT_THAT(params[1], HasSubstr("Minigbm:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled"));
     EXPECT_THAT(params[1], Not(HasSubstr("HostComposition:enabled")));
 }
