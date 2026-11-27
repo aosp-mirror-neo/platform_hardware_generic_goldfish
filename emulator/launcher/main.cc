@@ -643,6 +643,7 @@ MainResult RunMain(int argc, char** argv) {
         .feature_flags = *feature_flags,
         .reporter = *reporter,
         .lock_options = {.read_only = opts.read_only != 0},
+        .tmp_directory = user_paths->tmp_directory,
         .host_gpus = std::move(host_gpus),
     });
     if (auto* exit = std::get_if<android::goldfish::PrelaunchExit>(&prelaunch)) {

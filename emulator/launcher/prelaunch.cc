@@ -106,8 +106,8 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         return PrelaunchExit{.exit_code = 1};
     }
 
-    if (const absl::Status prep_status =
-                inputs.avd.PrepareWritableState(AvdWritableOptions::From(inputs.opts));
+    if (const absl::Status prep_status = inputs.avd.PrepareWritableState(
+                AvdWritableOptions::From(inputs.opts, std::move(inputs.tmp_directory)));
         !prep_status.ok()) {
         LOG(ERROR) << "Failed to prepare "
                    << (inputs.opts.read_only ? "read-only session" : "writable state")

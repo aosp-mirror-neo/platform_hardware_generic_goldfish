@@ -31,6 +31,7 @@
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/status/status_matcher_macros.h"
+#include "goldfish/file/file.h"
 
 using android::base::TestSystem;
 using android::base::TestTempDir;
@@ -44,6 +45,7 @@ class InputPathsTest : public ::testing::Test {
     void SetUp() override {
         sys_ = std::make_unique<TestSystem>("/ignored", "/home");
         tmp_ = sys_->GetTempRoot();
+        sys_->EnvSet("ANDROID_TMP", (tmp_->Path() / "android_tmp").string());
         // TestSystem home is /home, but it's not created automatically in the temp root
         // as a subpath.
         // Actually, TestSystem redirects everything starting with / to its temp root.
@@ -90,6 +92,8 @@ TEST_F(InputPathsTest, ResolveUserPaths) {
 #else
     EXPECT_EQ(paths.discovery_directory, user_dir / "avd" / "running");
 #endif
+    EXPECT_EQ(paths.tmp_directory, tmp_->Path() / "android_tmp");
+    EXPECT_TRUE(base::file::is_dir(paths.tmp_directory));
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsWithoutSdkRoot) {
@@ -117,9 +121,14 @@ TEST_F(InputPathsTest, ResolveUserPathsWithoutSdkRoot) {
 #else
     EXPECT_EQ(paths.discovery_directory, user_dir / "avd" / "running");
 #endif
+    EXPECT_EQ(paths.tmp_directory, tmp_->Path() / "android_tmp");
+    EXPECT_TRUE(base::file::is_dir(paths.tmp_directory));
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
     const fs::path home_dir = tmp_->Path() / "测试_🚀_é";
     const fs::path shared_user_dir = home_dir / ".android";
     const fs::path avd_root = shared_user_dir / "avd";
@@ -134,6 +143,34 @@ TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden
     ASSERT_OK_AND_ASSIGN(const UserPaths paths, ResolveUserPaths(tmp_->Path(), false));
     EXPECT_EQ(paths.user_directory, shared_user_dir);
     EXPECT_TRUE(paths.is_shared_user_directory);
+
+    const fs::path non_ascii_tmp = home_dir / "tmp_dir";
+    sys_->EnvSet("ANDROID_TMP", non_ascii_tmp.string());
+    ASSERT_OK_AND_ASSIGN(const UserPaths non_ascii_paths, ResolveUserPaths(tmp_->Path(), false));
+    EXPECT_EQ(non_ascii_paths.tmp_directory, non_ascii_tmp);
+    EXPECT_TRUE(base::file::is_dir(non_ascii_tmp));
+}
+
+TEST_F(InputPathsTest, ResolveUserPathsFailsWhenTmpDirectoryIsRegularFile) {
+    const fs::path user_dir = tmp_->Path() / "user_home";
+    const fs::path avd_root = tmp_->Path() / "avd_root";
+    const fs::path runtime_dir = tmp_->Path() / "runtime";
+    const fs::path bad_tmp_file = tmp_->Path() / "bad_tmp_file";
+
+    tmp_->MakeSubDir("user_home");
+    tmp_->MakeSubDir("avd_root");
+    tmp_->MakeSubDir("avd_root/avd");
+    tmp_->MakeSubDir("runtime");
+    WriteToFile(bad_tmp_file, "not a directory");
+
+    sys_->EnvSet("ANDROID_EMULATOR_HOME", user_dir.string());
+    sys_->EnvSet("ANDROID_AVD_HOME", avd_root.string());
+    sys_->EnvSet("XDG_RUNTIME_DIR", runtime_dir.string());
+    sys_->EnvSet("ANDROID_TMP", bad_tmp_file.string());
+
+    EXPECT_THAT(ResolveUserPaths(tmp_->Path(), false),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       testing::HasSubstr("ANDROID_TMP")));
 }
 
 TEST_F(InputPathsTest, ResolveSystemImagePaths) {

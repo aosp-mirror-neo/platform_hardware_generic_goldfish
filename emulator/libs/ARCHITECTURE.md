@@ -39,9 +39,10 @@
 ### Data Structures, Files & Config
 | Library | Description | Documentation |
 | :--- | :--- | :--- |
-| **file** | Cross-platform file helpers (`cp_file`, atomic writes, `ScopedFd`, cross-process file locks). | [Architecture](file/ARCHITECTURE.md) |
+| **file** | Cross-platform file helpers (`cp_file`, atomic writes, `ScopedFd`, cross-process file locks, `EnsurePrivateDir`, `ScopedTempDir`). | [Architecture](file/ARCHITECTURE.md) |
 | **ini_file** | Key-value `.ini` configuration parser and serializer (`IniFile`). | [Architecture](ini_file/ARCHITECTURE.md) |
 | **discovery** | Running-emulator `pid_<pid>.ini` discovery file advertisement. | [Architecture](discovery/ARCHITECTURE.md) |
+| **config_dirs** | Host SDK, AVD, user config, and ephemeral temp root discovery (`ConfigDirs`). | [Architecture](config_dirs/ARCHITECTURE.md) |
 | **hardware_config** | Hardware properties parser and memory layout configuration. | [Architecture](hardware_config/ARCHITECTURE.md) |
 | **file_system_watcher** | Cross-platform directory monitoring and filesystem notifications. | [Architecture](file_system_watcher/ARCHITECTURE.md) |
 | **proto_data_store** | Atomic, fixed-size circular storage for Protobuf messages. | [Architecture](proto_data_store/ARCHITECTURE.md) |

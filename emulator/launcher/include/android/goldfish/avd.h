@@ -38,12 +38,14 @@ struct AvdWritableOptions {
     bool wipe_data = false;
     bool read_only = false;
     bool verbose = false;
+    fs::path tmp_directory;
 
-    static AvdWritableOptions From(const AndroidOptions& opts) {
+    static AvdWritableOptions From(const AndroidOptions& opts, fs::path tmp_directory) {
         return {
             .wipe_data = opts.wipe_data != 0,
             .read_only = opts.read_only != 0,
             .verbose = opts.verbose != 0,
+            .tmp_directory = std::move(tmp_directory),
         };
     }
 };

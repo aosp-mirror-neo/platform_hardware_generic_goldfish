@@ -24,11 +24,13 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
-        "//emulator/launcher:config_dirs",
         "//emulator/libs/base:array_size",
         "//emulator/libs/host-common",
         "//emulator/libs/logging:absl_c_bridge",
         "//emulator/libs/system",
+    ],
+    implementation_deps = [
+        "//emulator/libs/config_dirs",
     ],
 )
 

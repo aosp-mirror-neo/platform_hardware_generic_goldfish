@@ -3,9 +3,7 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 cc_library(
     name = "file",
-    srcs = [
-        "file.cc",
-    ] + select({
+    srcs = ["file.cc"] + select({
         "@platforms//os:windows": ["file_atomic_win.cc"],
         "//conditions:default": ["file_atomic_posix.cc"],
     }),
@@ -46,6 +44,63 @@ cc_library(
             ":posix_fd_io",
             ":scoped_fd",
         ],
+    }),
+)
+
+cc_library(
+    name = "private_dir",
+    srcs = ["private_dir.cc"],
+    hdrs = ["include/goldfish/file/private_dir.h"],
+    includes = ["include"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:advapi32.lib"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/status",
+    ],
+    implementation_deps = [
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ] + select({
+        "@platforms//os:windows": [
+            "//emulator/libs/windows:scoped_file_handle",
+            "//emulator/libs/windows:scoped_local_mem",
+            "//emulator/libs/windows:win32_security",
+            "//emulator/libs/windows:win32_utils",
+            "@aemu//windows:compat-hdrs",
+        ],
+        "//conditions:default": [
+            ":scoped_fd",
+            "//emulator/libs/system:eintr_wrapper",
+        ],
+    }),
+)
+
+cc_library(
+    name = "scoped_temp_dir",
+    srcs = ["scoped_temp_dir.cc"],
+    hdrs = ["include/goldfish/file/scoped_temp_dir.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//emulator/libs/base",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+    implementation_deps = [
+        ":file",
+        ":private_dir",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings:str_format",
+    ] + select({
+        "@platforms//os:windows": [
+            "@aemu//windows:compat-hdrs",
+        ],
+        "//conditions:default": [],
     }),
 )
 
@@ -172,10 +227,7 @@ cc_library(
 cc_test(
     name = "file_test",
     size = "small",
-    srcs = [
-        "file_atomic_test.cc",
-        "file_test.cc",
-    ],
+    srcs = ["file_test.cc"],
     deps = [
         ":file",
         "//emulator/libs/system:test-headers",
@@ -190,6 +242,56 @@ cc_test(
         "@platforms//os:windows": [],
         "//conditions:default": [":scoped_fd"],
     }),
+)
+
+cc_test(
+    name = "file_atomic_test",
+    size = "small",
+    srcs = ["file_atomic_test.cc"],
+    deps = [
+        ":file",
+        "//emulator/libs/system",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+    ],
+)
+
+cc_test(
+    name = "private_dir_test",
+    size = "small",
+    srcs = ["private_dir_test.cc"],
+    deps = [
+        ":file",
+        ":private_dir",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+    ] + select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_test(
+    name = "scoped_temp_dir_test",
+    size = "small",
+    srcs = ["scoped_temp_dir_test.cc"],
+    deps = [
+        ":file",
+        ":private_dir",
+        ":scoped_temp_dir",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+    ],
 )
 
 cc_test(
@@ -246,7 +348,11 @@ clang_tidy_test(
         ":file_lock",
         ":file_lock_test",
         ":posix_fd_io",
+        ":private_dir",
+        ":private_dir_test",
         ":scoped_fd",
+        ":scoped_temp_dir",
+        ":scoped_temp_dir_test",
         ":shared_file_lock",
         ":shared_file_lock_test",
     ],

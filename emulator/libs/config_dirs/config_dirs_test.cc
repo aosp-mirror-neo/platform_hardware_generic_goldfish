@@ -13,12 +13,17 @@
 // limitations under the License.
 #include "android/goldfish/config_dirs.h"
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 
+#include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 
 using android::base::TestSystem;
@@ -29,8 +34,8 @@ namespace fs = std::filesystem;
 
 TEST(ConfigDirs, getUserDirectoryDefault) {
     TestSystem sys("bin", "myhome");
-    fs::path kExpected = fs::path("myhome") / ".android";
-    EXPECT_THAT(ConfigDirs::GetUserDirectory(), testing::Eq(kExpected));
+    const fs::path expected = fs::path("myhome") / ".android";
+    EXPECT_THAT(ConfigDirs::GetUserDirectory(), testing::Eq(expected));
 }
 
 TEST(ConfigDirs, getUserDirectoryWithAndroidSdkHome) {
@@ -69,6 +74,51 @@ TEST(ConfigDirs, getSharedUserDirectoryReturnsEmptyWithoutHome) {
     TestSystem sys("bin", "");
     EXPECT_TRUE(ConfigDirs::GetSharedUserDirectory().empty());
     EXPECT_FALSE(ConfigDirs::GetUserDirectory().empty());
+}
+
+TEST(ConfigDirs, getTempDirectoryHonorsAndroidTmpThenTestTmpdirThenPlatformDefault) {
+    TestSystem sys("bin", "myhome");
+    const fs::path base = sys.GetTempRoot()->Path();
+    const fs::path ascii_android_tmp = base / "android_tmp_custom";
+    const fs::path ascii_test_tmpdir = base / "test_tmpdir_custom";
+
+    // 1. ANDROID_TMP takes highest precedence on all platforms (including Windows).
+    sys.EnvSet("ANDROID_TMP", (ascii_android_tmp.string() + "/"));
+    sys.EnvSet("TEST_TMPDIR", ascii_test_tmpdir.string());
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), ascii_android_tmp);
+
+    // 2. TEST_TMPDIR is used when ANDROID_TMP is unset, nesting under a private
+    // "android-tmp" child because Bazel creates $TEST_TMPDIR with mode 0777.
+    sys.EnvSet("ANDROID_TMP", "");
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), ascii_test_tmpdir / "android-tmp");
+
+    // 3. Platform per-user default when both ANDROID_TMP and TEST_TMPDIR are unset.
+    sys.EnvSet("TEST_TMPDIR", "");
+#ifdef _WIN32
+    EXPECT_EQ(ConfigDirs::GetTempDirectory().filename(), fs::path("AndroidEmulator"));
+#else
+    sys.EnvSet("USER", "alice");
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), fs::path("/tmp/android-alice"));
+
+    // Unset or unsafe USER falls back to numeric geteuid() rather than shared "unknown".
+    const std::string expected_uid_root =
+            absl::StrCat("/tmp/android-", static_cast<unsigned int>(::geteuid()));
+    sys.EnvSet("USER", "");
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), fs::path(expected_uid_root));
+    sys.EnvSet("USER", "../escape");
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), fs::path(expected_uid_root));
+#endif
+
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    const fs::path android_tmp = base / "android_tmp_测试_🚀_é";
+    const fs::path test_tmpdir = base / "test_tmpdir_测试_🚀_é";
+    sys.EnvSet("ANDROID_TMP", (android_tmp.string() + "/"));
+    sys.EnvSet("TEST_TMPDIR", test_tmpdir.string());
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), android_tmp);
+    sys.EnvSet("ANDROID_TMP", "");
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), test_tmpdir / "android-tmp");
 }
 
 TEST(ConfigDirs, getSdkRootDirectory) {

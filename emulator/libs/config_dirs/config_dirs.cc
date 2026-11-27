@@ -13,16 +13,29 @@
 // limitations under the License.
 #include "android/goldfish/config_dirs.h"
 
+#ifdef _WIN32
+#if defined(UNICODE) || defined(_UNICODE)
+#error We rely on UTF-8 codepage in the manifest
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include <algorithm>
 #include <filesystem>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
 
 #include "android/base/system.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 
 namespace android::goldfish {
 
@@ -41,6 +54,13 @@ constexpr std::string_view kAvdSubDir = "avd";
 bool IsReadableDir(const fs::path& path) {
     return !path.empty() && base::file::is_dir(path) && base::file::can_read(path);
 }
+
+#ifndef _WIN32
+bool IsSafeUserSegment(std::string_view user) {
+    return !user.empty() && user != "." && user != ".." &&
+           user.find('/') == std::string_view::npos && user.find('\0') == std::string_view::npos;
+}
+#endif
 
 }  // namespace
 
@@ -201,6 +221,39 @@ auto ConfigDirs::GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose)
 
     // Fall back to default installation location.
     return GetSdkRootDefault(verbose);
+}
+
+// static
+auto ConfigDirs::GetTempDirectory() -> fs::path {
+    auto* sys = System::Get();
+    if (std::string android_tmp = sys->EnvGet("ANDROID_TMP"); !android_tmp.empty()) {
+        return base::file::StripTrailingSeparators(fs::path(std::move(android_tmp)));
+    }
+    if (std::string test_tmpdir = sys->EnvGet("TEST_TMPDIR"); !test_tmpdir.empty()) {
+        // Bazel creates $TEST_TMPDIR with mode 0777 (non-sticky); return a
+        // dedicated child directory so EnsurePrivateDir() creates it with 0700.
+        return base::file::StripTrailingSeparators(fs::path(std::move(test_tmpdir))) /
+               "android-tmp";
+    }
+#ifdef _WIN32
+    DWORD len = ::GetTempPathA(0, nullptr);
+    if (len > 0) {
+        std::string buf(static_cast<size_t>(len), '\0');
+        const DWORD written = ::GetTempPathA(len, buf.data());
+        if (written > 0 && written <= len) {
+            buf.resize(static_cast<size_t>(written));
+            return base::file::StripTrailingSeparators(fs::path(std::move(buf))) /
+                   "AndroidEmulator";
+        }
+    }
+    return fs::path("C:\\Temp\\AndroidEmulator");
+#else
+    std::string user = sys->EnvGet("USER");
+    if (!IsSafeUserSegment(user)) {
+        user = absl::StrCat(static_cast<unsigned int>(::geteuid()));
+    }
+    return fs::path(absl::StrCat("/tmp/android-", user));
+#endif
 }
 
 // static
