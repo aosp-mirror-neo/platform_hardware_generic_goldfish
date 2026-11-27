@@ -15,9 +15,13 @@
 
 #include "goldfish/metrics/playstore_metrics_writer.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <sstream>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -100,6 +104,7 @@ absl::StatusOr<absl::Duration> ParseResp(std::string resp) {
 
 // `cancel` is called during the upload, which stops once it returns true.
 absl::StatusOr<absl::Duration> SendToPlaystore(const std::string& url, const LogRequest& req,
+                                               absl::Duration timeout,
                                                const std::function<bool()>& cancel) {
     VLOG(1) << "Making Clearcut POST: " << url << " - " << req.ShortDebugString();
     auto serialized = SerializeAndGzip(req);
@@ -112,7 +117,7 @@ absl::StatusOr<absl::Duration> SendToPlaystore(const std::string& url, const Log
         "Content-Encoding: gzip",
         "Content-Type: application/x-gzip",
     };
-    auto resp = http_client->Post(url, *serialized, kHeaders, kUploadTimeout, cancel);
+    auto resp = http_client->Post(url, *serialized, kHeaders, timeout, cancel);
     if (!resp.ok()) {
         return resp.status();
     }
@@ -125,24 +130,16 @@ absl::StatusOr<absl::Duration> SendToPlaystore(const std::string& url, const Log
 }  // namespace
 
 PlaystoreMetricsWriter::PlaystoreMetricsWriter(const std::string& playstore_url,
-                                               const std::string& user_id,
-                                               goldfish::async::EventLoop& event_loop)
-        : playstore_url_(playstore_url)
-        , user_id_(user_id)
-        , commit_timer_(event_loop.ScheduleRepeating(
-                  [this] {
-                      Commit();
-                      return true;
-                  },
-                  kCommitInterval, kCommitInterval)) {
+                                               const std::string& user_id)
+        : playstore_url_(playstore_url), user_id_(user_id) {
     // GetOsName() caches result on first call
     android::base::System::Get()->GetOsName();
 }
 
 PlaystoreMetricsWriter::~PlaystoreMetricsWriter() {
-    commit_timer_.reset();
+    // Does nothing if MetricsReporter::Shutdown() already started the budget.
     BeginShutdown(kShutdownUploadBudget);
-    Commit();
+    Flush();
 }
 
 void PlaystoreMetricsWriter::Write(MetricsEvent event) {
@@ -153,7 +150,7 @@ void PlaystoreMetricsWriter::Write(MetricsEvent event) {
         return;
     }
 
-    absl::MutexLock lock(&mutex_);
+    absl::MutexLock lock(mutex_);
     PushEvent(std::move(log_event));
 }
 
@@ -171,59 +168,79 @@ void PlaystoreMetricsWriter::PushEvent(wireless_android_play_playlog::LogEvent e
     current_bytes_ += message_length;
 }
 
-void PlaystoreMetricsWriter::Commit() {
+void PlaystoreMetricsWriter::Flush() {
     LogRequest request;
+    absl::Duration upload_timeout = kUploadTimeout;
     {
-        absl::MutexLock lock(&mutex_);
-        if (events_.empty() ||
-            absl::FromUnixMicros(android::base::System::Get()->GetUnixTimeUs()) < send_after_) {
+        absl::MutexLock lock(mutex_);
+        if (events_.empty()) {
             return;
         }
 
         // Once shutting down, upload only while time is left and no upload has failed. Otherwise
         // drop the events.
-        if (shutdown_upload_failed_ || absl::Now() >= shutdown_deadline_) {
+        const absl::Time now = absl::Now();
+        if (shutdown_upload_failed_ || now >= shutdown_deadline_) {
             VLOG(1) << "Shutting down: dropping " << events_.size() << " metrics events.";
             events_ = {};
             current_bytes_ = 0;
             return;
         }
 
+        if (absl::FromUnixMicros(android::base::System::Get()->GetUnixTimeUs()) < send_after_) {
+            return;
+        }
+
+        if (shutdown_deadline_ != absl::InfiniteFuture()) {
+            upload_timeout = std::max(absl::Milliseconds(1),
+                                      std::min(kUploadTimeout, shutdown_deadline_ - now));
+        }
+
         request = BuildBaseRequest(user_id_);
         while (!events_.empty()) {
-            request.add_log_event()->CopyFrom(events_.front());
+            request.add_log_event()->Swap(&events_.front());
             events_.pop();
         }
         current_bytes_ = 0;
     }
 
-    const auto wait_response =
-            SendToPlaystore(playstore_url_, request, [this] { return PastShutdownDeadline(); });
+    const auto wait_response = SendToPlaystore(playstore_url_, request, upload_timeout,
+                                               [this] { return PastShutdownDeadline(); });
 
-    absl::MutexLock lock(&mutex_);
-    if (!wait_response.ok()) {
-        if (shutdown_deadline_ != absl::InfiniteFuture()) {
-            // Shutting down: no retry, so a bad network can't hold up the exit.
-            shutdown_upload_failed_ = true;
-            VLOG(1) << "Shutting down: dropping " << request.log_event_size()
-                    << " metrics events, failed to send them: " << wait_response.status();
-        } else {
-            LOG(ERROR) << "Failed to upload metrics to Playstore (" << playstore_url_
-                       << "): " << wait_response.status();
-            // Queue the events again, so that the next Commit() retries them.
-            for (auto& event : *request.mutable_log_event()) {
-                PushEvent(std::move(event));
-            }
+    absl::MutexLock lock(mutex_);
+    if (wait_response.ok()) {
+        if (*wait_response > absl::ZeroDuration()) {
+            send_after_ = absl::FromUnixMicros(android::base::System::Get()->GetUnixTimeUs()) +
+                          *wait_response;
+            VLOG(1) << "Updated backoff for " << *wait_response;
         }
-    } else if (*wait_response > absl::ZeroDuration()) {
-        send_after_ = absl::FromUnixMicros(android::base::System::Get()->GetUnixTimeUs()) +
-                      *wait_response;
-        VLOG(1) << "Updated backoff until " << *wait_response;
+        return;
+    }
+
+    if (shutdown_deadline_ != absl::InfiniteFuture()) {
+        // Shutting down: no retry, so a bad network can't hold up the exit.
+        shutdown_upload_failed_ = true;
+        VLOG(1) << "Shutting down: dropping " << request.log_event_size()
+                << " metrics events, failed to send them: " << wait_response.status();
+        return;
+    }
+
+    // Expected when offline: warn once, not at every periodic upload.
+    if (!upload_failure_warned_) {
+        upload_failure_warned_ = true;
+        LOG(WARNING) << "Failed to upload metrics to Playstore: " << wait_response.status()
+                     << ". Will retry; further failures are not logged.";
+    } else {
+        VLOG(1) << "Failed to upload metrics to Playstore: " << wait_response.status();
+    }
+    // Queue the events again, so that the next Flush() retries them.
+    for (auto& event : *request.mutable_log_event()) {
+        PushEvent(std::move(event));
     }
 }
 
 void PlaystoreMetricsWriter::BeginShutdown(absl::Duration upload_budget) {
-    absl::MutexLock lock(&mutex_);
+    absl::MutexLock lock(mutex_);
     if (shutdown_deadline_ == absl::InfiniteFuture()) {
         shutdown_deadline_ = absl::Now() + upload_budget;
         VLOG(1) << "Shutting down: uploads get " << upload_budget << " in total, no retries.";
@@ -231,7 +248,7 @@ void PlaystoreMetricsWriter::BeginShutdown(absl::Duration upload_budget) {
 }
 
 bool PlaystoreMetricsWriter::PastShutdownDeadline() {
-    absl::MutexLock lock(&mutex_);
+    absl::MutexLock lock(mutex_);
     return absl::Now() >= shutdown_deadline_;
 }
 

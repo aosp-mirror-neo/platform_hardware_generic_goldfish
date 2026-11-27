@@ -482,9 +482,9 @@ MainResult RunMain(int argc, char** argv) {
     options.call_previous_handler = true;
     absl::InstallFailureSignalHandler(options);
 
-    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter and
-    // PlaystoreMetricsWriter register repeating timers on `event_loop` and
-    // cancel them when `reporter` is destroyed (including on early returns).
+    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter
+    // registers a repeating timer on `event_loop` and cancels it when
+    // `reporter` is destroyed (including on early returns).
     auto event_loop = goldfish::async::LibuvEventLoop::Create("LauncherLoop");
     auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
 

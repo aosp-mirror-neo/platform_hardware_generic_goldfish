@@ -21,8 +21,10 @@
 
 #include <cstring>
 
+#include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/log/globals.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
@@ -31,6 +33,8 @@
 #include "android/base/testing/test_system.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/http/web_server.h"
+#include "goldfish/metrics/configure_metrics_writer.h"
+#include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/tools/aemu_version.h"
 #include "google_logs_publishing.pb.h"
 #include "google_logs_response.pb.h"
@@ -51,7 +55,7 @@ class TestHttpServer {
 
     void Start(std::string response_body, Mode mode) {
         {
-            absl::MutexLock lock(&mutex_);
+            absl::MutexLock lock(mutex_);
             response_body_ = std::move(response_body);
             mode_ = mode;
         }
@@ -60,14 +64,14 @@ class TestHttpServer {
                     goldfish::http::HttpMethod::kPost, "/*",
                     [this](const goldfish::http::HttpRequest& req,
                            std::shared_ptr<goldfish::http::HttpResponseWriter> /*writer*/) {
-                        absl::MutexLock lock(&mutex_);
+                        absl::MutexLock lock(mutex_);
                         ++request_count_;
                         last_request_body_ = std::string(req.Body());
                         // Intentionally leave stream open without responding.
                     });
         } else {
             server_.OnPost("/*", [this](const goldfish::http::HttpRequest& req) {
-                absl::MutexLock lock(&mutex_);
+                absl::MutexLock lock(mutex_);
                 ++request_count_;
                 last_request_body_ = std::string(req.Body());
                 const auto status = (mode_ == Mode::kRespondError)
@@ -80,7 +84,7 @@ class TestHttpServer {
     }
 
     void SetMode(Mode mode) {
-        absl::MutexLock lock(&mutex_);
+        absl::MutexLock lock(mutex_);
         mode_ = mode;
     }
 
@@ -97,12 +101,21 @@ class TestHttpServer {
     }
 
     int GetRequestCount() {
-        absl::MutexLock lock(&mutex_);
+        absl::MutexLock lock(mutex_);
         return request_count_;
     }
 
+    // Waits until the server has received `count` requests.
+    bool WaitForRequests(int count, absl::Duration timeout) {
+        auto has_enough_requests = [this, count]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+            return request_count_ >= count;
+        };
+        absl::MutexLock lock(mutex_);
+        return mutex_.AwaitWithTimeout(absl::Condition(&has_enough_requests), timeout);
+    }
+
     std::string GetLastRequestBody() {
-        absl::MutexLock lock(&mutex_);
+        absl::MutexLock lock(mutex_);
         return last_request_body_;
     }
 
@@ -148,6 +161,15 @@ MetricsEvent CreateEvent(uint64_t time_ms) {
     return event;
 }
 
+// What the launcher and QEMU pass to ConfigureMetricsWriter() for a direct upload.
+MetricsWriterConfig PlaystoreConfig(const std::string& url) {
+    return {.type = MetricsWriterType::kPlaystore, .playstore_url = url, .user_id = "test-user"};
+}
+
+void ReportPing(MetricsReporter& reporter) {
+    reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
+}
+
 }  // namespace
 
 class PlaystoreMetricsWriterTest : public ::testing::Test {
@@ -183,14 +205,14 @@ TEST_F(PlaystoreMetricsWriterTest, SendDataToServer) {
     TestHttpServer server;
     server.Start();
     {
-        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user", *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
         writer.Write(CreateEvent(12345));
 
         // No request yet
         EXPECT_EQ(server.GetRequestCount(), 0);
 
-        // Advance clock by 10 minutes to trigger periodic commit
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        // MetricsReporter calls Flush() periodically; call it directly here.
+        writer.Flush();
     }
     server.Stop();
     EXPECT_GE(server.GetRequestCount(), 1);
@@ -203,23 +225,23 @@ TEST_F(PlaystoreMetricsWriterTest, RespectsBackoff) {
     log_response.set_next_request_wait_millis(5000);
     server.Start(log_response.SerializeAsString());
 
-    PlaystoreMetricsWriter writer(server.GetUrl(), "test-user", *event_loop_);
+    PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
 
-    // First write and commit
+    // First write and flush
     writer.Write(CreateEvent(test_system_->GetUnixTimeUs() / 1000));
-    event_loop_->AdvanceClock(absl::Minutes(10));
+    writer.Flush();
     EXPECT_EQ(server.GetRequestCount(), 1);
 
-    // Second write and commit immediately after should be skipped (in-memory backoff)
+    // Second write and flush immediately after should be skipped (in-memory backoff)
     writer.Write(CreateEvent(test_system_->GetUnixTimeUs() / 1000));
-    event_loop_->AdvanceClock(absl::Minutes(10));
+    writer.Flush();
     EXPECT_EQ(server.GetRequestCount(), 1);
 
     // Advance system time to bypass backoff
     test_system_->SetUnixTime(test_system_->GetUnixTime() + 6);
 
-    // Third commit should now proceed
-    event_loop_->AdvanceClock(absl::Minutes(10));
+    // Third flush should now proceed
+    writer.Flush();
     EXPECT_EQ(server.GetRequestCount(), 2);
     server.Stop();
 }
@@ -228,11 +250,11 @@ TEST_F(PlaystoreMetricsWriterTest, StorageLimitDropsOldEvents) {
     TestHttpServer server;
     server.Start();
     {
-        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user", *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
         for (int i = 0; i < 2000; ++i) {
             writer.Write(CreateEvent(i));
         }
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        writer.Flush();
     }
     EXPECT_EQ(server.GetRequestCount(), 1);
     server.Stop();
@@ -243,9 +265,9 @@ TEST_F(PlaystoreMetricsWriterTest, MetadataIsCorrect) {
     server.Start();
     std::string test_user = "metadata-test-user";
     {
-        PlaystoreMetricsWriter writer(server.GetUrl(), test_user, *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetUrl(), test_user);
         writer.Write(CreateEvent(100));
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        writer.Flush();
     }
     server.Stop();
 
@@ -259,9 +281,9 @@ TEST_F(PlaystoreMetricsWriterTest, HttpsImportsNativeCaStore) {
     server.Start();
     testing::internal::CaptureStderr();
     {
-        PlaystoreMetricsWriter writer(server.GetHttpsUrl(), "test-user", *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetHttpsUrl(), "test-user");
         writer.Write(CreateEvent(12345));
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        writer.Flush();
     }
     server.Stop();
     std::string stderr_output = testing::internal::GetCapturedStderr();
@@ -279,16 +301,16 @@ TEST_F(PlaystoreMetricsWriterTest, RequeuesFailedUploadWhileRunning) {
     TestHttpServer server;
     server.Start("", TestHttpServer::Mode::kRespondError);
     {
-        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user", *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
         writer.Write(CreateEvent(12345));
 
-        // First commit fails with HTTP 500; the event should be re-queued.
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        // First flush fails with HTTP 500; the event should be re-queued.
+        writer.Flush();
         EXPECT_EQ(server.GetRequestCount(), 1);
 
-        // Next commit succeeds and delivers the re-queued event.
+        // Next flush succeeds and delivers the re-queued event.
         server.SetMode(TestHttpServer::Mode::kRespondOk);
-        event_loop_->AdvanceClock(absl::Minutes(10));
+        writer.Flush();
         EXPECT_EQ(server.GetRequestCount(), 2);
     }
     server.Stop();
@@ -300,7 +322,7 @@ TEST_F(PlaystoreMetricsWriterTest, DestructorCancelsStalledUploadWithinShutdownB
     server.Start("", TestHttpServer::Mode::kNeverRespond);
     const absl::Time start = absl::Now();
     {
-        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user", *event_loop_);
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
         writer.Write(CreateEvent(12345));
     }
     const absl::Duration elapsed = absl::Now() - start;
@@ -309,6 +331,151 @@ TEST_F(PlaystoreMetricsWriterTest, DestructorCancelsStalledUploadWithinShutdownB
     EXPECT_EQ(server.GetRequestCount(), 1);
     // Destructor enforces the 2s shutdown budget rather than waiting for the 15s upload timeout.
     EXPECT_LT(elapsed, absl::Seconds(6));
+}
+
+// Only the first BeginShutdown() counts: the destructor's own budget doesn't extend the one that
+// MetricsReporter::Shutdown() started. No upload starts once the budget is used up.
+TEST_F(PlaystoreMetricsWriterTest, OnlyFirstBeginShutdownCounts) {
+    TestHttpServer server;
+    server.Start();
+    {
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
+        writer.BeginShutdown(absl::ZeroDuration());
+        writer.BeginShutdown(absl::Seconds(30));
+        writer.Write(CreateEvent(12345));
+        writer.Flush();
+    }
+    server.Stop();
+    EXPECT_EQ(server.GetRequestCount(), 0);
+}
+
+// A small remaining shutdown budget caps the HTTP request timeout directly instead of relying only
+// on libcurl's ~1s progress callback tick.
+TEST_F(PlaystoreMetricsWriterTest, ShutdownBoundsRemainingUploadTimeout) {
+    TestHttpServer server;
+    server.Start("", TestHttpServer::Mode::kNeverRespond);
+    const absl::Time start = absl::Now();
+    {
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
+        writer.Write(CreateEvent(12345));
+        writer.BeginShutdown(absl::Milliseconds(500));
+        writer.Flush();
+    }
+    const absl::Duration elapsed = absl::Now() - start;
+    server.Stop();
+
+    EXPECT_EQ(server.GetRequestCount(), 1);
+    EXPECT_LT(elapsed, absl::Seconds(3));
+}
+
+// Offline, every periodic upload fails: only the first failure is a warning, with the URL and the
+// reason. The later ones are only logged with VLOG(1), also after an upload succeeded.
+TEST_F(PlaystoreMetricsWriterTest, FirstUploadFailureWarnsOnce) {
+    TestHttpServer server;
+    server.Start("", TestHttpServer::Mode::kRespondError);
+    const int old_vlog = absl::SetVLogLevel("playstore_metrics_writer", 1);
+    {
+        PlaystoreMetricsWriter writer(server.GetUrl(), "test-user");
+        const auto source_file = ::testing::EndsWith("playstore_metrics_writer.cc");
+        const auto failure = ::testing::AllOf(
+                ::testing::StartsWith("Failed to upload metrics to Playstore: "),
+                ::testing::HasSubstr(server.GetUrl()), ::testing::HasSubstr("status code: 500"));
+        const auto first_failure = ::testing::AllOf(
+                failure, ::testing::EndsWith(". Will retry; further failures are not logged."));
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, source_file, ::testing::_)).Times(0);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, source_file, ::testing::_)).Times(0);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, source_file, first_failure));
+        EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, source_file, failure)).Times(2);
+        log.StartCapturingLogs();
+
+        writer.Write(CreateEvent(1));
+        writer.Flush();  // Fails: the warning.
+        writer.Flush();  // The event was queued again and fails again: VLOG(1).
+        server.SetMode(TestHttpServer::Mode::kRespondOk);
+        writer.Flush();  // Succeeds.
+        server.SetMode(TestHttpServer::Mode::kRespondError);
+        writer.Write(CreateEvent(2));
+        writer.Flush();  // Fails: still VLOG(1).
+
+        log.StopCapturingLogs();
+        EXPECT_EQ(server.GetRequestCount(), 4);
+    }
+    absl::SetVLogLevel("playstore_metrics_writer", old_vlog);
+    server.Stop();
+}
+
+// MetricsReporter flushes the writer on its worker thread: events are uploaded while the emulator
+// runs, not only when it exits.
+TEST_F(PlaystoreMetricsWriterTest, ReporterUploadsEveryFlushInterval) {
+    TestHttpServer server;
+    server.Start();
+    {
+        MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(20));
+        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        ReportPing(reporter);
+        EXPECT_TRUE(server.WaitForRequests(1, absl::Seconds(5)));
+    }
+    server.Stop();
+    // Nothing was left for the writer's destructor.
+    EXPECT_EQ(server.GetRequestCount(), 1);
+    VerifyRequest(server.GetLastRequestBody(), "test-user", 1);
+}
+
+// The writer has no timer on the event loop any more: the launcher's loop also runs the console,
+// and QEMU's loop must answer within 15 s. Time passing on the loop uploads nothing.
+TEST_F(PlaystoreMetricsWriterTest, NoUploadFromTheEventLoop) {
+    TestHttpServer server;
+    server.Start();
+    {
+        MetricsReporter reporter;  // Flushes every 20 minutes of real time: not during this test.
+        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        ReportPing(reporter);
+        reporter.Flush();
+        event_loop_->AdvanceClock(absl::Minutes(60));
+        EXPECT_EQ(server.GetRequestCount(), 0);
+    }  // The writer's destructor sends the event.
+    server.Stop();
+    EXPECT_EQ(server.GetRequestCount(), 1);
+}
+
+// A periodic upload that stalls (the server never answers) when the emulator exits is cancelled
+// once the 2 s exit budget runs out, instead of holding up the exit until its 15 s timeout. It
+// isn't retried.
+TEST_F(PlaystoreMetricsWriterTest, ShutdownCancelsStalledPeriodicUploadWithinBudget) {
+    TestHttpServer server;
+    server.Start("", TestHttpServer::Mode::kNeverRespond);
+    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(20));
+    ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+    ReportPing(reporter);
+    // The worker thread is now waiting for the server's answer.
+    ASSERT_TRUE(server.WaitForRequests(1, absl::Seconds(5)));
+
+    const absl::Time start = absl::Now();
+    reporter.Shutdown();
+    const absl::Duration elapsed = absl::Now() - start;
+    server.Stop();
+
+    EXPECT_LT(elapsed, absl::Seconds(6));
+    EXPECT_EQ(server.GetRequestCount(), 1);
+}
+
+// The events still queued when the emulator exits reach the writer, which sends them in one
+// upload.
+TEST_F(PlaystoreMetricsWriterTest, ShutdownSendsQueuedEventsOnce) {
+    TestHttpServer server;
+    server.Start();
+    {
+        MetricsReporter reporter;
+        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        for (int i = 0; i < 3; ++i) {
+            ReportPing(reporter);
+        }
+        EXPECT_EQ(server.GetRequestCount(), 0);
+    }
+    server.Stop();
+    EXPECT_EQ(server.GetRequestCount(), 1);
+    VerifyRequest(server.GetLastRequestBody(), "test-user", 3);
 }
 
 }  // namespace goldfish::metrics
