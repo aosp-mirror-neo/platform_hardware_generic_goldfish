@@ -171,7 +171,8 @@ class AlignedHostBuffer {
 class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
   public:
     static std::unique_ptr<GraphicsAsgSubdevice> Create(Bar1Allocator* allocator, IBar1Mapper* bar1,
-                                                        IGoldfishGpu& gpu, uint64_t page_size) {
+                                                        IGoldfishGpu& gpu, uint64_t page_size,
+                                                        uint64_t guest_page_size) {
         DCHECK(allocator != nullptr);
         DCHECK(bar1 != nullptr);
 
@@ -227,7 +228,8 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
         WriteDefaultRingConfig(blob->external_addr + kAsgBufferSize);
 
         return std::unique_ptr<GraphicsAsgSubdevice>(
-                new GraphicsAsgSubdevice(allocator, bar1, gpu, *blob, *bar_off, alloc_size));
+                new GraphicsAsgSubdevice(allocator, bar1, gpu, *blob, *bar_off,
+                                         ReportedBufferSize(alloc_size, guest_page_size)));
     }
 
     ~GraphicsAsgSubdevice() override { TeardownNonVirtual(); }
@@ -237,20 +239,21 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
     void Ping(AddressSpacePing& ping) override {
         switch (static_cast<AsgControlCommand>(ping.metadata)) {
         case kAsgCmdGetRing:
-            // Place the ring storage at [kAsgBufferSize, alloc_size_) and report the full
-            // [0, alloc_size_) range from kAsgCmdGetBuffer. On 16 KiB-page guests (ps16k),
-            // createGoldfishAddressSpaceStream claims sizeof(asg_ring_storage) == 12 KiB for the
-            // ring and then mmaps it, which the 16 KiB kernel VMM rounds up to 16 KiB; having the
-            // claimed buffer span cover the trailing ring page lets as_mmap succeed, while
-            // ring_buffer_view_init and ring_config->buffer_size bound guest writes to
-            // kAsgBufferSize.
+            // Place the write buffer at [0, kAsgBufferSize) and the ring storage at
+            // [kAsgBufferSize, alloc_size). On 4 KiB-page guests, the ring's own 12 KiB claim
+            // covers its VMA and kAsgCmdGetBuffer reports kAsgBufferSize (1 MiB) so
+            // AddressSpaceStream's mmap/munmap sizes match. On 16 KiB-page guests (ps16k),
+            // createGoldfishAddressSpaceStream claims/mmaps sizeof(asg_ring_storage) == 12 KiB for
+            // the ring, which the 16 KiB kernel VMM rounds up to 16 KiB; reporting alloc_size from
+            // kAsgCmdGetBuffer lets the buffer claim cover that trailing ring page so as_mmap
+            // succeeds, while ring_config->buffer_size still bounds guest writes to kAsgBufferSize.
             ping.offset = bar_offset_ + kAsgBufferSize;
             ping.size = kAsgRingStorageSize;
             ping.metadata = bar_offset_ + kAsgBufferSize;
             break;
         case kAsgCmdGetBuffer:
             ping.offset = bar_offset_;
-            ping.size = alloc_size_;
+            ping.size = reported_buffer_size_;
             ping.metadata = bar_offset_;
             break;
         case kAsgCmdSetVersion: {
@@ -313,6 +316,7 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
     static absl::StatusOr<std::unique_ptr<GraphicsAsgSubdevice>> Restore(Bar1Allocator* allocator,
                                                                          IBar1Mapper* bar1,
                                                                          IGoldfishGpu& gpu,
+                                                                         uint64_t guest_page_size,
                                                                          archive::IReader& r) {
         uint64_t bar_offset = 0;
         uint32_t context_handle = 0;
@@ -364,12 +368,19 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
                                                     bar_offset, " size ", blob_size));
         }
         auto subdev = std::unique_ptr<GraphicsAsgSubdevice>(
-                new GraphicsAsgSubdevice(allocator, bar1, gpu, *blob, bar_offset, blob_size));
+                new GraphicsAsgSubdevice(allocator, bar1, gpu, *blob, bar_offset,
+                                         ReportedBufferSize(blob_size, guest_page_size)));
         subdev->consumer_started_ = consumer_started;
         return subdev;
     }
 
   private:
+    static uint64_t ReportedBufferSize(uint64_t alloc_size, uint64_t guest_page_size) {
+        if (guest_page_size > 0ULL && (kAsgRingStorageSize % guest_page_size) == 0ULL) {
+            return kAsgBufferSize;
+        }
+        return alloc_size;
+    }
     void TeardownNonVirtual() {
         if (torn_down_) {
             return;
@@ -405,20 +416,20 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
     }
 
     GraphicsAsgSubdevice(Bar1Allocator* allocator, IBar1Mapper* bar1, IGoldfishGpu& gpu,
-                         AsgBlob blob, uint64_t bar_offset, uint64_t alloc_size)
+                         AsgBlob blob, uint64_t bar_offset, uint64_t reported_buffer_size)
             : allocator_(allocator)
             , bar1_(bar1)
             , gpu_(gpu)
             , blob_(blob)
             , bar_offset_(bar_offset)
-            , alloc_size_(alloc_size) {}
+            , reported_buffer_size_(reported_buffer_size) {}
 
     Bar1Allocator* const allocator_;
     IBar1Mapper* const bar1_;
     IGoldfishGpu& gpu_;
     AsgBlob blob_;
     const uint64_t bar_offset_;
-    const uint64_t alloc_size_;
+    const uint64_t reported_buffer_size_;
     bool consumer_started_ = false;
     bool torn_down_ = false;
 };
@@ -1683,7 +1694,7 @@ void GoldfishAddressSpaceDevice::ExecutePing(uint32_t handle) {
         switch (dev_type) {
         case AddressSpaceSubdeviceType::kGraphics:
             slot.subdevice = GraphicsAsgSubdevice::Create(&allocator_, bar1_.get(), gpu_,
-                                                          effective_page_size_);
+                                                          effective_page_size_, guest_page_size_);
             if (slot.subdevice == nullptr) {
                 status_ = kAsErrnoEnomem;
                 return;
@@ -1960,7 +1971,8 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
             break;
         case AddressSpaceSubdeviceType::kGraphics: {
             ASSIGN_OR_RETURN(slot.subdevice,
-                             GraphicsAsgSubdevice::Restore(&allocator_, bar1_.get(), gpu_, r));
+                             GraphicsAsgSubdevice::Restore(&allocator_, bar1_.get(), gpu_,
+                                                           guest_page_size_, r));
             break;
         }
         case AddressSpaceSubdeviceType::kHostMemoryAllocator: {
