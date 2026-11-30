@@ -30,6 +30,7 @@ class FakeEmulator {
             S::GUEST_ANGLE,
             S::DYNAMIC_PARTITION,
             S::MAC80211HWSIM_USERSPACE_MANAGED,
+            S::VIRTIO_WIFI,
             S::VULKAN_SNAPSHOTS,
             S::VULKAN_VIRTUAL_QUEUE,
             S::VULKAN_USE_DEDICATED_AHB_MEMORY_TYPE,

@@ -203,6 +203,7 @@ class LauncherTest : public testing::Test {
             S::GUEST_ANGLE,
             S::DYNAMIC_PARTITION,
             S::MAC80211HWSIM_USERSPACE_MANAGED,
+            S::VIRTIO_WIFI,
             S::VULKAN_SNAPSHOTS,
             S::VULKAN_VIRTUAL_QUEUE,
             S::VULKAN_USE_DEDICATED_AHB_MEMORY_TYPE,
@@ -2003,6 +2004,50 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
                                                  testing::HasSubstr("netsim_modem=true"))));
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
+}
+
+TEST_F(LauncherTest, WifiDeviceAttachedOnlyWhenVirtioWifiEnabled) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto build_args = [&](int api_level, bool virtio_wifi, bool wifi, bool no_wifi) {
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(api_level));
+        opts.no_netsim = false;
+        opts.no_wifi = no_wifi;
+        FeatureFlags flags = feature_flags;
+        flags.SetEnabledOverride(S::VIRTIO_WIFI, virtio_wifi);
+        flags.SetEnabledOverride(S::WIFI, wifi);
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234"};
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           flags,
+                                           gpu_selection,
+                                           std::nullopt,
+                                           {}}};
+        auto launch_config = emulator.launch_config();
+        EXPECT_TRUE(launch_config.ok()) << launch_config.status();
+        return launch_config.ok() ? launch_config->args : std::vector<std::string>{};
+    };
+
+    // API 30 with VirtioWifi=on attaches virtio-wifi-pci.
+    EXPECT_THAT(build_args(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true,
+                           /*no_wifi=*/false),
+                testing::Contains(testing::HasSubstr("virtio-wifi-pci")));
+
+    // API 30 without VirtioWifi (Play Store / default) omits virtio-wifi-pci.
+    EXPECT_THAT(build_args(/*api_level=*/30, /*virtio_wifi=*/false, /*wifi=*/true,
+                           /*no_wifi=*/false),
+                testing::Not(testing::Contains(testing::HasSubstr("virtio-wifi-pci"))));
+
+    // -no-wifi omits virtio-wifi-pci even when VirtioWifi=on.
+    EXPECT_THAT(build_args(/*api_level=*/31, /*virtio_wifi=*/true, /*wifi=*/false,
+                           /*no_wifi=*/true),
+                testing::Not(testing::Contains(testing::HasSubstr("virtio-wifi-pci"))));
 }
 
 TEST_F(LauncherTest, AllowSnapshotMigrationPinsQemuPassthroughCpu) {

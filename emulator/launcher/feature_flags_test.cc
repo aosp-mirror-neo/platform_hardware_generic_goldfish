@@ -1043,5 +1043,55 @@ TEST(FeatureFlagsTest, ApplyGpuFeaturePatternsMatchesModelAndRendererSubstringsA
     }
 }
 
+TEST(FeatureFlagsTest, WifiAndVirtioWifiAreActiveGuestFeatures) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("bin", "myhome");
+    const fs::path dir = sys.GetTempRoot()->Path();
+    const fs::path host_ini = dir / "host_advancedFeatures.ini";
+    const fs::path guest_ini = dir / "guest_advancedFeatures.ini";
+
+    WriteTextFile(host_ini, "Wifi = on\nVirtioWifi = on\n");
+
+    // API 30 Play Store / default: Wifi = on without VirtioWifi.
+    WriteTextFile(guest_ini, "Wifi = on\n");
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini,
+                                                           .guest_ini_path = guest_ini,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::WIFI));
+        EXPECT_TRUE(flags.IsEnabledByGuest(S::WIFI));
+        EXPECT_FALSE(flags.IsEnabled(S::VIRTIO_WIFI));
+        EXPECT_FALSE(flags.IsEnabledByGuest(S::VIRTIO_WIFI));
+    }
+
+    // google3 API 25-28 fixture: Wifi = off explicitly disables Wi-Fi.
+    WriteTextFile(guest_ini, "Wifi = off\n");
+    {
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini,
+                                                           .guest_ini_path = guest_ini,
+                                                       }));
+        EXPECT_FALSE(flags.IsEnabled(S::WIFI));
+        EXPECT_FALSE(flags.IsEnabledByGuest(S::WIFI));
+        EXPECT_FALSE(flags.IsEnabled(S::VIRTIO_WIFI));
+    }
+
+    // API 30 google_apis / API 31+: VirtioWifi = on with CLI override support.
+    WriteTextFile(guest_ini, "Wifi = on\nVirtioWifi = on\n");
+    {
+        const std::vector<std::string> cli = {"-VirtioWifi"};
+        ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                           .host_ini_path = host_ini,
+                                                           .guest_ini_path = guest_ini,
+                                                           .cli_feature_flags = cli,
+                                                       }));
+        EXPECT_TRUE(flags.IsEnabled(S::WIFI));
+        EXPECT_FALSE(flags.IsEnabled(S::VIRTIO_WIFI));
+        EXPECT_TRUE(flags.IsEnabledByGuest(S::VIRTIO_WIFI));
+        EXPECT_TRUE(flags.IsOverridden(S::VIRTIO_WIFI));
+    }
+}
+
 }  // namespace
 }  // namespace android::goldfish

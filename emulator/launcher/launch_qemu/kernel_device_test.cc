@@ -382,4 +382,98 @@ TEST(Kernel, PrependsDefaultModuleBlacklistBeforeKernelCmdline) {
                                testing::HasSubstr(" module_blacklist=custom_mod")));
 }
 
+TEST(Kernel, WifiHwsimParamsFollowFeatureFlagsAndApiLevel) {
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    const auto make_append = [](int api_level, bool virtio_wifi, bool wifi, bool userspace_managed,
+                                bool no_wifi = false) {
+        base::TestSystem sys("");
+        AndroidOptions opts{};
+        opts.no_wifi = no_wifi;
+        FakeEmulator emu(EmulatorPorts{.serial_number = 5554, .adb_port = 5555}, opts);
+        emu.feature_flags().SetEnabledOverride(S::VIRTIO_WIFI, virtio_wifi);
+        emu.feature_flags().SetEnabledOverride(S::WIFI, wifi);
+        emu.feature_flags().SetEnabledOverride(S::MAC80211HWSIM_USERSPACE_MANAGED,
+                                               userspace_managed);
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    // API 31+ with VirtioWifi and Mac80211hwsimUserspaceManaged: bootconfig + radios=0.
+    EXPECT_THAT(make_append(/*api_level=*/31, /*virtio_wifi=*/true, /*wifi=*/false,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("bootconfig"),
+                               testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.channels=2")),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix="))));
+
+    // API 30 with VirtioWifi=on (google_apis r16): kernel creates 1 radio + mac_prefix.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=1"),
+                               testing::HasSubstr("mac80211_hwsim.mac_prefix=5554"),
+                               testing::HasSubstr("qemu.virtiowifi=1"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.channels=2")),
+                               testing::Not(testing::HasSubstr("qemu.wifi=1"))));
+
+    // API 30 without VirtioWifi (Play Store / default): radios=0 + channels=2 + qemu.wifi=1.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/false, /*wifi=*/true,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::HasSubstr("mac80211_hwsim.channels=2"),
+                               testing::HasSubstr("qemu.wifi=1"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix=")),
+                               testing::Not(testing::HasSubstr("qemu.virtiowifi=1"))));
+
+    // API 25-29 (and API 24 with Wifi=on): radios=2 + channels=2 + mac_prefix + qemu.wifi=1.
+    for (int api_level : {24, 25, 29}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        EXPECT_THAT(make_append(api_level, /*virtio_wifi=*/false, /*wifi=*/true,
+                                /*userspace_managed=*/false),
+                    testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=2"),
+                                   testing::HasSubstr("mac80211_hwsim.channels=2"),
+                                   testing::HasSubstr("mac80211_hwsim.mac_prefix=5554"),
+                                   testing::HasSubstr("qemu.wifi=1")));
+    }
+
+    // API 25-28 with Wifi=off (google3) and API 24 without Wifi: no hwsim or wifi props.
+    for (int api_level : {24, 28}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        EXPECT_THAT(make_append(api_level, /*virtio_wifi=*/false, /*wifi=*/false,
+                                /*userspace_managed=*/false),
+                    testing::AllOf(testing::Not(testing::HasSubstr("mac80211_hwsim.")),
+                                   testing::Not(testing::HasSubstr("qemu.wifi=")),
+                                   testing::Not(testing::HasSubstr("qemu.virtiowifi="))));
+    }
+
+    // -no-wifi on API 30 VirtioWifi omits radios=1, mac_prefix, and qemu.virtiowifi=1.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true,
+                            /*userspace_managed=*/true, /*no_wifi=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.radios=1")),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix=")),
+                               testing::Not(testing::HasSubstr("qemu.virtiowifi=")),
+                               testing::Not(testing::HasSubstr("qemu.wifi="))));
+}
+
 }  // namespace android::goldfish::test
