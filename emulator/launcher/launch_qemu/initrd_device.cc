@@ -401,10 +401,12 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({qemuDisplaySettingsXmlProp, hw.display_settings_xml});
     }
 
-    if (apiLevel >= 30 || feature_flags.IsEnabled(S::VIRTIO_WIFI)) {
-        params.push_back({qemuVirtioWifiProp, "1"});
-    } else if (apiLevel >= 25 || feature_flags.IsEnabled(S::WIFI)) {
-        params.push_back({qemuWifiProp, "1"});
+    if (!opts.no_wifi) {
+        if (feature_flags.IsEnabled(S::VIRTIO_WIFI)) {
+            params.push_back({qemuVirtioWifiProp, "1"});
+        } else if (feature_flags.IsEnabled(S::WIFI)) {
+            params.push_back({qemuWifiProp, "1"});
+        }
     }
 
     // Host video decoding (c2.goldfish.{h264,hevc,vp8,vp9,av1}.decoder). The

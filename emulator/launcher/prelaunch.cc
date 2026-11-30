@@ -41,29 +41,6 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         return PrelaunchExit{.exit_code = 0};
     }
 
-    bool set_qemu_version = true;
-    if (!inputs.opts.wipe_data) {
-        const absl::StatusOr<std::optional<int>> last_run_qemu_version =
-                inputs.avd.GetLastRunQemuVersion();
-        if (!last_run_qemu_version.ok()) {
-            LOG(ERROR) << "Error reading last used QEMU version for AVD " << inputs.avd.Name()
-                       << " due to " << last_run_qemu_version.status().message();
-        } else if (last_run_qemu_version->has_value()) {
-            if (**last_run_qemu_version != kCompatibleQemuVersion) {
-                LOG(ERROR) << "AVD " << inputs.avd.Name()
-                           << " is not compatible with this emulator. Last run QEMU version: "
-                           << **last_run_qemu_version
-                           << ", compatible QEMU version: " << kCompatibleQemuVersion
-                           << ". Use -wipe-data"
-                           << (inputs.opts.read_only ? " (without -read-only)" : "")
-                           << " option to reset the AVD data and use this emulator.";
-                return PrelaunchExit{.exit_code = 1};
-            }
-            VLOG(1) << "AVD last run QEMU version is compatible.";
-            set_qemu_version = false;
-        }
-    }
-
     std::optional<::goldfish::gpu::VulkanGpuDeviceInfo> selected_host_gpu =
             ::goldfish::gpu::SelectVulkanGpuDevice(inputs.host_gpus);
     if (selected_host_gpu.has_value()) {
@@ -125,8 +102,8 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
         return PrelaunchExit{.exit_code = 1};
     }
 
-    if (!inputs.opts.read_only && set_qemu_version) {
-        LOG(INFO) << "Setting AVD last run compatible QEMU version to " << kCompatibleQemuVersion;
+    if (!inputs.opts.read_only) {
+        VLOG(1) << "Recording AVD last run QEMU version: " << kCompatibleQemuVersion;
         if (const absl::Status s = inputs.avd.SetLastRunQemuVersion(kCompatibleQemuVersion);
             !s.ok()) {
             LOG(ERROR) << "Could not save last run QEMU version, error: " << s;

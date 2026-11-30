@@ -1310,4 +1310,59 @@ TEST(BootProperties, CustomUserDirGeneratesKeyWithoutKillingHostServer) {
     EXPECT_EQ(adb_server.ConnectionCount(), 0);
 }
 
+TEST(BootProperties, WifiPropsFollowFeatureFlagsAndNoWifiOption) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    auto hw = HardwareConfig();
+
+    const auto make_props = [&](int api_level, bool virtio_wifi, bool wifi, bool no_wifi = false) {
+        AndroidOptions opts{};
+        opts.no_wifi = no_wifi;
+        FakeEmulator emu(opts);
+        emu.feature_flags().SetEnabledOverride(S::VIRTIO_WIFI, virtio_wifi);
+        emu.feature_flags().SetEnabledOverride(S::WIFI, wifi);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        return getBootProperties(emu.config(), "lavapipe");
+    };
+
+    // API 31+ with VirtioWifi emits androidboot.qemu.virtiowifi=1 (mutually exclusive with wifi).
+    const auto api31_virtio = make_props(/*api_level=*/31, /*virtio_wifi=*/true, /*wifi=*/true);
+    EXPECT_THAT(api31_virtio,
+                testing::Contains(std::pair{std::string("androidboot.qemu.virtiowifi"), "1"}));
+    EXPECT_THAT(api31_virtio,
+                testing::Not(testing::Contains(testing::Key("androidboot.qemu.wifi"))));
+
+    // API 30 with VirtioWifi=on (google_apis r16) emits qemu.virtiowifi=1.
+    const auto api30_virtio = make_props(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true);
+    EXPECT_THAT(api30_virtio, testing::Contains(std::pair{std::string("qemu.virtiowifi"), "1"}));
+    EXPECT_THAT(api30_virtio, testing::Not(testing::Contains(testing::Key("qemu.wifi"))));
+
+    // API 30 without VirtioWifi (Play Store / default) emits qemu.wifi=1.
+    const auto api30_legacy = make_props(/*api_level=*/30, /*virtio_wifi=*/false, /*wifi=*/true);
+    EXPECT_THAT(api30_legacy, testing::Contains(std::pair{std::string("qemu.wifi"), "1"}));
+    EXPECT_THAT(api30_legacy, testing::Not(testing::Contains(testing::Key("qemu.virtiowifi"))));
+
+    // API 24 with Wifi=on emits qemu.wifi=1.
+    const auto api24_wifi = make_props(/*api_level=*/24, /*virtio_wifi=*/false, /*wifi=*/true);
+    EXPECT_THAT(api24_wifi, testing::Contains(std::pair{std::string("qemu.wifi"), "1"}));
+
+    // API 25-28 with Wifi=off (e.g. google3 images) omits both Wi-Fi boot properties.
+    const auto api28_no_wifi_flag =
+            make_props(/*api_level=*/28, /*virtio_wifi=*/false, /*wifi=*/false);
+    EXPECT_THAT(api28_no_wifi_flag, testing::Not(testing::Contains(testing::Key("qemu.wifi"))));
+    EXPECT_THAT(api28_no_wifi_flag,
+                testing::Not(testing::Contains(testing::Key("qemu.virtiowifi"))));
+
+    // -no-wifi suppresses both properties even when feature flags are enabled.
+    const auto suppressed =
+            make_props(/*api_level=*/31, /*virtio_wifi=*/true, /*wifi=*/true, /*no_wifi=*/true);
+    EXPECT_THAT(suppressed,
+                testing::Not(testing::Contains(testing::Key("androidboot.qemu.virtiowifi"))));
+    EXPECT_THAT(suppressed, testing::Not(testing::Contains(testing::Key("androidboot.qemu.wifi"))));
+}
+
 }  // namespace android::goldfish::test

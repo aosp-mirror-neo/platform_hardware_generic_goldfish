@@ -64,10 +64,7 @@ struct PrelaunchInputs {
 // AVD session locking, and writable AVD state preparation in strict order:
 // 1. Rejects mutually exclusive `-read-only` + `-wipe-data` (exit code 1) and
 //    short-circuits deprecated `-check-snapshot-loadable` (exit code 0).
-// 2. Rejects AVDs last run with an incompatible QEMU version when `-wipe-data`
-//    is not set, before selecting a GPU, running compatibility checks, or
-//    mutating AVD files.
-// 3. Applies host GPU feature patterns (`FeatureFlags::ApplyGpuFeaturePatterns`)
+// 2. Applies host GPU feature patterns (`FeatureFlags::ApplyGpuFeaturePatterns`)
 //    for the preferred device from `SelectVulkanGpuDevice`, applies post-pattern
 //    GPU feature defaults/overrides (`ApplyCliGpuModeOverrides` and
 //    `ApplyMinigbmVulkanSnapshotsDefault`), selects the emulator GPU mode,
@@ -75,7 +72,7 @@ struct PrelaunchInputs {
 //    vendor rules and the Windows host memory alignment rule), and runs
 //    `EvaluateAvdCompatibility` + `ReportCompatibilityIssues` BEFORE acquiring
 //    session locks or mutating AVD files.
-// 4. Acquires `AvdSessionLock` BEFORE calling `Avd::PrepareWritableState` and
+// 3. Acquires `AvdSessionLock` BEFORE calling `Avd::PrepareWritableState` and
 //    recording `kCompatibleQemuVersion`.
 PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs);
 

@@ -425,6 +425,7 @@ cc_library(
         ":cpu_device",
         ":device",
         ":initrd_device",
+        "//emulator/launcher:feature_flags",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",

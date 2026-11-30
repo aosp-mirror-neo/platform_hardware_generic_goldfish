@@ -321,7 +321,6 @@ cc_library(
     deps = [
         ":avd",
         ":constants",
-        ":feature_flags",
         "//emulator/libs/file",
         "//emulator/libs/process",
         "//emulator/libs/system",
@@ -340,7 +339,6 @@ cc_test(
         "//conditions:default": [],
     }),
     deps = [
-        ":feature_flags",
         ":mock_avd",
         ":trampoline",
         "//emulator/libs/system",

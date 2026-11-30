@@ -75,7 +75,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::GL_ASYNC_SWAP:
     case S::GLDMA:
     case S::GLES_DYNAMIC_VERSION:
-    case S::WIFI:
     case S::LOGCAT_PIPE:
     case S::HYPERV:
     case S::KVM:
@@ -122,7 +121,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::NO_DELAY_CLOSE_COLOR_BUFFER:
     case S::NO_DEVICE_FRAME:
     case S::VIRTIO_GPU_NATIVE_SYNC:
-    case S::VIRTIO_WIFI:
     case S::VULKAN_SHADER_FLOAT16_INT8:
     case S::CAR_ROTARY:
     case S::MODEM_SIMULATOR:

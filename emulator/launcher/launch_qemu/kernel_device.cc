@@ -27,6 +27,7 @@
 
 #include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/feature_flags.h"
 #include "android/status/status_macros.h"
 #include "cpu_device.h"
 #include "goldfish/file/file.h"
@@ -43,23 +44,43 @@ namespace {
 constexpr int kTestMeminitBlacklistMinApiLevel = 34;
 constexpr int kTestMeminitBlacklistMaxApiLevel = 37;
 
+// API <= 30 virtiowifi guests do not run mac80211_create_radios, so the kernel must
+// pre-create 1 radio (matching emu-main-dev main-kernel-parameters.cpp).
+constexpr int kVirtioWifiUserspaceRadioMinApiLevel = 31;
+
 absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
                                          const CpuDevice& cpu_device) {
     const Avd& avd = emulator.avd();
     const AndroidOptions& opts = emulator.opts();
+    const FeatureFlags& feature_flags = emulator.feature_flags();
     const int api_level = avd.ApiLevel();
     const bool has_bootconfig = (api_level <= 0 || api_level >= 31);
+
+    using S = android_studio::EmulatorFeatureFlagState;
+    const bool virtio_wifi = !opts.no_wifi && feature_flags.IsEnabled(S::VIRTIO_WIFI);
+    const bool wifi = !opts.no_wifi && !virtio_wifi && feature_flags.IsEnabled(S::WIFI);
+    const bool kernel_virtio_wifi_radio =
+            virtio_wifi && api_level > 0 && api_level < kVirtioWifiUserspaceRadioMinApiLevel;
+    const bool userspace_managed = !kernel_virtio_wifi_radio &&
+                                   feature_flags.IsEnabled(S::MAC80211HWSIM_USERSPACE_MANAGED);
 
     // btree to provide deterministic (sorted) order.
     absl::btree_set<std::string> cl = {"no_timer_check", "8250.nr_uarts=1", "loop.max_part=7"};
     if (has_bootconfig) {
         cl.insert("bootconfig");
-        cl.insert("mac80211_hwsim.radios=0");
-    } else if (api_level == 30) {
+    }
+    if (kernel_virtio_wifi_radio) {
         cl.insert("mac80211_hwsim.radios=1");
-    } else if (api_level >= 25) {
+    } else if (userspace_managed) {
+        cl.insert("mac80211_hwsim.radios=0");
+    } else if (wifi) {
         cl.insert("mac80211_hwsim.radios=2");
+    }
+    if (wifi) {
         cl.insert("mac80211_hwsim.channels=2");
+    }
+    if (!userspace_managed && (virtio_wifi || wifi) && emulator.serial_number() > 0) {
+        cl.insert(absl::StrCat("mac80211_hwsim.mac_prefix=", emulator.serial_number()));
     }
 
     // TODO add ramoops args?
