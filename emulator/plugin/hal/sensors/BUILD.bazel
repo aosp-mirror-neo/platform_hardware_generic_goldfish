@@ -49,7 +49,6 @@ cc_test(
         "//emulator/plugin/hal/connector:qemud",
         "//emulator/plugin/hal/connector:test-helpers",
         "//emulator/plugin/hal/plug:fake_vsock",
-        "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/time",
     ],
 )

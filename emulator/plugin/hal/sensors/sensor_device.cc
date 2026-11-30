@@ -223,13 +223,6 @@ class SensorDevice : public ISensorDevice {
         constexpr float kProximity = 1.F;
         SetPhysicalParameterValue(PhysicalParameter::PROXIMITY, &kProximity, 1U,
                                   PhysicalInterpolation::kStep);
-
-        enabled_mask_ = 0;
-        for (size_t nn = 0; nn < static_cast<size_t>(AndroidSensor::MAX_SENSORS); nn++) {
-            if (sensors_[nn].enabled) {
-                enabled_mask_ |= (1 << nn);
-            }
-        }
     }
 
     ~SensorDevice() override = default;
@@ -297,9 +290,19 @@ class SensorDevice : public ISensorDevice {
             LOG(WARNING) << "Corrupt qemud parser state in sensors snapshot.";
             return false;
         }
-        // Only sensors this AVD actually has can be enabled; the mask of
-        // configured sensors is what the constructor left in enabled_mask_.
-        enabled_mask_ = enabled_mask & enabled_mask_;
+
+        const uint32_t available_mask = GetAvailableSensorsMask();
+        const uint32_t unavailable_mask = enabled_mask & ~available_mask;
+        if (unavailable_mask) {
+            LOG(WARNING) << absl::StrFormat(
+                    "Rejecting sensors snapshot: enabled mask 0x%08x requires unavailable "
+                    "sensors 0x%08x (available mask 0x%08x).",
+                    enabled_mask, unavailable_mask, available_mask);
+
+            return false;
+        }
+
+        enabled_mask_ = enabled_mask;
         delay_ = ClampDelay(absl::Nanoseconds(delay_ns));
         time_offset_ = absl::Nanoseconds(time_offset_ns);
         return true;
@@ -389,8 +392,7 @@ class SensorDevice : public ISensorDevice {
 
         VLOG(2) << "Received message from sensor HAL: " << msg;
         if (msg == "list-sensors") {
-            const std::string response = std::to_string(enabled_mask_);
-            Send(response);
+            Send(std::to_string(GetAvailableSensorsMask()));
             return true;
         }
 
@@ -474,6 +476,16 @@ class SensorDevice : public ISensorDevice {
             }
         }
         return -1;
+    }
+
+    uint32_t GetAvailableSensorsMask() const {
+        uint32_t mask = 0;
+        for (size_t i = 0; i < static_cast<size_t>(AndroidSensor::MAX_SENSORS); ++i) {
+            if (sensors_[i].enabled) {
+                mask |= (1U << i);
+            }
+        }
+        return mask;
     }
 
     void SetPhysicalParameterValue(PhysicalParameter parameter, const float* val,
