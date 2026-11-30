@@ -484,17 +484,30 @@ select_file(
     ],
 )
 
+_win_dlls_srcs = [
+    ":msvc_msvcp140.dll",
+    ":msvc_msvcp140_atomic_wait.dll",
+    ":msvc_vcruntime140.dll",
+] + select({
+    ":windows_aarch64": [],
+    "//conditions:default": [":msvc_vcruntime140_1.dll"],
+})
+
 pkg_files(
-    # Note no prefix. These must go in the same dir as emulator.exe.
+    # Note no prefix. These must go in the same dir as emulator.exe so Windows
+    # loads the bundled MSVC runtimes before C:\Windows\System32.
     name = "win-dlls",
-    srcs = [
-        ":msvc_msvcp140.dll",
-        ":msvc_msvcp140_atomic_wait.dll",
-        ":msvc_vcruntime140.dll",
-    ] + select({
-        ":windows_aarch64": [],
-        "//conditions:default": [":msvc_vcruntime140_1.dll"],
-    }),
+    srcs = _win_dlls_srcs,
+    target_compatible_with = ["@platforms//os:windows"],
+)
+
+pkg_files(
+    # Executables under bin/ (qemu-system-*, crashpad_handler, crashreport,
+    # img2simg) and plugins loaded by qemu also need the bundled MSVC runtimes
+    # co-located in bin/ so older System32 copies cannot shadow them.
+    name = "win-bin-dlls",
+    srcs = _win_dlls_srcs,
+    prefix = "bin",
     target_compatible_with = ["@platforms//os:windows"],
 )
 
@@ -545,6 +558,7 @@ pkg_filegroup(
         ],
     }) + select({
         "@platforms//os:windows": [
+            ":win-bin-dlls",
             ":win-dlls",
         ],
         "//conditions:default": [],
@@ -575,6 +589,7 @@ pkg_filegroup(
         ],
     }) + select({
         "@platforms//os:windows": [
+            ":win-bin-dlls",
             ":win-dlls",
         ],
         "//conditions:default": [],
