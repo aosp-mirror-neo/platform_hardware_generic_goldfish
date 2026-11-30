@@ -90,12 +90,11 @@ bool WebMEncoder::Init() {
     }
 
     // 5. Set Parameters
-    // We are intentionally downscaling the resolution by half to reduce the
-    // encoding bitrate and computational overhead, which is beneficial for
-    // real-time streaming or recording. The sws_scale will handle the
-    // downscaling from the input RGB frame size to this codec context size.
-    codec_ctx_->width = width_ / 2;
-    codec_ctx_->height = height_ / 2;
+    // Encode at the input resolution. Callers choose the output size (for
+    // example, 'screenrecord start --size'), so scaling here would silently
+    // discard the requested resolution.
+    codec_ctx_->width = width_;
+    codec_ctx_->height = height_;
     codec_ctx_->time_base = {.num = 1, .den = fps_};
     codec_ctx_->framerate = {.num = fps_, .den = 1};
     codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;

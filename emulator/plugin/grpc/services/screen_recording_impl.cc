@@ -301,9 +301,16 @@ Status ScreenRecordingServiceImpl::StartRecording(ServerContext* context,
         (void)display->WaitForFreshFrame(absl::Now() + absl::Milliseconds(500));
     }
 
-    // We just ignore the width and height from request
-    const int width2 = dims.width;
-    const int height2 = dims.height;
+    // Record at the requested size (e.g. 'screenrecord start --size'), or at the
+    // display's native size when the request leaves either dimension unset.
+    const bool has_requested_size =
+            configured_request.width() > 0 && configured_request.height() > 0;
+    const int width2 = has_requested_size ? static_cast<int>(configured_request.width())
+                                          : static_cast<int>(dims.width);
+    const int height2 = has_requested_size ? static_cast<int>(configured_request.height())
+                                           : static_cast<int>(dims.height);
+    configured_request.set_width(width2);
+    configured_request.set_height(height2);
     recorder_.reset(
             new ::goldfish::display::VideoRecorder(width2, height2, kFps, kBitRate, kSeconds));
     if (!recorder_->Start(configured_request.file_name(),
@@ -336,6 +343,7 @@ Status ScreenRecordingServiceImpl::StartRecording(ServerContext* context,
 
     LOG(INFO) << "Started screen recording. File: " << configured_request.file_name()
               << ", Display: " << configured_request.display()
+              << ", Size: " << configured_request.width() << "x" << configured_request.height()
               << ", FPS: " << configured_request.fps()
               << ", Bitrate: " << configured_request.bit_rate();
     return Status::OK;
@@ -448,6 +456,17 @@ bool ScreenRecordingServiceImpl::ValidateRecordingParams(const RecordingInfo* in
                                  kMaxVideoBitrate, "]. Specify a bitrate between ",
                                  kMinVideoBitrate, " and ", kMaxVideoBitrate,
                                  " bps (or 0 to use the default ", kDefaultVideoBitrate, " bps).");
+        return false;
+    }
+
+    // Check the requested size. Zero means the display's native size.
+    if (info->width() > static_cast<uint32_t>(kMaxRecordingDimension) ||
+        info->height() > static_cast<uint32_t>(kMaxRecordingDimension)) {
+        error_msg = absl::StrCat("Failed to start screen recording to '", fname, "': size ",
+                                 info->width(), "x", info->height(), " exceeds the maximum of ",
+                                 kMaxRecordingDimension,
+                                 " pixels per side. Specify a smaller size (or 0x0 to record "
+                                 "at the display's native size).");
         return false;
     }
 

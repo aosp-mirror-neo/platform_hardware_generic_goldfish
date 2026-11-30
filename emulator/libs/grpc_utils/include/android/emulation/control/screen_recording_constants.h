@@ -23,5 +23,6 @@ constexpr int kMaxTimeLimit = 4 * 60 * 60;             // seconds (14400, 4 hour
 constexpr int kMaxFPS = 60;                            // fps
 constexpr int kFPS = 24;                               // fps
 constexpr int kDefaultVideoBitrate = 4 * 1000 * 1000;  // bps (4Mbps)
+constexpr int kMaxRecordingDimension = 8192;           // pixels, per side
 
 }  // namespace android::emulation::control
