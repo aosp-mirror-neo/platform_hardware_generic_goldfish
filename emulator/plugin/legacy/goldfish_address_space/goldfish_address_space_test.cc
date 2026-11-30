@@ -1225,64 +1225,139 @@ TEST(GoldfishAddressSpaceTest, CoreSaveAndLoadRoundTripsThroughQemuFile) {
 }
 
 TEST(GoldfishAddressSpaceTest, GraphicsAsgSubdeviceAlignsAllocationTo16KHostAndGuestPageSize) {
-    auto mem1 = std::make_unique<FakeGuestMemory>(0x10000);
-    FakeGuestMemory* mem1_ptr = mem1.get();
-    auto bar1_state1 = std::make_shared<FakeBar1State>();
-    bar1_state1->host_page_size = 16384ULL;
-    auto bar1_1 = std::make_unique<FakeBar1Mapper>(bar1_state1);
-    TestGoldfishGpu gpu1;
-    GoldfishAddressSpaceDevice dev1(std::move(mem1), std::move(bar1_1), [](bool /*high*/) {}, gpu1);
-    dev1.Write(kAsRegGuestPageSize, 16384U);
+    for (const uint64_t host_page_size : {4096ULL, 16384ULL}) {
+        SCOPED_TRACE(testing::Message() << "host_page_size=" << host_page_size);
 
-    constexpr uint64_t kAsgPingGpa = 0x1000;
-    const uint32_t asg_handle =
-            OpenSubdevice(dev1, *mem1_ptr, kAsgPingGpa, AddressSpaceSubdeviceType::kGraphics);
-    ASSERT_NE(asg_handle, 0U);
-    EXPECT_EQ(gpu1.create_asg_calls, 1);
+        auto mem1 = std::make_unique<FakeGuestMemory>(0x10000);
+        FakeGuestMemory* mem1_ptr = mem1.get();
+        auto bar1_state1 = std::make_shared<FakeBar1State>();
+        bar1_state1->host_page_size = host_page_size;
+        auto bar1_1 = std::make_unique<FakeBar1Mapper>(bar1_state1);
+        TestGoldfishGpu gpu1;
+        GoldfishAddressSpaceDevice dev1(
+                std::move(mem1), std::move(bar1_1), [](bool /*high*/) {}, gpu1);
+        dev1.Write(kAsRegGuestPageSize, 16384U);
 
-    // BAR 1 mapping must be 16 KiB-aligned in both offset and size.
-    ASSERT_EQ(bar1_state1->mappings.size(), 1U);
-    const auto& [mapped_off, mapping] = *bar1_state1->mappings.begin();
-    EXPECT_EQ(mapped_off % 16384ULL, 0ULL);
-    EXPECT_EQ(mapping.size, 1064960ULL);
-    EXPECT_EQ(mapping.size % 16384ULL, 0ULL);
+        constexpr uint64_t kAsgPingGpa = 0x1000;
+        const uint32_t asg_handle =
+                OpenSubdevice(dev1, *mem1_ptr, kAsgPingGpa, AddressSpaceSubdeviceType::kGraphics);
+        ASSERT_NE(asg_handle, 0U);
+        EXPECT_EQ(gpu1.create_asg_calls, 1);
 
-    // GetBuffer spans the full [mapped_off, mapped_off + 1064960) region so a 16 KiB-page guest
-    // kernel's shared_blocks check covers the 16 KiB-rounded ring VMA at mapped_off + kAsgBufferSize.
-    mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetBuffer});
-    dev1.Write(kAsRegPing, asg_handle);
-    const auto buf_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
-    EXPECT_EQ(buf_ping.offset, mapped_off);
-    EXPECT_EQ(buf_ping.metadata, mapped_off);
-    EXPECT_EQ(buf_ping.size, 1064960ULL);
+        // BAR 1 mapping must be 16 KiB-aligned in both offset and size.
+        ASSERT_EQ(bar1_state1->mappings.size(), 1U);
+        const auto& [mapped_off, mapping] = *bar1_state1->mappings.begin();
+        EXPECT_EQ(mapped_off % 16384ULL, 0ULL);
+        EXPECT_EQ(mapping.size, 1064960ULL);
+        EXPECT_EQ(mapping.size % 16384ULL, 0ULL);
 
-    mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetRing});
-    dev1.Write(kAsRegPing, asg_handle);
-    const auto ring_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
-    EXPECT_EQ(ring_ping.offset, mapped_off + kAsgBufferSize);
-    EXPECT_EQ(ring_ping.metadata, mapped_off + kAsgBufferSize);
-    EXPECT_EQ(ring_ping.size, kAsgRingStorageSize);
-    EXPECT_EQ(ring_ping.offset % 16384ULL, 0ULL);
-    EXPECT_LE(ring_ping.offset + 16384ULL, buf_ping.offset + buf_ping.size);
+        // GetBuffer spans the full [mapped_off, mapped_off + 1064960) region so a 16 KiB-page guest
+        // kernel's shared_blocks check covers the 16 KiB-rounded ring VMA at
+        // mapped_off + kAsgBufferSize.
+        mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetBuffer});
+        dev1.Write(kAsRegPing, asg_handle);
+        const auto buf_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
+        EXPECT_EQ(buf_ping.offset, mapped_off);
+        EXPECT_EQ(buf_ping.metadata, mapped_off);
+        EXPECT_EQ(buf_ping.size, 1064960ULL);
 
-    mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.size = 1, .metadata = kAsgCmdSetVersion});
-    dev1.Write(kAsRegPing, asg_handle);
-    EXPECT_EQ(mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa).metadata, 0ULL);
+        mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetRing});
+        dev1.Write(kAsRegPing, asg_handle);
+        const auto ring_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
+        EXPECT_EQ(ring_ping.offset, mapped_off + kAsgBufferSize);
+        EXPECT_EQ(ring_ping.metadata, mapped_off + kAsgBufferSize);
+        EXPECT_EQ(ring_ping.size, kAsgRingStorageSize);
+        EXPECT_EQ(ring_ping.offset % 16384ULL, 0ULL);
+        EXPECT_LE(ring_ping.offset + 16384ULL, buf_ping.offset + buf_ping.size);
 
-    archive::DequeArchive saved;
-    dev1.SaveState(saved);
-    ASSERT_FALSE(saved.Empty());
+        mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.size = 1, .metadata = kAsgCmdSetVersion});
+        dev1.Write(kAsRegPing, asg_handle);
+        EXPECT_EQ(mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa).metadata, 0ULL);
 
-    auto mem2 = std::make_unique<FakeGuestMemory>(0x10000);
-    auto bar1_state2 = std::make_shared<FakeBar1State>();
-    bar1_state2->host_page_size = 16384ULL;
-    auto bar1_2 = std::make_unique<FakeBar1Mapper>(bar1_state2);
-    TestGoldfishGpu gpu2;
-    GoldfishAddressSpaceDevice dev2(std::move(mem2), std::move(bar1_2), [](bool /*high*/) {}, gpu2);
-    ASSERT_OK(dev2.LoadState(saved));
-    EXPECT_TRUE(saved.Empty());
-    ASSERT_EQ(bar1_state2->mappings.size(), 1U);
-    EXPECT_EQ(bar1_state2->mappings.at(mapped_off).size, 1064960ULL);
+        archive::DequeArchive saved;
+        dev1.SaveState(saved);
+        ASSERT_FALSE(saved.Empty());
+
+        auto mem2 = std::make_unique<FakeGuestMemory>(0x10000);
+        FakeGuestMemory* mem2_ptr = mem2.get();
+        auto bar1_state2 = std::make_shared<FakeBar1State>();
+        bar1_state2->host_page_size = host_page_size;
+        auto bar1_2 = std::make_unique<FakeBar1Mapper>(bar1_state2);
+        TestGoldfishGpu gpu2;
+        GoldfishAddressSpaceDevice dev2(
+                std::move(mem2), std::move(bar1_2), [](bool /*high*/) {}, gpu2);
+        ASSERT_OK(dev2.LoadState(saved));
+        EXPECT_TRUE(saved.Empty());
+        ASSERT_EQ(bar1_state2->mappings.size(), 1U);
+        EXPECT_EQ(bar1_state2->mappings.at(mapped_off).size, 1064960ULL);
+
+        mem2_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetBuffer});
+        dev2.Write(kAsRegPing, asg_handle);
+        EXPECT_EQ(mem2_ptr->Get<AddressSpacePing>(kAsgPingGpa).size, 1064960ULL);
+    }
+}
+
+TEST(GoldfishAddressSpaceTest, GraphicsAsgSubdeviceReportsExactBufferSizeFor4KGuests) {
+    // Verify both 4 KiB and 16 KiB host page sizes with a 4 KiB guest: kAsgCmdGetBuffer must
+    // return kAsgBufferSize (1 MiB) so AddressSpaceStream's mmap/munmap sizes match (b/590785517).
+    for (const uint64_t host_page_size : {4096ULL, 16384ULL}) {
+        SCOPED_TRACE(testing::Message() << "host_page_size=" << host_page_size);
+        const uint64_t expected_mapping_size =
+                host_page_size == 16384ULL ? 1064960ULL : kAsgTotalAllocationSize;
+
+        auto mem1 = std::make_unique<FakeGuestMemory>(0x10000);
+        FakeGuestMemory* mem1_ptr = mem1.get();
+        auto bar1_state1 = std::make_shared<FakeBar1State>();
+        bar1_state1->host_page_size = host_page_size;
+        auto bar1_1 = std::make_unique<FakeBar1Mapper>(bar1_state1);
+        TestGoldfishGpu gpu1;
+        GoldfishAddressSpaceDevice dev1(
+                std::move(mem1), std::move(bar1_1), [](bool /*high*/) {}, gpu1);
+        dev1.Write(kAsRegGuestPageSize, 4096U);
+
+        constexpr uint64_t kAsgPingGpa = 0x1000;
+        const uint32_t asg_handle =
+                OpenSubdevice(dev1, *mem1_ptr, kAsgPingGpa, AddressSpaceSubdeviceType::kGraphics);
+        ASSERT_NE(asg_handle, 0U);
+
+        ASSERT_EQ(bar1_state1->mappings.size(), 1U);
+        const auto& [mapped_off, mapping] = *bar1_state1->mappings.begin();
+        EXPECT_EQ(mapped_off % host_page_size, 0ULL);
+        EXPECT_EQ(mapping.size, expected_mapping_size);
+
+        mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetBuffer});
+        dev1.Write(kAsRegPing, asg_handle);
+        const auto buf_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
+        EXPECT_EQ(buf_ping.offset, mapped_off);
+        EXPECT_EQ(buf_ping.metadata, mapped_off);
+        EXPECT_EQ(buf_ping.size, kAsgBufferSize);
+
+        mem1_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetRing});
+        dev1.Write(kAsRegPing, asg_handle);
+        const auto ring_ping = mem1_ptr->Get<AddressSpacePing>(kAsgPingGpa);
+        EXPECT_EQ(ring_ping.offset, mapped_off + kAsgBufferSize);
+        EXPECT_EQ(ring_ping.metadata, mapped_off + kAsgBufferSize);
+        EXPECT_EQ(ring_ping.size, kAsgRingStorageSize);
+
+        archive::DequeArchive saved;
+        dev1.SaveState(saved);
+        ASSERT_FALSE(saved.Empty());
+
+        auto mem2 = std::make_unique<FakeGuestMemory>(0x10000);
+        FakeGuestMemory* mem2_ptr = mem2.get();
+        auto bar1_state2 = std::make_shared<FakeBar1State>();
+        bar1_state2->host_page_size = host_page_size;
+        auto bar1_2 = std::make_unique<FakeBar1Mapper>(bar1_state2);
+        TestGoldfishGpu gpu2;
+        GoldfishAddressSpaceDevice dev2(
+                std::move(mem2), std::move(bar1_2), [](bool /*high*/) {}, gpu2);
+        ASSERT_OK(dev2.LoadState(saved));
+        EXPECT_TRUE(saved.Empty());
+
+        mem2_ptr->Put(kAsgPingGpa, AddressSpacePing{.metadata = kAsgCmdGetBuffer});
+        dev2.Write(kAsRegPing, asg_handle);
+        EXPECT_EQ(mem2_ptr->Get<AddressSpacePing>(kAsgPingGpa).size, kAsgBufferSize);
+    }
 }
 
 // ============================================================================
