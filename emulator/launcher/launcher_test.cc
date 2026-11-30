@@ -339,7 +339,6 @@ class LauncherTest : public testing::Test {
         EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("x86_64"));
 #endif
         EXPECT_CALL(*avd, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
-        EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(10)));
         EXPECT_CALL(*avd, Hw()).WillRepeatedly(testing::ReturnRef(hw));
         EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(kVirtioReadyApiLevel));
         EXPECT_CALL(*avd, BuildType()).WillRepeatedly(testing::Return("userdebug"));

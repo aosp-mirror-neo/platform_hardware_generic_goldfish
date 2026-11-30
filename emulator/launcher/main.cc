@@ -588,30 +588,7 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
-    absl::StatusOr<android::goldfish::FeatureFlags> feature_flags;
-    if (avd.ok()) {
-        std::vector<std::string> cli_features;
-        for (const ParamList* f = opts.feature; f != nullptr; f = f->next) {
-            if (f->param != nullptr) {
-                cli_features.emplace_back(f->param);
-            }
-        }
-        feature_flags = android::goldfish::FeatureFlags::Create({
-            .host_ini_path = emulator_paths->advanced_features,
-            .guest_ini_path = (*avd)->GetSystemImagePaths().advanced_features,
-            .user_ini_path = user_paths->user_directory / "advancedFeatures.ini",
-            .cached_patterns_path =
-                    user_paths->user_directory / android::goldfish::kCachedFeaturePatternsFileName,
-            .default_patterns_path = emulator_paths->feature_patterns,
-            .emulator_version = goldfish::version::GetEmulatorVersion(),
-            .guest_api_level = (*avd)->ApiLevel(),
-            .avd_feature_flags = (*avd)->Hw().hw_featureflags,
-            .env_feature_flags = android::base::System::Get()->EnvGet("ANDROID_EMULATOR_FEATURES"),
-            .cli_feature_flags = cli_features,
-        });
-    }
-
-    if (android::goldfish::ShouldTrampolineToQemu2(avd, feature_flags, opts.wipe_data != 0)) {
+    if (android::goldfish::ShouldTrampolineToQemu2(avd)) {
         auto s = android::goldfish::TrampolineToQemu2(emulator_paths->launcher_directory,
                                                       std::move(args_copy),
                                                       [&] { reporter->Shutdown(); });
@@ -629,6 +606,26 @@ MainResult RunMain(int argc, char** argv) {
         LOG(ERROR) << "Bug: AVD loading failed: " << avd.status();
         return {.exit_code = 1};
     }
+
+    std::vector<std::string> cli_features;
+    for (const ParamList* f = opts.feature; f != nullptr; f = f->next) {
+        if (f->param != nullptr) {
+            cli_features.emplace_back(f->param);
+        }
+    }
+    auto feature_flags = android::goldfish::FeatureFlags::Create({
+        .host_ini_path = emulator_paths->advanced_features,
+        .guest_ini_path = (*avd)->GetSystemImagePaths().advanced_features,
+        .user_ini_path = user_paths->user_directory / "advancedFeatures.ini",
+        .cached_patterns_path =
+                user_paths->user_directory / android::goldfish::kCachedFeaturePatternsFileName,
+        .default_patterns_path = emulator_paths->feature_patterns,
+        .emulator_version = goldfish::version::GetEmulatorVersion(),
+        .guest_api_level = (*avd)->ApiLevel(),
+        .avd_feature_flags = (*avd)->Hw().hw_featureflags,
+        .env_feature_flags = android::base::System::Get()->EnvGet("ANDROID_EMULATOR_FEATURES"),
+        .cli_feature_flags = cli_features,
+    });
     if (!feature_flags.ok()) {
         LOG(ERROR) << "Failed to load feature flags: " << feature_flags.status();
         return {.exit_code = 1};

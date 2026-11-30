@@ -85,8 +85,6 @@ class PrelaunchTest : public ::testing::Test {
         ON_CALL(avd_, Arch()).WillByDefault(Return(Avd::CpuArchitecture::kArm));
         ON_CALL(avd_, Hw()).WillByDefault(ReturnRef(hw_));
         ON_CALL(avd_, GetContentPath()).WillByDefault(Return(avd_base_dir_));
-        ON_CALL(avd_, GetLastRunQemuVersion())
-                .WillByDefault(Return(std::optional<int>(std::nullopt)));
         ON_CALL(avd_, SetLastRunQemuVersion(_)).WillByDefault(Return(absl::OkStatus()));
 
         auto writer = std::make_unique<FakeMetricsWriter>();
@@ -227,14 +225,15 @@ TEST_F(PrelaunchTest, PreparesWritableAndDatadirSessions) {
     }
 }
 
-TEST_F(PrelaunchTest, IncompatibleLastRunQemuVersionAbortsBeforeProbingOrMutatingUnlessWiped) {
-    // 1. Without -wipe-data, an incompatible avd_qemu_version aborts before GPU selection,
-    // compatibility Clearcut reporting, locking, or PrepareWritableState.
+TEST_F(PrelaunchTest, ProceedsAndRecordsCompatibleQemuVersionWithoutCheckingLastRunVersion) {
+    EXPECT_CALL(avd_, GetLastRunQemuVersion()).Times(0);
+
+    // 1. Without -wipe-data, prelaunch succeeds and records kCompatibleQemuVersion even without
+    // reading a previously recorded QEMU version.
     {
-        ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(2)));
-        bool gpu_selected = false;
-        EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
-        EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
+        EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
+        EXPECT_CALL(avd_, SetLastRunQemuVersion(kCompatibleQemuVersion))
+                .WillOnce(Return(absl::OkStatus()));
 
         AndroidOptions opts{};
         const PrelaunchResult result = PreparePrelaunchSession({
@@ -242,24 +241,14 @@ TEST_F(PrelaunchTest, IncompatibleLastRunQemuVersionAbortsBeforeProbingOrMutatin
             .opts = opts,
             .feature_flags = feature_flags_,
             .reporter = reporter_,
-            .select_gpu_fn = FakeLavapipeGpuSelector(&gpu_selected),
+            .select_gpu_fn = FakeLavapipeGpuSelector(),
         });
 
-        ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
-        const auto& exit = std::get<PrelaunchExit>(result);
-        EXPECT_EQ(exit.exit_code, 1);
-        EXPECT_TRUE(exit.studio_fatal_message.empty());
-        EXPECT_FALSE(gpu_selected);
-        EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
-        EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
-        const absl::MutexLock lock(metrics_writer_->mutex);
-        EXPECT_TRUE(metrics_writer_->events.empty());
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
     }
 
-    // 2. With -wipe-data, the incompatible version is ignored, data is wiped, and
-    // kCompatibleQemuVersion is recorded.
+    // 2. With -wipe-data, prelaunch wipes data and records kCompatibleQemuVersion.
     {
-        ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(2)));
         EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
         EXPECT_CALL(avd_, SetLastRunQemuVersion(kCompatibleQemuVersion))
                 .WillOnce(Return(absl::OkStatus()));
@@ -274,23 +263,6 @@ TEST_F(PrelaunchTest, IncompatibleLastRunQemuVersionAbortsBeforeProbingOrMutatin
         });
 
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
-    }
-
-    // 3. Already-compatible avd_qemu_version avoids rewriting the file.
-    {
-        ON_CALL(avd_, GetLastRunQemuVersion())
-                .WillByDefault(Return(std::optional<int>(kCompatibleQemuVersion)));
-        EXPECT_CALL(avd_, PrepareWritableState(_)).WillOnce(Return(absl::OkStatus()));
-        EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
-
-        AndroidOptions opts{};
-        PrelaunchResult writable_result = PreparePrelaunchSession({
-            .avd = avd_,
-            .opts = opts,
-            .feature_flags = feature_flags_,
-            .reporter = reporter_,
-        });
-        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(writable_result));
     }
 }
 
@@ -479,7 +451,7 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityC
 }
 
 TEST_F(PrelaunchTest, ReadOnlySessionAllowsConcurrentLocksAndSkipsWritingQemuVersion) {
-    ON_CALL(avd_, GetLastRunQemuVersion()).WillByDefault(Return(std::optional<int>(std::nullopt)));
+    EXPECT_CALL(avd_, GetLastRunQemuVersion()).Times(0);
     EXPECT_CALL(avd_, SetLastRunQemuVersion(_)).Times(0);
 
     AvdWritableOptions observed_opts1;

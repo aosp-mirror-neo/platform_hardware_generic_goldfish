@@ -14,12 +14,10 @@
 
 #include "trampoline.h"
 
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 
 #include "android/base/system.h"
 #include "android/goldfish/constants.h"
-#include "android/goldfish/feature_flags.h"
 #include "android/process/command.h"
 #include "goldfish/file/file.h"
 
@@ -27,34 +25,6 @@ namespace android::goldfish {
 namespace {
 
 constexpr std::string_view kNoTrampolineEnvVar = "AEMU_NO_TRAMPOLINE";
-
-bool LastRunQemuVersion2(const android::goldfish::Avd& avd) {
-    return avd.GetLastRunQemuVersion().value_or(0) == 2;
-}
-
-bool HasMustHaveGuestFeatures(const absl::StatusOr<FeatureFlags>& feature_flags) {
-    if (!feature_flags.ok()) {
-        LOG(ERROR) << "Failed to load feature flags: " << feature_flags.status();
-        return false;
-    }
-
-    // Emu Next does't support system images that don't have these features available.
-    constexpr std::array kMustHaveFeatures{
-        android_studio::EmulatorFeatureFlagState::MAC80211HWSIM_USERSPACE_MANAGED,
-        android_studio::EmulatorFeatureFlagState::DYNAMIC_PARTITION,
-    };
-
-    for (auto must_have : kMustHaveFeatures) {
-        if (!feature_flags->IsEnabledByGuest(must_have)) {
-            VLOG(1) << "Sysimg does not enable must have feature: "
-                    << android_studio::EmulatorFeatureFlagState::EmulatorFeatureFlag_Name(
-                               must_have);
-            return false;
-        }
-    }
-
-    return true;
-}
 
 bool DefinitelyNotPhone(const android::goldfish::Avd& avd) {
     auto device_type = avd.GetDeviceType();
@@ -64,8 +34,7 @@ bool DefinitelyNotPhone(const android::goldfish::Avd& avd) {
 
 }  // namespace
 
-bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldfish::Avd>>& avd,
-                             const absl::StatusOr<FeatureFlags>& feature_flags, bool wipe_data) {
+bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldfish::Avd>>& avd) {
     if (!android::base::System::Get()->EnvGet(kNoTrampolineEnvVar).empty()) {
         VLOG(1) << "Not trampolining as AEMU_NO_TRAMPOLINE is set";
         return false;
@@ -85,26 +54,14 @@ bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldf
         return false;
     }
 
-    if (!HasMustHaveGuestFeatures(feature_flags)) {
-        VLOG(1) << "Trampolining as sysimg is missing required feature";
-        return true;
-    }
-
     if (DefinitelyNotPhone(**avd)) {
         VLOG(1) << "Trampolining as device type is not phone";
         return true;
     }
 
-    if ((*avd)->ApiLevel() < kVirtioReadyApiLevel) {
-        VLOG(1) << "Trampolining as api level is less than " << kVirtioReadyApiLevel;
-        return true;
-    }
-
-    if (!wipe_data && LastRunQemuVersion2(**avd)) {
-        LOG(WARNING)
-                << "This AVD was last used with the legacy emulator so will now try to switch. Use "
-                   "-wipe-data option to reset the AVD data and use this emulator.";
-        VLOG(1) << "Trampolining as last run qemu version is 2";
+    const int api_level = (*avd)->ApiLevel();
+    if (api_level < kMinSupportedApiLevel) {
+        VLOG(1) << "Trampolining as api level is less than " << kMinSupportedApiLevel;
         return true;
     }
 
