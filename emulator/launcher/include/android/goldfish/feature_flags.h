@@ -117,7 +117,6 @@ class FeatureFlags {
     void ApplyOverrides(std::string_view overrides, std::string_view source);
     void ApplyFeatureAction(std::string_view name, bool enable);
     void ApplyFeaturePatterns();
-    void SyncMinigbmVulkanSnapshotsDefault();
 
     template <typename Predicate>
     std::vector<EmulatorFeatureFlag> CollectFeatures(Predicate predicate) const;
@@ -127,7 +126,6 @@ class FeatureFlags {
     std::string emulator_version_;
     std::optional<HostInfo> host_info_;
     std::optional<HostGpuInfo> host_gpu_;
-    bool host_vulkan_snapshots_default_ = false;
 };
 
 }  // namespace android::goldfish

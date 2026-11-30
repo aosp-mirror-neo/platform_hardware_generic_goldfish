@@ -14,6 +14,8 @@
 
 #include "emulator/launcher/launcher_crash_annotations.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -41,32 +43,19 @@
 namespace android::goldfish {
 namespace {
 
-constexpr std::string_view kKnownGpuModes[] = {
-    "auto",
-    "auto-no-window",
-    "host",
-    "on",
-    "off",
-    "guest",
-    "mesa",
-    "lavapipe",
-    "vulkan",
-    "swiftshader",
-    "swiftshader_indirect",
-    "swangle",
-    "swangle_indirect",
-    "angle",
-    "angle_indirect",
-};
-
 std::string_view NormalizeGpuModeForCrashAnnotation(std::string_view raw_mode) {
     if (raw_mode.empty()) {
         return "auto";
     }
-    for (const std::string_view known : kKnownGpuModes) {
-        if (raw_mode == known) {
-            return known;
-        }
+    if (::goldfish::gpu::ParseGpuMode(raw_mode).has_value()) {
+        return raw_mode;
+    }
+    // Legacy modes no longer accepted by ParseGpuMode() but still safe to log unredacted.
+    constexpr std::array<std::string_view, 6> kLegacyKnownGpuModes = {
+        "auto-no-window", "on", "mesa", "vulkan", "angle", "angle_indirect",
+    };
+    if (std::ranges::find(kLegacyKnownGpuModes, raw_mode) != kLegacyKnownGpuModes.end()) {
+        return raw_mode;
     }
     return "custom";
 }
@@ -103,9 +92,9 @@ void PopulateAvdAndGpuCrashAnnotations(android::crashreport::SessionCrashAnnotat
     annotations.gpu_mode = FormatGpuModeForCrashAnnotation(avd, gpu_selection);
     annotations.vulkan_icd =
             android::crashreport::FormatVulkanIcdForCrashAnnotation(gpu_selection.vulkan_icd);
-    if (gpu_selection.selected_gpu.has_value()) {
+    if (gpu_selection.active_vulkan_gpu.has_value()) {
         annotations.active_vulkan_gpu =
-                FormatVulkanGpuForCrashAnnotation(*gpu_selection.selected_gpu);
+                FormatVulkanGpuForCrashAnnotation(*gpu_selection.active_vulkan_gpu);
     } else {
         annotations.active_vulkan_gpu.clear();
     }
@@ -195,15 +184,11 @@ std::string FormatGpuModeForCrashAnnotation(const Avd& avd,
 
 std::string FormatVulkanGpuForCrashAnnotation(const ::goldfish::gpu::VulkanGpuDeviceInfo& gpu) {
     const auto& props = gpu.properties;
-    const std::string_view device_name = gpu.DeviceName();
-    const uint64_t vram_mb = gpu.device_local_memory_bytes / (1024ULL * 1024ULL);
     return absl::StrFormat(
-            "%s (vendor=0x%04x device=0x%04x type=%d driver=0x%x api=%u.%u.%u "
-            "vram_mb=%llu)",
-            device_name, props.vendorID, props.deviceID, static_cast<int>(props.deviceType),
-            props.driverVersion, VK_API_VERSION_MAJOR(props.apiVersion),
-            VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
-            static_cast<unsigned long long>(vram_mb));
+            "%s (vendor=0x%04x device=0x%04x type=%d driver=0x%x api=%s vram_mb=%llu)",
+            gpu.DeviceName(), props.vendorID, props.deviceID, static_cast<int>(props.deviceType),
+            props.driverVersion, ::goldfish::gpu::FormatVulkanVersion(props.apiVersion),
+            static_cast<unsigned long long>(gpu.DeviceLocalMemoryMiB()));
 }
 
 std::string FormatHostGpusForCrashAnnotation(

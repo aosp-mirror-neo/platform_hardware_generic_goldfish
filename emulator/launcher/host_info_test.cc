@@ -17,7 +17,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -35,13 +34,18 @@
 #include "android/status/status_matcher_macros.h"
 #include "emulator/launcher/gpu_info.h"
 #include "emulator/launcher/gpu_selection.h"
+#include "emulator/launcher/testing/gpu_test_helpers.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "studio_stats.pb.h"
 
+using ::android::base::operator""_GiB;
+using ::android::base::StorageCapacity;
 using android::base::TestSystem;
 using android::goldfish::MockAvd;
 using ::goldfish::gpu::GpuSelection;
 using ::goldfish::gpu::VulkanGpuDeviceInfo;
+using ::goldfish::gpu::testing::MakeTestVulkanGpu;
 using ::testing::Return;
 using ::testing::ReturnRef;
 
@@ -328,31 +332,31 @@ TEST_F(HostInfoVulkanTest, setsProductChannelFromStudioConfig) {
 }
 
 TEST_F(HostInfoVulkanTest, populatesHostGpusAndSelectedGpu) {
-    VulkanGpuDeviceInfo integrated_gpu{};
-    integrated_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 189);
-    integrated_gpu.properties.driverVersion = 0x00400001;
-    integrated_gpu.properties.vendorID = 0x8086;
-    integrated_gpu.properties.deviceID = 0x9a49;
-    integrated_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    std::strncpy(integrated_gpu.properties.deviceName, "Intel(R) Xe Graphics",
-                 sizeof(integrated_gpu.properties.deviceName) - 1);
-    integrated_gpu.device_local_memory_bytes = 2147483648ULL;
-
-    VulkanGpuDeviceInfo discrete_gpu{};
-    discrete_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 277);
-    discrete_gpu.properties.driverVersion = 0x8a920000;
-    discrete_gpu.properties.vendorID = 0x10de;
-    discrete_gpu.properties.deviceID = 0x2684;
-    discrete_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    std::strncpy(discrete_gpu.properties.deviceName, "NVIDIA GeForce RTX 4090",
-                 sizeof(discrete_gpu.properties.deviceName) - 1);
-    discrete_gpu.device_local_memory_bytes = 25769803776ULL;
+    const VulkanGpuDeviceInfo integrated_gpu = MakeTestVulkanGpu({
+        .name = "Intel(R) Xe Graphics",
+        .vendor_id = 0x8086U,
+        .device_id = 0x9a49U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 189),
+        .driver_version = 0x00400001U,
+        .vram = 2_GiB,
+    });
+    const VulkanGpuDeviceInfo discrete_gpu = MakeTestVulkanGpu({
+        .name = "NVIDIA GeForce RTX 4090",
+        .vendor_id = 0x10deU,
+        .device_id = 0x2684U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 277),
+        .driver_version = 0x8a920000U,
+        .vram = 24_GiB,
+    });
 
     const GpuSelection selection{
         .emu_renderer = "host",
         .vulkan_icd = "",
         .host_gpus = {integrated_gpu, discrete_gpu},
-        .selected_gpu = discrete_gpu,
+        .selected_host_gpu = discrete_gpu,
+        .active_vulkan_gpu = discrete_gpu,
     };
 
     android_studio::AndroidStudioEvent event;
@@ -390,28 +394,30 @@ TEST_F(HostInfoVulkanTest, populatesHostGpusAndSelectedGpu) {
 }
 
 TEST_F(HostInfoVulkanTest, populatesSoftwareActiveVulkanHostGpu) {
-    VulkanGpuDeviceInfo host_gpu{};
-    host_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
-    host_gpu.properties.vendorID = 0x1002;
-    host_gpu.properties.deviceID = 0x73bf;
-    host_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    std::strncpy(host_gpu.properties.deviceName, "AMD Radeon RX 6800",
-                 sizeof(host_gpu.properties.deviceName) - 1);
-
-    VulkanGpuDeviceInfo software_gpu{};
-    software_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 4, 305);
-    software_gpu.properties.driverVersion = 0x00000001;
-    software_gpu.properties.vendorID = 0x10005;
-    software_gpu.properties.deviceID = 0x0000;
-    software_gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
-    std::strncpy(software_gpu.properties.deviceName, "llvmpipe (LLVM 21.1.8, 256 bits)",
-                 sizeof(software_gpu.properties.deviceName) - 1);
+    const VulkanGpuDeviceInfo host_gpu = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_id = 0x73bfU,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 0),
+        .driver_version = 0U,
+    });
+    const VulkanGpuDeviceInfo software_gpu = MakeTestVulkanGpu({
+        .name = "llvmpipe (LLVM 21.1.8, 256 bits)",
+        .vendor_id = 0x10005U,
+        .device_id = 0x0000U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 4, 305),
+        .driver_version = 0x00000001U,
+        .vram = StorageCapacity(0ULL),
+    });
 
     const GpuSelection selection{
         .emu_renderer = "lavapipe",
         .vulkan_icd = "lavapipe",
         .host_gpus = {host_gpu},
-        .selected_gpu = software_gpu,
+        .selected_host_gpu = host_gpu,
+        .active_vulkan_gpu = software_gpu,
     };
     android_studio::AndroidStudioEvent event;
     FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, selection);
@@ -433,17 +439,19 @@ TEST_F(HostInfoVulkanTest, populatesSoftwareActiveVulkanHostGpu) {
 }
 
 TEST_F(HostInfoVulkanTest, omitsActiveVulkanHostGpuWhenNoneSelected) {
-    VulkanGpuDeviceInfo host_gpu{};
-    host_gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
-    host_gpu.properties.vendorID = 0x1002;
-    host_gpu.properties.deviceID = 0x73bf;
-    std::strncpy(host_gpu.properties.deviceName, "AMD Radeon RX 6800",
-                 sizeof(host_gpu.properties.deviceName) - 1);
+    const VulkanGpuDeviceInfo host_gpu = MakeTestVulkanGpu({
+        .name = "AMD Radeon RX 6800",
+        .vendor_id = 0x1002U,
+        .device_id = 0x73bfU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 2, 0),
+        .driver_version = 0U,
+    });
 
     const GpuSelection selection{
         .vulkan_icd = "lavapipe",
         .host_gpus = {host_gpu},
-        .selected_gpu = std::nullopt,
+        .selected_host_gpu = host_gpu,
+        .active_vulkan_gpu = std::nullopt,
     };
     android_studio::AndroidStudioEvent event;
     FillEmulatorHostEvent(event, avd_, feature_flags_, 1234, 5678, true, false, selection);
@@ -464,7 +472,7 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
     {
         std::ofstream os(host_ini);
         os << "VulkanSnapshots = on\n";
-        os << "ForceSwiftshader = off\n";
+        os << "ForceGpuSoftware = off\n";
         os << "Minigbm = on\n";
         os << "Uwb = on\n";
     }
@@ -477,7 +485,7 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
     auto flags = FeatureFlags::Create({
         .host_ini_path = host_ini,
         .guest_ini_path = guest_ini,
-        .avd_feature_flags = "ForceSwiftshader,-Uwb",
+        .avd_feature_flags = "ForceGpuSoftware,-Uwb",
     });
     ASSERT_TRUE(flags.ok()) << flags.status();
 
@@ -490,13 +498,113 @@ TEST_F(HostInfoVulkanTest, populatesFeatureFlagState) {
                                                 EmulatorFeatureFlagState::MINIGBM,
                                                 EmulatorFeatureFlagState::UWB));
     EXPECT_THAT(ff_state.user_overridden_enabled_features(),
-                ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::FORCE_SWIFTSHADER));
+                ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
     EXPECT_THAT(ff_state.user_overridden_disabled_features(),
                 ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::UWB));
     EXPECT_THAT(ff_state.resulting_enabled_features(),
                 ::testing::UnorderedElementsAre(EmulatorFeatureFlagState::VULKAN_SNAPSHOTS,
                                                 EmulatorFeatureFlagState::MINIGBM,
-                                                EmulatorFeatureFlagState::FORCE_SWIFTSHADER));
+                                                EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+}
+
+TEST_F(HostInfoVulkanTest, populatesCliGpuModeOverridesInFeatureFlagState) {
+    using android_studio::EmulatorFeatureFlagState;
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("host", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("lavapipe", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    {
+        FeatureFlags flags;
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_enabled_features(),
+                ::testing::IsEmpty());
+        EXPECT_THAT(
+                event.emulator_details().feature_flag_state().user_overridden_disabled_features(),
+                ::testing::IsEmpty());
+    }
+
+    // When -gpu host overrides a server/baseline ForceGpuSoftware flag, Clearcut preserves the
+    // server attempted baseline and records both the enabled and disabled overrides.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("host", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_HOST));
+    }
+
+    // Passing -gpu auto preserves both server patterns and explicit ForceGpu* overrides without
+    // polluting user_overridden_disabled_features.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(), ::testing::IsEmpty());
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+    }
+
+    // Passing -gpu auto when ForceGpuSoftware is overridden on by the user AND matched by a
+    // server pattern keeps it enabled and does not turn it into a disabling override.
+    {
+        FeatureFlags flags = FeatureFlags::CreateForTesting({
+            EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
+        });
+        flags.SetEnabledOverride(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE, true);
+        ::goldfish::gpu::ApplyCliGpuModeOverrides("auto", flags);
+        android_studio::AndroidStudioEvent event;
+        FillEmulatorHostEvent(event, avd_, flags, 1, 2, true, false, GpuSelection{});
+        const auto& ff_state = event.emulator_details().feature_flag_state();
+        EXPECT_THAT(ff_state.attempted_enabled_feature_flags(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+        EXPECT_THAT(ff_state.user_overridden_disabled_features(), ::testing::IsEmpty());
+        EXPECT_THAT(ff_state.resulting_enabled_features(),
+                    ::testing::ElementsAre(EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE));
+    }
 }
 
 TEST_F(HostInfoVulkanTest, SetsRunningGeneralSessionPhaseOnHostEvent) {

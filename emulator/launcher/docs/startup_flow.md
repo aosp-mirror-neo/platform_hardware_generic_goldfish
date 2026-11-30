@@ -36,7 +36,8 @@ sequenceDiagram
     Note over Launcher: 6. Feature Patterns, Pre-launch Checks & Session Lock
     Launcher->>Launcher: ApplyHostFeaturePatterns() + ProbeVulkanGpuDevices()
     Launcher->>Launcher: PreparePrelaunchSession()
-    Launcher->>Launcher: ApplyGpuFeaturePatterns() + SelectGpu() + ApplyVulkanMemoryWorkarounds() + ReportCompatibilityIssues()
+    Launcher->>Launcher: ApplyGpuFeaturePatterns() + ApplyCliGpuModeOverrides() + ApplyMinigbmVulkanSnapshotsDefault()
+    Launcher->>Launcher: SelectGpu() + ApplyVulkanMemoryWorkarounds() + ReportCompatibilityIssues()
     Launcher->>Launcher: AvdSessionLock::Acquire()
     Launcher->>Config: Avd::PrepareWritableState()
 

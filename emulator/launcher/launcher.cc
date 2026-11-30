@@ -207,7 +207,7 @@ LauncherConfig CompleteCrashAnnotations(LauncherConfig config) {
     if (config.avd &&
         (ann.hypervisor.empty() || ann.avd_summary.empty() || ann.system_image_build.empty() ||
          ann.gpu_mode.empty() || ann.vulkan_icd.empty() ||
-         (config.gpu_selection.selected_gpu.has_value() && ann.active_vulkan_gpu.empty()) ||
+         (config.gpu_selection.active_vulkan_gpu.has_value() && ann.active_vulkan_gpu.empty()) ||
          (!config.gpu_selection.host_gpus.empty() && ann.host_gpus.empty()))) {
         android::crashreport::SessionCrashAnnotations avd_fallback;
         PopulateAvdAndGpuCrashAnnotations(avd_fallback, *config.avd, config.gpu_selection);

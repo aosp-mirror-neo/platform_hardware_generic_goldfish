@@ -1149,15 +1149,13 @@ static void help_shared_net_id(stralloc_t* out) {
 }
 
 static void help_gpu(stralloc_t* out) {
-    PRINTF("  Use -gpu <mode> to override the mode of hardware OpenGL ES emulation\n"
+    PRINTF("  Use -gpu <mode> to override the mode of hardware graphics emulation\n"
            "  indicated by the AVD. The following <mode> values should cover most\n"
            "  use cases:\n\n"
 
            "     auto (default)       -> Auto-select the renderer.\n"
-           "     host                 -> Use the host system's OpenGL driver.\n"
-           "     lavapipe             -> Use Lavapipe software renderer.\n"
-           "     swiftshader          -> Use SwiftShader software renderer. (Deprecated)\n"
-           "     swangle              -> Use ANGLE with swiftshader. (Deprecated)\n"
+           "     host                 -> Use the host system's graphics driver.\n"
+           "     software             -> Use the default software renderer.\n"
            "\n");
 }
 

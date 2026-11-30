@@ -150,6 +150,10 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::RGTC_TEXTURE_SUPPORT:
     case S::VULKAN_NATIVE_SWAPCHAIN:
     case S::UX_TEST_2024:
+    case S::FORCE_ANGLE:
+    case S::FORCE_SWIFTSHADER:
+    case S::FORCE_LAVAPIPE:
+    case S::FORCE_LAVAPIPE_FOR_SOFTWARE_RENDERING:
         return true;
     default:
         return false;
@@ -623,8 +627,6 @@ absl::StatusOr<FeatureFlags> FeatureFlags::Create(const Options& options) {
         const auto it = map.find(feature);
         return it != map.end() && it->second == FeatureStatus::On;
     };
-    flags.host_vulkan_snapshots_default_ =
-            is_enabled_in(host_ini_map, android_studio::EmulatorFeatureFlagState::VULKAN_SNAPSHOTS);
     for (auto& [feature, state] : flags.features_) {
         if (IsGuestFeature(feature)) {
             state.is_enabled_by_guest = is_enabled_in(guest_ini_map, feature);
@@ -671,8 +673,6 @@ absl::StatusOr<FeatureFlags> FeatureFlags::Create(const Options& options) {
             LoadPatternsWithFallback(options.cached_patterns_path, options.default_patterns_path);
     if (flags.patterns_.has_value()) {
         flags.ApplyFeaturePatterns();
-    } else {
-        flags.SyncMinigbmVulkanSnapshotsDefault();
     }
 
     return flags;
@@ -767,10 +767,23 @@ void FeatureFlags::ApplyOverrides(std::string_view overrides, std::string_view s
 }
 
 void FeatureFlags::ApplyFeatureAction(std::string_view name, bool enable) {
-    const auto feature = StringToFeature(name);
+    auto feature = StringToFeature(name);
     if (!feature.has_value()) {
         LOG(WARNING) << "Unknown feature action in server patterns: " << name;
         return;
+    }
+    // Temporary compatibility shim: server and bundled GPU denylist patterns still
+    // emit legacy force-GPU flags (ForceSwiftshader, ForceLavapipe, ForceANGLE)
+    // instead of ForceGpuSoftware. Map enabling actions to ForceGpuSoftware so
+    // denylisted GPUs stay on software rendering once auto mode enables host GPUs,
+    // without waiting for the server protobuf migration.
+    // ForceLavapipeForSoftwareRendering is intentionally NOT mapped because it only
+    // chose Lavapipe when software rendering was already selected.
+    // TODO(b/520445586): Remove once server/bundled patterns migrate to ForceGpuSoftware.
+    if (enable && (*feature == android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER ||
+                   *feature == android_studio::EmulatorFeatureFlagState::FORCE_LAVAPIPE ||
+                   *feature == android_studio::EmulatorFeatureFlagState::FORCE_ANGLE)) {
+        feature = android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE;
     }
     if (IsIgnoredLegacy(*feature)) {
         VLOG(1) << "Ignoring legacy feature action in server patterns: " << name;
@@ -783,17 +796,9 @@ void FeatureFlags::ApplyFeatureAction(std::string_view name, bool enable) {
     const bool was_enabled = IsEnabled(*feature);
     SetIfNotOverridden(*feature, enable);
     if (IsEnabled(*feature) != was_enabled) {
-        VLOG(1) << "Server feature pattern " << (enable ? "enabled " : "disabled ") << name;
+        VLOG(1) << "Server feature pattern " << (enable ? "enabled " : "disabled ")
+                << FeatureToString(*feature);
     }
-}
-
-void FeatureFlags::SyncMinigbmVulkanSnapshotsDefault() {
-    using S = android_studio::EmulatorFeatureFlagState;
-    // Default VulkanSnapshots on whenever Minigbm is enabled (unless explicitly
-    // overridden via user INI, AVD config, env, or -feature); if a feature pattern
-    // later disables Minigbm, restore the host INI default for VulkanSnapshots.
-    SetIfNotOverridden(S::VULKAN_SNAPSHOTS,
-                       host_vulkan_snapshots_default_ || IsEnabled(S::MINIGBM));
 }
 
 void FeatureFlags::ApplyFeaturePatterns() {
@@ -817,7 +822,6 @@ void FeatureFlags::ApplyFeaturePatterns() {
             ApplyFeatureAction(emulator_features::Feature_Name(action.feature()), action.enable());
         }
     }
-    SyncMinigbmVulkanSnapshotsDefault();
 }
 
 void FeatureFlags::ApplyHostFeaturePatterns(const HostInfo& host_info) {

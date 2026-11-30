@@ -16,7 +16,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
@@ -31,6 +30,8 @@
 #include "emulator/launcher/gpu_info.h"
 #include "emulator/launcher/gpu_selection.h"
 #include "emulator/launcher/host_info.h"
+#include "emulator/launcher/testing/gpu_test_helpers.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "mock_avd.h"
 #include "studio_stats.pb.h"
 #include "vulkan/vulkan.h"
@@ -38,8 +39,10 @@
 namespace android::goldfish {
 namespace {
 
+using ::android::base::operator""_GiB;
 using ::goldfish::gpu::GpuSelection;
 using ::goldfish::gpu::VulkanGpuDeviceInfo;
+using ::goldfish::gpu::testing::MakeTestVulkanGpu;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::NiceMock;
@@ -87,22 +90,23 @@ TEST(LauncherCrashAnnotationsTest, PopulatesAndRoundTripsAllSessionFieldsWithout
     EXPECT_CALL(avd, BuildFingerprint())
             .WillRepeatedly(Return("google/sdk_gphone64_arm64/emu64a:17/CE2A/15505217:user"));
 
-    VulkanGpuDeviceInfo gpu{};
-    gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 277);
-    gpu.properties.driverVersion = 0x8a920000;
-    gpu.properties.vendorID = 0x10de;
-    gpu.properties.deviceID = 0x2684;
-    gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    std::strncpy(gpu.properties.deviceName, "NVIDIA GeForce RTX 4090",
-                 sizeof(gpu.properties.deviceName) - 1);
-    gpu.device_local_memory_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    const VulkanGpuDeviceInfo gpu = MakeTestVulkanGpu({
+        .name = "NVIDIA GeForce RTX 4090",
+        .vendor_id = 0x10deU,
+        .device_id = 0x2684U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 277),
+        .driver_version = 0x8a920000U,
+        .vram = 24_GiB,
+    });
 
     GpuSelection gpu_selection{
         .chosen_gpu_mode = "auto",
         .emu_renderer = "host",
         .vulkan_icd = "",
         .host_gpus = {gpu},
-        .selected_gpu = gpu,
+        .selected_host_gpu = gpu,
+        .active_vulkan_gpu = gpu,
     };
 
     android::crashreport::SessionCrashAnnotations annotations;
@@ -189,8 +193,8 @@ TEST(LauncherCrashAnnotationsTest, RedactsUnrecognizedGpuModeValues) {
     hw.hw_gpu_enabled = true;
     EXPECT_CALL(avd, Hw()).WillRepeatedly(ReturnRef(hw));
 
-    for (const std::string& known :
-         {"auto", "host", "lavapipe", "angle_indirect", "swiftshader_indirect", "guest", "off"}) {
+    for (const std::string& known : {"auto", "host", "software", "lavapipe", "angle_indirect",
+                                     "swiftshader_indirect", "guest", "off"}) {
         EXPECT_EQ(FormatGpuModeForCrashAnnotation(
                           avd, GpuSelection{.chosen_gpu_mode = known, .emu_renderer = "lavapipe"}),
                   known + " (renderer=lavapipe enabled=true)");

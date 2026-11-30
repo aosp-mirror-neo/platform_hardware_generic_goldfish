@@ -515,7 +515,7 @@ class LauncherTest : public testing::Test {
 
 TEST_F(LauncherTest, CanLaunchEmulator) {
     auto avd = CreateMockAvd();
-    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER,
+    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
                                      true);
 
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
@@ -555,7 +555,7 @@ TEST_F(LauncherTest, CanLaunchEmulator) {
                 const auto& ff_state = event.as_event.emulator_details().feature_flag_state();
                 if (ff_state.user_overridden_enabled_features_size() == 1 &&
                     ff_state.user_overridden_enabled_features(0) ==
-                            android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER) {
+                            android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE) {
                     saw_feature_flag_metric = true;
                 }
             });
@@ -1009,7 +1009,7 @@ TEST_F(LauncherTest, CompletesCrashAnnotationsForwardsEnvAndAttachesSnapshots) {
     gpu.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
     gpu.properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
     std::snprintf(gpu.properties.deviceName, sizeof(gpu.properties.deviceName), "llvmpipe");
-    gpu_selection.selected_gpu = gpu;
+    gpu_selection.active_vulkan_gpu = gpu;
     gpu_selection.host_gpus = {gpu};
 
     // Pre-populate core_version and avd_summary while leaving sibling fields empty to verify
@@ -2544,7 +2544,7 @@ TEST_F(LauncherTest, AcquiresShutdownSnapshotLockOnGracefulQuickbootShutdown) {
     const fs::path avd_dir = avd->GetContentPath();
     const fs::path snapshot_lock_dir =
             android::base::file::ScopedFileLock::LockPathForTarget(avd_dir / SNAPSHOT_LOCK);
-    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER,
+    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
                                      true);
 
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
@@ -2596,7 +2596,7 @@ TEST_F(LauncherTest, DoesNotAcquireShutdownSnapshotLockWhenNoSnapshotSaveSet) {
     const fs::path avd_dir = avd->GetContentPath();
     const fs::path snapshot_lock_dir =
             android::base::file::ScopedFileLock::LockPathForTarget(avd_dir / SNAPSHOT_LOCK);
-    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER,
+    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
                                      true);
 
     ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
@@ -2946,7 +2946,7 @@ TEST_F(LauncherTest,
     const fs::path avd_dir = avd->GetContentPath();
     const fs::path snapshot_lock_dir =
             android::base::file::ScopedFileLock::LockPathForTarget(avd_dir / SNAPSHOT_LOCK);
-    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER,
+    feature_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE,
                                      true);
     opts.no_window = false;
 

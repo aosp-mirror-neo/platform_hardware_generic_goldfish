@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "goldfish/gvk/i_meta_loader.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "vulkan/vulkan.h"
 
 namespace goldfish::gpu {
@@ -45,7 +46,15 @@ struct VulkanGpuDeviceInfo {
     constexpr std::string_view DeviceName() const noexcept {
         return BoundedCStrView(properties.deviceName);
     }
+
+    /// Returns device-local memory rounded down to whole MiB.
+    constexpr uint64_t DeviceLocalMemoryMiB() const noexcept {
+        return ::android::base::StorageCapacity(device_local_memory_bytes).MiB();
+    }
 };
+
+/// Formats a packed Vulkan API or driver version as `"<major>.<minor>.<patch>"`.
+std::string FormatVulkanVersion(uint32_t version);
 
 // Returns the Vulkan ICD name used for physical host GPU probing and execution
 // ("" for the system default on Linux/Windows; "kosmickrisp" or "moltenvk" on macOS).
