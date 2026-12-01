@@ -493,7 +493,7 @@ class LauncherTest : public testing::Test {
     AndroidOptions opts;
     FeatureFlags feature_flags;
     ::goldfish::gpu::GpuSelection gpu_selection{
-        .chosen_gpu_mode = "auto",
+        .requested_gpu_mode = "auto",
         .emu_renderer = "lavapipe",
         .vulkan_icd = "lavapipe",
     };

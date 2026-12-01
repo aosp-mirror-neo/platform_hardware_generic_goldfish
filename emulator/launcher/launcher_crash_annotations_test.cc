@@ -101,7 +101,7 @@ TEST(LauncherCrashAnnotationsTest, PopulatesAndRoundTripsAllSessionFieldsWithout
     });
 
     GpuSelection gpu_selection{
-        .chosen_gpu_mode = "auto",
+        .requested_gpu_mode = "auto",
         .emu_renderer = "host",
         .vulkan_icd = "",
         .host_gpus = {gpu},
@@ -195,13 +195,13 @@ TEST(LauncherCrashAnnotationsTest, RedactsUnrecognizedGpuModeValues) {
 
     for (const std::string& known : {"auto", "host", "software", "lavapipe", "angle_indirect",
                                      "swiftshader_indirect", "guest", "off"}) {
-        EXPECT_EQ(FormatGpuModeForCrashAnnotation(
-                          avd, GpuSelection{.chosen_gpu_mode = known, .emu_renderer = "lavapipe"}),
+        EXPECT_EQ(FormatGpuModeForCrashAnnotation(avd, GpuSelection{.requested_gpu_mode = known,
+                                                                    .emu_renderer = "lavapipe"}),
                   known + " (renderer=lavapipe enabled=true)");
     }
 
     const GpuSelection custom_selection{
-        .chosen_gpu_mode = "alice_custom_mode",
+        .requested_gpu_mode = "alice_custom_mode",
         .emu_renderer = "lavapipe",
     };
     const std::string formatted = FormatGpuModeForCrashAnnotation(avd, custom_selection);

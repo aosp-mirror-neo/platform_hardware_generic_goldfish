@@ -136,9 +136,9 @@ struct GpuSelectionInputs {
 };
 
 struct GpuSelection {
-    /// Effective GPU mode after CLI, AVD config, and ForceGpu* feature flags
+    /// Requested GPU mode after CLI, AVD config, and ForceGpu* feature flags
     /// ("auto", "host", or "software").
-    std::string chosen_gpu_mode;
+    std::string requested_gpu_mode;
     /// ANDROID_EMU_RENDERER value passed to QEMU ("host" or "lavapipe").
     std::string emu_renderer;
     /// ANDROID_EMU_VK_ICD value passed to QEMU ("" for system default, "lavapipe",
@@ -218,6 +218,8 @@ std::optional<VulkanGpuDeviceInfo> SelectVulkanGpuDevice(
 
 /// Selects the emulator GPU mode and Vulkan ICD from already-probed `host_gpus`
 /// and a pre-selected `selected_host_gpu` from `SelectVulkanGpuDevice(host_gpus)`.
+/// In `auto` mode, uses the host GPU when it meets `HostGpuRequirements::ForAutoMode()`
+/// and falls back to software rendering with a warning otherwise.
 GpuSelection SelectGpu(GpuSelectionInputs inputs);
 
 // Applies the Vulkan memory feature flag workarounds, unless the user overrode the flags:

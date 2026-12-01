@@ -62,6 +62,7 @@ using ::goldfish::gpu::testing::PackNvidiaDriverVersion;
 using ::goldfish::metrics::testing::FakeMetricsWriter;
 using ::testing::_;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -100,7 +101,7 @@ class PrelaunchTest : public ::testing::Test {
                 *called_out = true;
             }
             return {
-                .chosen_gpu_mode = "auto",
+                .requested_gpu_mode = "auto",
                 .emu_renderer = "lavapipe",
                 .vulkan_icd = "lavapipe",
             };
@@ -281,7 +282,7 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
         .driver_version = VK_MAKE_API_VERSION(0, 24, 0, 0),
     });
 
-    hw_.hw_gpu_mode = "host";
+    hw_.hw_gpu_mode = "auto";
     AndroidOptions opts{};
     PrelaunchResult result = PreparePrelaunchSession({
         .avd = avd_,
@@ -293,6 +294,7 @@ TEST_F(PrelaunchTest, ForwardsHostGpusAndAppliesVulkanMemoryWorkarounds) {
 
     ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
     const auto& session = std::get<PrelaunchSession>(result);
+    EXPECT_EQ(session.gpu_selection.requested_gpu_mode, "auto");
     EXPECT_EQ(session.gpu_selection.emu_renderer, "host");
     EXPECT_TRUE(session.gpu_selection.UsesHostGpu());
     ASSERT_TRUE(session.gpu_selection.selected_host_gpu.has_value());
@@ -407,7 +409,7 @@ TEST_F(PrelaunchTest, EnablesVulkanAllocateHostMemoryForSoftwareRendererOnWindow
             .select_gpu_fn =
                     [&c](::goldfish::gpu::GpuSelectionInputs) -> ::goldfish::gpu::GpuSelection {
                 return {
-                    .chosen_gpu_mode = std::string(c.renderer),
+                    .requested_gpu_mode = std::string(c.renderer),
                     .emu_renderer = std::string(c.renderer),
                     .vulkan_icd = c.renderer == "lavapipe" ? "lavapipe" : "",
                     .selected_host_gpu = c.selected_host_gpu,
@@ -439,7 +441,7 @@ TEST_F(PrelaunchTest, PreAppliedFeatureFlagsPropagateToSelectorAndCompatibilityC
             // Host renderer without active_host_gpu fails CheckHardwareGpu unless GUEST_ANGLE is
             // already disabled on feature_flags before EvaluateAvdCompatibility runs.
             return {
-                .chosen_gpu_mode = "host",
+                .requested_gpu_mode = "host",
                 .emu_renderer = "host",
                 .vulkan_icd = "host",
             };
@@ -575,7 +577,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(dual_result));
         const auto& dual_session = std::get<PrelaunchSession>(dual_result);
         EXPECT_FALSE(dual_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
-        EXPECT_EQ(dual_session.gpu_selection.chosen_gpu_mode, "host");
+        EXPECT_EQ(dual_session.gpu_selection.requested_gpu_mode, "host");
         EXPECT_EQ(dual_session.gpu_selection.emu_renderer, "host");
         EXPECT_TRUE(dual_session.gpu_selection.UsesHostGpu());
         ASSERT_TRUE(dual_session.gpu_selection.selected_host_gpu.has_value());
@@ -604,7 +606,7 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(forced_result));
         const auto& forced_session = std::get<PrelaunchSession>(forced_result);
         EXPECT_TRUE(forced_adapter_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
-        EXPECT_EQ(forced_session.gpu_selection.chosen_gpu_mode, "software");
+        EXPECT_EQ(forced_session.gpu_selection.requested_gpu_mode, "software");
         EXPECT_EQ(forced_session.gpu_selection.emu_renderer, "lavapipe");
 
         // Explicit `-gpu host` overrides the server ForceGpuSoftware pattern while preserving
@@ -676,6 +678,152 @@ TEST_F(PrelaunchTest, AppliesSelectedHostGpuFeaturePatternsBeforeSelectingGpu) {
         });
         ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(empty_result));
         EXPECT_FALSE(compute_only_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
+    }
+
+    // 4. A capable host GPU matched by a legacy ForceSwiftshader=true server denylist pattern
+    // still falls back to lavapipe in both default auto mode and explicit `-gpu auto` (via the
+    // temporary ForceGpuSoftware shim) without polluting disabled_overrides.
+    {
+        const std::filesystem::path legacy_denylist = temp_dir_.path / "legacy_denylist.protobuf";
+        ASSERT_OK(android::base::file::CreatePrivateFileExclusive(legacy_denylist, R"pb(
+            pattern {
+              hwconfig { hostgpuinfo { make: "10de" device_id: "2900" } }
+              featureaction { feature: ForceSwiftshader enable: true }
+            })pb"));
+
+        for (std::string_view cli_gpu : {"", "auto"}) {
+            SCOPED_TRACE(cli_gpu);
+            ASSERT_OK_AND_ASSIGN(FeatureFlags denylisted_flags,
+                                 FeatureFlags::Create({.default_patterns_path = legacy_denylist}));
+            denylisted_flags.SetEnabledOverride(S::GUEST_ANGLE, true);
+
+            hw_.hw_gpu_mode = "auto";
+            std::string gpu_arg(cli_gpu);
+            AndroidOptions auto_opts{};
+            auto_opts.read_only = true;
+            if (!gpu_arg.empty()) {
+                auto_opts.gpu = gpu_arg.data();
+            }
+
+            PrelaunchResult denylisted_result = PreparePrelaunchSession({
+                .avd = avd_,
+                .opts = auto_opts,
+                .feature_flags = denylisted_flags,
+                .reporter = reporter_,
+                .host_gpus = {nvidia_gpu},
+            });
+            ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(denylisted_result));
+            const auto& session = std::get<PrelaunchSession>(denylisted_result);
+            EXPECT_TRUE(denylisted_flags.IsEnabled(S::FORCE_GPU_SOFTWARE));
+            EXPECT_THAT(denylisted_flags.GetDisabledOverride(), IsEmpty());
+            EXPECT_EQ(session.gpu_selection.requested_gpu_mode, "software");
+            EXPECT_FALSE(session.gpu_selection.UsesHostGpu());
+            EXPECT_EQ(session.gpu_selection.emu_renderer, "lavapipe");
+        }
+    }
+}
+
+TEST_F(PrelaunchTest, ForwardsAppleSiliconProbeToAutoModeGpuSelection) {
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillRepeatedly(Return(absl::OkStatus()));
+    sys_.SetOsType(android::base::OsType::kMac);
+    hw_.hw_gpu_mode = "auto";
+
+    const ::goldfish::gpu::VulkanGpuDeviceInfo apple_gpu = MakeTestVulkanGpu({
+        .name = "Apple M4 Pro",
+        .vendor_id = 0x106bU,
+        .device_id = 0x0001U,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        .api_version = VK_MAKE_API_VERSION(0, 1, 3, 290),
+        .driver_version = VK_MAKE_API_VERSION(0, 1, 0, 0),
+    });
+
+    AndroidOptions opts{};
+    opts.read_only = true;
+
+    // Intel Mac probe (`is_apple_silicon = false`) falls back to lavapipe in auto mode.
+    {
+        PrelaunchResult intel_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+            .host_probes = {.is_apple_silicon = false},
+            .host_gpus = {apple_gpu},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(intel_result));
+        const auto& session = std::get<PrelaunchSession>(intel_result);
+        EXPECT_EQ(session.gpu_selection.requested_gpu_mode, "auto");
+        EXPECT_FALSE(session.gpu_selection.UsesHostGpu());
+        EXPECT_EQ(session.gpu_selection.emu_renderer, "lavapipe");
+        EXPECT_FALSE(session.gpu_selection.active_vulkan_gpu.has_value());
+    }
+
+    // Apple Silicon probe (`is_apple_silicon = true`) selects host rendering in auto mode.
+    {
+        PrelaunchResult arm_result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = feature_flags_,
+            .reporter = reporter_,
+            .host_probes = {.is_apple_silicon = true},
+            .host_gpus = {apple_gpu},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(arm_result));
+        const auto& session = std::get<PrelaunchSession>(arm_result);
+        EXPECT_EQ(session.gpu_selection.requested_gpu_mode, "auto");
+        EXPECT_TRUE(session.gpu_selection.UsesHostGpu());
+        EXPECT_EQ(session.gpu_selection.emu_renderer, "host");
+        ASSERT_TRUE(session.gpu_selection.active_vulkan_gpu.has_value());
+        EXPECT_EQ(session.gpu_selection.active_vulkan_gpu->DeviceName(), "Apple M4 Pro");
+    }
+}
+
+TEST_F(PrelaunchTest, AutoModeFallbackAvoidsFatalGpuCheckWhileExplicitHostFails) {
+    EXPECT_CALL(avd_, PrepareWritableState(_)).WillRepeatedly(Return(absl::OkStatus()));
+    sys_.SetOsType(android::base::OsType::kLinux);
+    hw_.hw_gpu_mode = "auto";
+
+    const ::goldfish::gpu::VulkanGpuDeviceInfo old_nvidia = MakeTestVulkanGpu({
+        .driver_version = PackNvidiaDriverVersion(553U, 34U),
+    });
+
+    // Auto mode falls back to lavapipe and bypasses the fatal hardware GPU compatibility error.
+    {
+        FeatureFlags auto_flags = feature_flags_;
+        AndroidOptions opts{};
+        opts.read_only = true;
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = auto_flags,
+            .reporter = reporter_,
+            .host_gpus = {old_nvidia},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+        const auto& session = std::get<PrelaunchSession>(result);
+        EXPECT_EQ(session.gpu_selection.requested_gpu_mode, "auto");
+        EXPECT_EQ(session.gpu_selection.emu_renderer, "lavapipe");
+        EXPECT_FALSE(session.gpu_selection.UsesHostGpu());
+    }
+
+    // Explicit `-gpu host` honors host selection and fails the hardware GPU compatibility check.
+    {
+        FeatureFlags host_flags = feature_flags_;
+        std::string host_mode = "host";
+        AndroidOptions opts{};
+        opts.read_only = true;
+        opts.gpu = host_mode.data();
+        PrelaunchResult result = PreparePrelaunchSession({
+            .avd = avd_,
+            .opts = opts,
+            .feature_flags = host_flags,
+            .reporter = reporter_,
+            .host_gpus = {old_nvidia},
+        });
+        ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+        const auto& exit = std::get<PrelaunchExit>(result);
+        EXPECT_EQ(exit.exit_code, 1);
+        EXPECT_THAT(exit.studio_fatal_message, HasSubstr("553.35.0"));
     }
 }
 

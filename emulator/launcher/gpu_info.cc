@@ -168,6 +168,9 @@ std::vector<VulkanGpuDeviceInfo> ProbeVulkanGpuDevices(const std::filesystem::pa
         return {};
     }
 
+    // Request the loader's reported instance version (matching
+    // VkDecoderGlobalState::on_vkCreateInstance) so portability ICDs such as MoltenVK do not clamp
+    // VkPhysicalDeviceProperties::apiVersion down to 1.1.0 when probing device capabilities.
     const VkApplicationInfo app_info = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
@@ -175,7 +178,7 @@ std::vector<VulkanGpuDeviceInfo> ProbeVulkanGpuDevices(const std::filesystem::pa
         .applicationVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
         .pEngineName = "android_emulator",
         .engineVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
-        .apiVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
+        .apiVersion = instance_version,
     };
 
     VkInstanceCreateInfo create_info = {
