@@ -485,7 +485,7 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
                 testing::Contains(StartsWith("driver=goldfish_pipe,property=renderer_features,"
                                              "value=")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
-    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlAsyncSwap:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlDirectMem:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("HasSharedSlotsHostMemoryAllocator:enabled")));
@@ -532,8 +532,45 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         EXPECT_THAT(params, testing::Contains(HasSubstr("GuestVulkanOnly:enabled")));
         EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled")));
         EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
-        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanVirtualQueue:enabled"))));
+    }
+
+    // -no-snapshot omits VulkanSnapshots:enabled on legacy goldfish_pipe.
+    {
+        FakeEmulator emu(AndroidOptions{.no_snapshot = true});
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    }
+
+    // Disabling the VulkanSnapshots feature flag omits VulkanSnapshots:enabled on legacy.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::VULKAN_SNAPSHOTS, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
     }
 
     // -no-vulkan-composition omits VulkanNativeSwapchain while keeping GuestVulkanOnly.
@@ -571,6 +608,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         const auto params = dev.getQemuParameters(emu.config());
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     }
 
     // Explicit -renderer-features Vulkan:disabled suppresses GuestVulkanOnly/VulkanNativeSwapchain.
@@ -590,6 +628,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         const auto params = dev.getQemuParameters(emu.config());
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
     }
 
     // API <= 30 keeps Vulkan off and never emits GuestVulkanOnly/VulkanNativeSwapchain.
@@ -608,6 +647,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEna
         const auto params = dev.getQemuParameters(emu.config());
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
         EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
     }
 }
 
@@ -897,7 +937,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeGatesVulkanBetweenApi31AndApi36) {
     hw.hw_lcd_width = 1080;
     hw.hw_lcd_height = 2400;
 
-    // API 31 enables Vulkan on goldfish_pipe while keeping VulkanSnapshots disabled.
+    // API 31 enables Vulkan and VulkanSnapshots on goldfish_pipe when snapshots are on.
     {
         FakeEmulator emu;
         emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
@@ -912,7 +952,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeGatesVulkanBetweenApi31AndApi36) {
 
         const auto params = dev.getQemuParameters(emu.config());
         EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
-        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     }
 
     // API 30 disables Vulkan and omits VulkanSnapshots on goldfish_pipe.

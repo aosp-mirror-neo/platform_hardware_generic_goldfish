@@ -248,11 +248,9 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     }
 
     // Snapshots can also be taken at runtime (gRPC, console), not only at exit.
-    // VulkanSnapshots defaults on via ApplyMinigbmVulkanSnapshotsDefault in
-    // PreparePrelaunchSession whenever Minigbm is enabled (unless explicitly
-    // overridden off or disabled with -no-snapshot); legacy goldfish_pipe keeps
-    // VulkanSnapshots disabled.
-    if (!legacy_goldfish_gpu && mSnapshotDevice.snapshots_enabled() &&
+    // Enable VulkanSnapshots whenever host Vulkan and snapshots are enabled
+    // (unless explicitly overridden off or disabled with -no-snapshot).
+    if (gpu_vulkan.vulkan_enabled && mSnapshotDevice.snapshots_enabled() &&
         ff.IsEnabled(S::VULKAN_SNAPSHOTS)) {
         renderer_features.push_back("VulkanSnapshots:enabled");
     }

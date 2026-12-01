@@ -73,7 +73,11 @@ namespace goldfish::snapshot {
 //   6 -> 7: hardware-properties.ini changed hw.ramSize and vm.heapSize from
 //           int32 (4 bytes) to StorageCapacity (8 bytes) in avd_info VMState
 //           (b/586653613).
-inline constexpr int kSnapshotVersionBase = 7;
+//   7 -> 8: legacy goldfish_gpu (API 31-36) enabled VulkanSnapshots, adding
+//           Vulkan ColorBuffer, RenderThreadInfo::m_puid, and
+//           VkDecoderGlobalState sections to the gfxstream snapshot stream
+//           (b/583831442).
+inline constexpr int kSnapshotVersionBase = 8;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 
