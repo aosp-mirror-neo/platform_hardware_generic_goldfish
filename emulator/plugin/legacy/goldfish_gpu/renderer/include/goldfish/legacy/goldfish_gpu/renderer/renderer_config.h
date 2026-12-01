@@ -53,10 +53,9 @@ SelectedRenderer ParseRendererBackend(std::string_view env_value);
 /// then applies `renderer_features`, a ','/';'-separated list of
 /// `"<FeatureName>:enabled|disabled"` entries.
 ///
-/// On API 31..36 with Vulkan enabled, `GuestVulkanOnly` and
-/// `VulkanNativeSwapchain` may be enabled for GuestAngle images;
-/// `VulkanSnapshots` remains pinned disabled on this transport. Requesting
-/// `GuestVulkanOnly` or `VulkanNativeSwapchain` while `Vulkan` is disabled
+/// On API 31..36 with Vulkan enabled, `GuestVulkanOnly`,
+/// `VulkanNativeSwapchain`, and `VulkanSnapshots` may be enabled via
+/// `renderer_features`. Requesting any of them while `Vulkan` is disabled
 /// (either via API-level gating or `Vulkan:disabled`) logs a warning and forces
 /// them off, returning `absl::OkStatus()` rather than an error.
 ///

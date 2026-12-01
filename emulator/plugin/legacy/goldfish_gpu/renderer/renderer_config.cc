@@ -62,9 +62,9 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
     features->Surfaceless.setEnabled(true);
     // API 31..36 (goldfish_pipe) runs host Vulkan emulation alongside host GLES
     // by default, with HostComposition over renderControl. GuestAngle images opt
-    // into GuestVulkanOnly / VulkanNativeSwapchain via renderer_features.
+    // into GuestVulkanOnly / VulkanNativeSwapchain via renderer_features, and
+    // callers with snapshots enabled opt into VulkanSnapshots:enabled.
     // API <= 30 guests lack VulkanQueueSubmitWithCommands and keep Vulkan off.
-    // VulkanSnapshots remains disabled on goldfish_pipe (API <= 36).
     features->Vulkan.setEnabled(vulkan_supported);
     features->VulkanBatchedDescriptorSetUpdate.setEnabled(true);
     features->VulkanIgnoredHandles.setEnabled(true);
@@ -107,14 +107,6 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
         }
     }
 
-    // VulkanSnapshots is not supported on the legacy goldfish_pipe transport.
-    if (features->VulkanSnapshots.enabled()) {
-        LOG(WARNING) << "goldfish_gpu: renderer_features enabled '"
-                     << features->VulkanSnapshots.getName()
-                     << "', which the goldfish_pipe transport does not support; forcing it off";
-        features->VulkanSnapshots.setEnabled(false);
-    }
-
     if (!vulkan_supported && features->Vulkan.enabled()) {
         LOG(WARNING) << "goldfish_gpu: renderer_features enabled 'Vulkan' on guest API level "
                      << guest_api_level << " (supported on API " << kMinGoldfishGpuVulkanApiLevel
@@ -126,7 +118,8 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
         return absl::OkStatus();
     }
     for (gfxstream::host::BoolFeatureInfo* vk_feature :
-         {&features->GuestVulkanOnly, &features->VulkanNativeSwapchain}) {
+         {&features->GuestVulkanOnly, &features->VulkanNativeSwapchain,
+          &features->VulkanSnapshots}) {
         if (vk_feature->enabled()) {
             LOG(WARNING) << "goldfish_gpu: renderer_features enabled '" << vk_feature->getName()
                          << "' with Vulkan disabled; forcing it off";

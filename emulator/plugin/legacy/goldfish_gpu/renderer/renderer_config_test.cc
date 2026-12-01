@@ -78,14 +78,14 @@ TEST(RendererConfigTest, FeatureSetAppliesOverridesAndEglOnEgl) {
     EXPECT_TRUE(features.EglOnEgl.enabled());
 }
 
-TEST(RendererConfigTest, FeatureSetAllowsGuestVulkanOnlyWithVulkanAndPinsSnapshotsOff) {
+TEST(RendererConfigTest, FeatureSetAllowsVulkanFeaturesWhenVulkanEnabled) {
     gfxstream::host::FeatureSet features;
     ASSERT_OK(
             BuildFeatureSet("Vulkan:enabled,VulkanSnapshots:enabled;GuestVulkanOnly:enabled;"
                             "VulkanNativeSwapchain:enabled",
                             /*egl_on_egl=*/false, &features, kMaxGoldfishGpuVulkanApiLevel));
     EXPECT_TRUE(features.Vulkan.enabled());
-    EXPECT_FALSE(features.VulkanSnapshots.enabled());
+    EXPECT_TRUE(features.VulkanSnapshots.enabled());
     EXPECT_TRUE(features.GuestVulkanOnly.enabled());
     EXPECT_TRUE(features.VulkanNativeSwapchain.enabled());
 
@@ -108,7 +108,7 @@ TEST(RendererConfigTest, FeatureSetGatesVulkanBetweenApi31AndApi36Inclusive) {
                                 "VulkanNativeSwapchain:enabled",
                                 /*egl_on_egl=*/false, &features, api));
         EXPECT_TRUE(features.Vulkan.enabled()) << "api=" << api;
-        EXPECT_FALSE(features.VulkanSnapshots.enabled()) << "api=" << api;
+        EXPECT_TRUE(features.VulkanSnapshots.enabled()) << "api=" << api;
         EXPECT_TRUE(features.GuestVulkanOnly.enabled()) << "api=" << api;
         EXPECT_TRUE(features.VulkanNativeSwapchain.enabled()) << "api=" << api;
     }

@@ -65,8 +65,9 @@ TEST(MakeSnapshotVersionTest, LayoutAndHistory) {
     // 3 -> 4 for the VM state moving to snapshots.qcow2 (b/576262656),
     // 4 -> 5 for Location::accuracy in avd_info VMState,
     // 5 -> 6 for virtio-serial-pci max_ports capped from 31 to 8,
-    // 6 -> 7 for hw.ramSize and vm.heapSize changing from int32 to StorageCapacity (b/586653613).
-    EXPECT_EQ(kSnapshotVersionBase, 7);
+    // 6 -> 7 for hw.ramSize and vm.heapSize changing from int32 to StorageCapacity (b/586653613),
+    // 7 -> 8 for VulkanSnapshots enabled on legacy goldfish_gpu (b/583831442).
+    EXPECT_EQ(kSnapshotVersionBase, 8);
 }
 
 TEST(MakeSnapshotVersionTest, GpuDeviceField) {
