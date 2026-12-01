@@ -156,7 +156,7 @@ std::string FormatAvdSummaryForCrashAnnotation(const Avd& avd) {
             android_studio::EmulatorAvdInfo::EmulatorAvdImageKind_Name(avd.ImageKind());
     std::string summary = absl::StrFormat(
             "api=%d abi=%s arch=%s type=%s device=%s", avd.ApiLevel(), avd.Abi(), hw.hw_cpu_arch,
-            FormatDeviceTypeForCrashAnnotation(avd.GetDeviceType()), device_name);
+            FormatDeviceTypeForCrashAnnotation(avd.DeviceType()), device_name);
     if (!image_kind.empty()) {
         absl::StrAppendFormat(&summary, " image=%s", image_kind);
     }

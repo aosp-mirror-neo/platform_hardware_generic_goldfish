@@ -216,7 +216,7 @@ void FillAvdInfo(android_studio::EmulatorAvdInfo& avd_info, const Avd& avd) {
     FillAvdFileInfo(*avd_info.add_files(), android_studio::EmulatorAvdFile::SYSTEM,
                     sys_img_paths.system_image, /*is_custom=*/false);
 
-    avd_info.add_properties(ToClearcutLogAvdProperty(avd.GetDeviceType()));
+    avd_info.add_properties(ToClearcutLogAvdProperty(avd.DeviceType()));
 }
 
 }  // namespace

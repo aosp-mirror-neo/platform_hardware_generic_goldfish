@@ -30,7 +30,9 @@ namespace fs = std::filesystem;
 class MockAvd : public Avd {
   public:
     MockAvd() {
-        ON_CALL(*this, GetDeviceType()).WillByDefault([]() { return DeviceType::kPhone; });
+        ON_CALL(*this, DeviceType()).WillByDefault([]() {
+            return android::goldfish::DeviceType::kPhone;
+        });
         ON_CALL(*this, Name()).WillByDefault([]() { return std::string("mock_avd"); });
         ON_CALL(*this, GetSystemImagePaths())
                 .WillByDefault(testing::ReturnRef(default_system_image_paths_));
@@ -41,7 +43,7 @@ class MockAvd : public Avd {
 
     MOCK_METHOD(std::string, Details, (bool verbose), (const, override));
     MOCK_METHOD(std::string, Name, (), (const, override));
-    MOCK_METHOD(DeviceType, GetDeviceType, (), (const, override));
+    MOCK_METHOD(android::goldfish::DeviceType, DeviceType, (), (const, override));
     MOCK_METHOD(fs::path, GetContentPath, (), (const, override));
     MOCK_METHOD(std::optional<absl::Time>, CreationTime, (), (const, override));
     MOCK_METHOD(absl::Status, PrepareWritableState, (const AvdWritableOptions& options),

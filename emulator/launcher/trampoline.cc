@@ -27,7 +27,7 @@ namespace {
 constexpr std::string_view kNoTrampolineEnvVar = "AEMU_NO_TRAMPOLINE";
 
 bool DefinitelyNotPhone(const android::goldfish::Avd& avd) {
-    auto device_type = avd.GetDeviceType();
+    auto device_type = avd.DeviceType();
     return device_type != android::goldfish::DeviceType::kPhone &&
            device_type != android::goldfish::DeviceType::kUnknown;
 }

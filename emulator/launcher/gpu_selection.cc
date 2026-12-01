@@ -579,7 +579,7 @@ GpuSelection SelectGpu(GpuSelectionInputs inputs) {
         use_host_gpu = true;
         break;
     case RequestedGpuMode::kAuto:
-        use_host_gpu = (inputs.avd.GetDeviceType() == ::android::goldfish::DeviceType::kXr) ||
+        use_host_gpu = (inputs.avd.DeviceType() == ::android::goldfish::DeviceType::kXr) ||
                        !IsHostGpuDenyListed(inputs.host_gpus, inputs.selected_host_gpu);
         break;
     case RequestedGpuMode::kSoftware:

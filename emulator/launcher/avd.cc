@@ -433,9 +433,9 @@ absl::Status PopulateReadOnlyOverlayDir(const fs::path& src_dir, const fs::path&
 
 class FileBackedAvd : public Avd {
   public:
-    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch, DeviceType device_type,
-                  SystemImagePaths system_image_paths, IniFile config_ini, BuildProp build,
-                  HardwareConfig hw_cfg, fs::path content_path,
+    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch,
+                  android::goldfish::DeviceType device_type, SystemImagePaths system_image_paths,
+                  IniFile config_ini, BuildProp build, HardwareConfig hw_cfg, fs::path content_path,
                   std::optional<absl::Time> creation_time)
             : name_(std::move(name))
             , id_(std::move(id))
@@ -588,7 +588,7 @@ class FileBackedAvd : public Avd {
         return absl::OkStatus();
     }
 
-    DeviceType GetDeviceType() const override { return device_type_; }
+    android::goldfish::DeviceType DeviceType() const override { return device_type_; }
 
     std::vector<Avd::SnapshotInfo> ListSnapshots(ImageInspector inspector) const override {
         std::vector<Avd::SnapshotInfo> result;
@@ -711,7 +711,7 @@ class FileBackedAvd : public Avd {
 
     std::string Details(const bool verbose) const override {
         if (verbose) {
-            auto icon = GetIconForDeviceType(GetDeviceType());
+            auto icon = GetIconForDeviceType(DeviceType());
             return absl::StrFormat("%s (%s) %s api: %d arch: %s res: %4dx%4d build: %s flavor: %s",
                                    Id(), DisplayName(), icon, ApiLevel(), Abi(),
                                    hw_cfg_.hw_lcd_width, hw_cfg_.hw_lcd_height, BuildNumber(),
@@ -789,7 +789,7 @@ class FileBackedAvd : public Avd {
     std::string name_;  // AVD config name (`-avd <name>` / `<name>.ini`), returned by `avd name`.
     std::string id_;    // Per-launch instance ID (`-id <id>`, or `name_`), returned by `avd id`.
     CpuArchitecture arch_;
-    DeviceType device_type_;
+    android::goldfish::DeviceType device_type_;
 
     SystemImagePaths system_image_paths_;
     IniFile config_ini_;

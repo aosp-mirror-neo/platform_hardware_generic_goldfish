@@ -81,7 +81,7 @@ TEST(LauncherCrashAnnotationsTest, PopulatesAndRoundTripsAllSessionFieldsWithout
     EXPECT_CALL(avd, Hw()).WillRepeatedly(ReturnRef(hw));
     EXPECT_CALL(avd, ApiLevel()).WillRepeatedly(Return(37));
     EXPECT_CALL(avd, Abi()).WillRepeatedly(Return("arm64-v8a"));
-    EXPECT_CALL(avd, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
+    EXPECT_CALL(avd, DeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
     EXPECT_CALL(avd, ImageKind())
             .WillRepeatedly(Return(android_studio::EmulatorAvdInfo::PLAY_STORE_KIND));
     EXPECT_CALL(avd, BuildSdk()).WillRepeatedly(Return("37"));
@@ -167,7 +167,7 @@ TEST(LauncherCrashAnnotationsTest, GpuModeFallsBackToAvdConfigWhenGpuSelectionIs
     EXPECT_CALL(avd, Hw()).WillRepeatedly(ReturnRef(hw));
     EXPECT_CALL(avd, ApiLevel()).WillRepeatedly(Return(36));
     EXPECT_CALL(avd, Abi()).WillRepeatedly(Return("x86_64"));
-    EXPECT_CALL(avd, GetDeviceType()).WillRepeatedly(Return(DeviceType::kTv));
+    EXPECT_CALL(avd, DeviceType()).WillRepeatedly(Return(DeviceType::kTv));
     EXPECT_CALL(avd, ImageKind()).WillRepeatedly(Return(android_studio::EmulatorAvdInfo::AOSP_ATD));
 
     EXPECT_EQ(FormatGpuModeForCrashAnnotation(avd, GpuSelection{}), "auto (enabled=false)");

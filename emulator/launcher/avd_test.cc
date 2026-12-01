@@ -539,7 +539,7 @@ TEST_F(AvdTest, DeviceType) {
                 "abi=x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("phone_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kPhone);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kPhone);
     }
 
     auto tv_avd_dir = CreateTestAvd("tv_avd", "android-30", 30);
@@ -548,7 +548,7 @@ TEST_F(AvdTest, DeviceType) {
                 "x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("tv_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kTv);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kTv);
     }
 
     auto wear_avd_dir = CreateTestAvd("wear_avd", "android-30", 30);
@@ -557,7 +557,7 @@ TEST_F(AvdTest, DeviceType) {
                 "x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("wear_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kWear);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kWear);
     }
 
     // Generic system image (GSI / MP37) where ro.product.system.name is generic_system_google
@@ -572,7 +572,7 @@ TEST_F(AvdTest, DeviceType) {
                 "ro.system.build.version.sdk=37\nro.product.cpu.abi=x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("gsi_phone_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kPhone);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kPhone);
         EXPECT_THAT(avd->Details(/*verbose=*/true), ::testing::HasSubstr("📱"));
     }
 
@@ -585,7 +585,7 @@ TEST_F(AvdTest, DeviceType) {
                 "ro.system.build.version.sdk=34\nro.product.cpu.abi=x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("xr_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kXr);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kXr);
         EXPECT_THAT(avd->Details(/*verbose=*/true), ::testing::HasSubstr("🥽"));
     }
 
@@ -598,7 +598,7 @@ TEST_F(AvdTest, DeviceType) {
                 "ro.system.build.version.sdk=36\nro.product.cpu.abi=x86_64");
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("glasses_avd"));
-        EXPECT_EQ(avd->GetDeviceType(), DeviceType::kGlasses);
+        EXPECT_EQ(avd->DeviceType(), DeviceType::kGlasses);
         EXPECT_THAT(avd->Details(/*verbose=*/true), ::testing::HasSubstr("👓"));
     }
 }
@@ -1271,7 +1271,7 @@ TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
                 "hw.lcd.width=454\nhw.lcd.height=454\nhw.lcd.density=320\n");
 
     ASSERT_OK_AND_ASSIGN(auto wear_avd, LoadAvd("wear_api37_avd"));
-    EXPECT_EQ(wear_avd->GetDeviceType(), DeviceType::kWear);
+    EXPECT_EQ(wear_avd->DeviceType(), DeviceType::kWear);
     EXPECT_EQ(wear_avd->Hw().hw_ramSize, 2048_MiB);
 
     fs::path phone_dir = CreateTestAvd("phone_api37_avd", "android-37", 37);
@@ -1281,7 +1281,7 @@ TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
                 "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n");
 
     ASSERT_OK_AND_ASSIGN(auto phone_avd, LoadAvd("phone_api37_avd"));
-    EXPECT_EQ(phone_avd->GetDeviceType(), DeviceType::kPhone);
+    EXPECT_EQ(phone_avd->DeviceType(), DeviceType::kPhone);
     EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096_MiB);
 }
 
