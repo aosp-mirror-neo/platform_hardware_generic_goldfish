@@ -479,6 +479,20 @@ class HostMemoryAllocatorSubdevice final : public IAddressSpaceSubdevice {
 
     void Teardown() override { TeardownNonVirtual(); }
 
+    void OnGuestBlockDeallocate(uint64_t offset, uint64_t size) override {
+        for (auto it = regions_.begin(); it != regions_.end();) {
+            const uint64_t bar_offset = it->first;
+            const uint64_t region_size = it->second->Size();
+            if (RangesOverlap(bar_offset, region_size, offset, size)) {
+                std::shared_ptr<AlignedHostBuffer> retired_buf = std::move(it->second);
+                regions_.erase(it++);
+                bar1_->UnmapAndRetire(bar_offset, [retired_buf]() { retired_buf->Reset(); });
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void Save(archive::IWriter& w) const {
         std::vector<std::pair<uint64_t, const AlignedHostBuffer*>> sorted;
         sorted.reserve(regions_.size());
@@ -511,14 +525,20 @@ class HostMemoryAllocatorSubdevice final : public IAddressSpaceSubdevice {
                 return absl::DataLossError(absl::StrCat("host_memory region ", i, " size ", size,
                                                         " is outside [1, ", bar1_->Size(), "]"));
             }
+            if ((bar_offset % page_size_) != 0ULL || (size % page_size_) != 0ULL) {
+                return absl::DataLossError(
+                        absl::StrCat("host_memory region ", i, " bar_offset ", bar_offset, " size ",
+                                     size, " is not aligned to page_size ", page_size_));
+            }
             if (!allocator_->IsInsideGuestBlock(bar_offset, size)) {
                 return absl::NotFoundError(absl::StrCat("host_memory region ", i, " bar_offset ",
                                                         bar_offset, " size ", size,
                                                         " is not inside any restored guest block"));
             }
-            if (regions_.contains(bar_offset)) {
-                return absl::DataLossError(absl::StrCat("host_memory region ", i, " bar_offset ",
-                                                        bar_offset, " appears twice"));
+            if (regions_.contains(bar_offset) || OverlapsExistingRegion(bar_offset, size)) {
+                return absl::DataLossError(
+                        absl::StrCat("host_memory region ", i, " bar_offset ", bar_offset, " size ",
+                                     size, " overlaps an existing host_memory region"));
             }
             auto buf = AlignedHostBuffer::Allocate(size, page_size_);
             if (buf == nullptr) {
@@ -538,6 +558,15 @@ class HostMemoryAllocatorSubdevice final : public IAddressSpaceSubdevice {
     }
 
   private:
+    bool OverlapsExistingRegion(uint64_t bar_offset, uint64_t size) const {
+        for (const auto& [existing_offset, existing_buf] : regions_) {
+            if (RangesOverlap(existing_offset, existing_buf->Size(), bar_offset, size)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void TeardownNonVirtual() {
         for (auto& [bar_offset, buf] : regions_) {
             std::shared_ptr<AlignedHostBuffer> retired_buf = std::move(buf);
@@ -578,7 +607,7 @@ class HostMemoryAllocatorSubdevice final : public IAddressSpaceSubdevice {
         }
         const uint64_t aligned_size = *aligned_size_opt;
         if (!allocator_->IsInsideGuestBlock(bar_offset, aligned_size) ||
-            regions_.contains(bar_offset)) {
+            regions_.contains(bar_offset) || OverlapsExistingRegion(bar_offset, aligned_size)) {
             ping.metadata = static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEinval));
             return;
         }
@@ -1619,6 +1648,11 @@ void GoldfishAddressSpaceDevice::ExecuteCommand(uint32_t cmd) {
         if (has_live_subdevice_mapping) {
             status_ = kAsErrnoEinval;
             break;
+        }
+        for (auto& [h, slot] : handles_) {
+            if (slot.subdevice != nullptr) {
+                slot.subdevice->OnGuestBlockDeallocate(block_offset_, *guest_size);
+            }
         }
         UnmapUserMappingsInRange(block_offset_, *guest_size);
         if (!allocator_.Free(block_offset_)) {

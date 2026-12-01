@@ -1211,6 +1211,72 @@ TEST(GoldfishAddressSpaceTest, LoadStateRejectsHugeCountsNamingTheLimit) {
     EXPECT_TRUE(ar.Empty());
 }
 
+// HostMemoryAllocatorSubdevice::Restore() must reject host_memory regions that are not aligned to
+// the page size or that overlap a region restored earlier, and leave no BAR 1 mappings behind.
+TEST(GoldfishAddressSpaceTest, LoadStateRejectsMisalignedAndOverlappingHostMemoryRegions) {
+    auto source = MakePopulatedDevice(PopulateOptions{.host_memory = true});
+    const ParsedSnapshot snap = ParsedSnapshot::FromDevice(*source->dev);
+    ASSERT_EQ(snap.handles.size(), 1U);
+    ASSERT_EQ(static_cast<AddressSpaceSubdeviceType>(snap.handles[0].type),
+              AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    ASSERT_EQ(snap.handles[0].regions.size(), 1U);
+    const ParsedSnapshot::HostMemoryRegion& region = snap.handles[0].regions[0];
+    ASSERT_EQ(region.bar_offset, 4096ULL);
+    ASSERT_EQ(region.size, 4096ULL);
+    auto target = MakePopulatedDevice(PopulateOptions{});
+
+    // Misaligned bar_offset (still inside the guest block).
+    ParsedSnapshot bad = snap;
+    bad.handles[0].regions[0].bar_offset += 1ULL;
+    archive::DequeArchive ar = bad.ToArchive();
+    EXPECT_THAT(target->dev->LoadState(ar),
+                StatusIs(absl::StatusCode::kDataLoss,
+                         HasSubstr("host_memory region 0 bar_offset 4097 size 4096 is not "
+                                   "aligned to page_size")));
+    EXPECT_TRUE(target->bar1_state->mappings.empty());
+
+    // Misaligned size. Rejected before the region payload is read.
+    bad = snap;
+    bad.handles[0].regions[0].size_override = 4095ULL;
+    ar = bad.ToArchive();
+    EXPECT_THAT(target->dev->LoadState(ar),
+                StatusIs(absl::StatusCode::kDataLoss,
+                         HasSubstr("host_memory region 0 bar_offset 4096 size 4095 is not "
+                                   "aligned to page_size")));
+    EXPECT_TRUE(target->bar1_state->mappings.empty());
+
+    // Two regions at the same bar_offset.
+    bad = snap;
+    bad.handles[0].regions.push_back(region);
+    ar = bad.ToArchive();
+    EXPECT_THAT(target->dev->LoadState(ar),
+                StatusIs(absl::StatusCode::kDataLoss,
+                         HasSubstr("host_memory region 1 bar_offset 4096 size 4096 overlaps an "
+                                   "existing host_memory region")));
+    target->bar1_state->FlushRcu();
+    EXPECT_TRUE(target->bar1_state->mappings.empty());
+
+    // A region at a different bar_offset whose range covers the first region.
+    bad = snap;
+    ParsedSnapshot::HostMemoryRegion covering;
+    covering.bar_offset = 0ULL;
+    covering.size = 8192ULL;
+    covering.bytes.assign(8192U, 0xA5U);
+    bad.handles[0].regions.push_back(covering);
+    ar = bad.ToArchive();
+    EXPECT_THAT(target->dev->LoadState(ar),
+                StatusIs(absl::StatusCode::kDataLoss,
+                         HasSubstr("host_memory region 1 bar_offset 0 size 8192 overlaps an "
+                                   "existing host_memory region")));
+    target->bar1_state->FlushRcu();
+    EXPECT_TRUE(target->bar1_state->mappings.empty());
+
+    ar = snap.ToArchive();
+    ASSERT_OK(target->dev->LoadState(ar));
+    EXPECT_TRUE(ar.Empty());
+    EXPECT_FALSE(target->bar1_state->mappings.empty());
+}
+
 TEST(GoldfishAddressSpaceTest, CoreSaveAndLoadRoundTripsThroughQemuFile) {
     auto source = MakePopulatedDevice(PopulateOptions{.host_memory = true});
     QEMUFile file;
@@ -2491,6 +2557,214 @@ TEST(GoldfishAddressSpaceTest, ConcurrentWriteBar1OffsetWhileMappingAndUnmapping
     EXPECT_FALSE(gpu.IsBar1MappingValid(block_offset, kWriteSize));
     EXPECT_FALSE(gpu.WriteBar1Mapping(block_offset, payload.data(), payload.size()));
     EXPECT_GE(successful_writes.load(std::memory_order_relaxed), 0);
+}
+
+TEST(GoldfishAddressSpaceTest,
+     HostMemoryAllocatorSubdeviceUnmapsOnGuestBlockDeallocateAndPreventsStaleMapping) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    bar1_state->host_page_size = 16384ULL;
+    bar1_state->defer_rcu = true;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    // 1. Allocate a guest block at BAR 1 offset 0.
+    dev.Write(kAsRegBlockSizeLow, 16384U);
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                                  dev.Read(kAsRegBlockOffsetLow);
+    ASSERT_EQ(block_offset, 0ULL);
+
+    // 2. Open two HostMemoryAllocatorSubdevice (type 5) handles.
+    constexpr uint64_t kPingGpa1 = 0x1000;
+    constexpr uint64_t kPingGpa2 = 0x2000;
+    const uint32_t handle1 = OpenSubdevice(dev, *mem_ptr, kPingGpa1,
+                                           AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    const uint32_t handle2 = OpenSubdevice(dev, *mem_ptr, kPingGpa2,
+                                           AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    ASSERT_NE(handle1, 0U);
+    ASSERT_NE(handle2, 0U);
+
+    // 3. Map 16 KiB via handle1 at offset 0.
+    const uint64_t target_gpa = bar1_state->guest_phys_base + block_offset;
+    mem_ptr->Put(kPingGpa1,
+                 AddressSpacePing{
+                     .offset = target_gpa, .size = 16384ULL, .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle1);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa1).metadata, 0ULL);
+    ASSERT_TRUE(bar1_state->mappings.contains(block_offset));
+    void* old_hva = gpu.resolve_dma_cb(target_gpa);
+    ASSERT_NE(old_hva, nullptr);
+    static_cast<uint8_t*>(old_hva)[0] = 0xAB;
+
+    // 4. Deallocate the guest block BEFORE calling kHostMemCmdUnallocate (b/581433550 sequence).
+    // The Stage-2 BAR 1 mapping must be removed synchronously before the BAR 1 offset is freed.
+    dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(block_offset));
+    dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(block_offset >> 32));
+    dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    EXPECT_FALSE(bar1_state->mappings.contains(block_offset));
+    EXPECT_EQ(gpu.resolve_dma_cb(target_gpa), nullptr);
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+
+    // 5. Re-allocate a new guest block; it recycles BAR 1 offset 0 with no stale mapping present.
+    dev.Write(kAsRegBlockSizeLow, 16384U);
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t reused_offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                                   dev.Read(kAsRegBlockOffsetLow);
+    ASSERT_EQ(reused_offset, block_offset);
+    EXPECT_FALSE(bar1_state->mappings.contains(reused_offset));
+    EXPECT_EQ(gpu.resolve_dma_cb(target_gpa), nullptr);
+
+    // 6. Map a fresh zero-initialized buffer via handle2 at the recycled offset.
+    mem_ptr->Put(kPingGpa2,
+                 AddressSpacePing{
+                     .offset = target_gpa, .size = 16384ULL, .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle2);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa2).metadata, 0ULL);
+    void* new_hva = gpu.resolve_dma_cb(target_gpa);
+    ASSERT_NE(new_hva, nullptr);
+    EXPECT_EQ(static_cast<uint8_t*>(new_hva)[0], 0U);
+
+    // 7. A delayed/stale kHostMemCmdUnallocate on handle1 must fail with -EINVAL and must NOT
+    // unmap handle2's active mapping at the recycled offset.
+    mem_ptr->Put(kPingGpa1,
+                 AddressSpacePing{.offset = target_gpa, .metadata = kHostMemCmdUnallocate});
+    dev.Write(kAsRegPing, handle1);
+    EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa1).metadata,
+              static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEinval)));
+    EXPECT_TRUE(bar1_state->mappings.contains(reused_offset));
+    EXPECT_EQ(gpu.resolve_dma_cb(target_gpa), new_hva);
+}
+
+TEST(GoldfishAddressSpaceTest,
+     HostMemoryAllocatorSubdeviceDeallocateBlockUnmapsOnlyOverlappingRegions) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    bar1_state->host_page_size = 4096ULL;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    // Allocate two distinct guest blocks.
+    dev.Write(kAsRegBlockSizeLow, 0x8000U);
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_a = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+
+    dev.Write(kAsRegBlockSizeLow, 0x4000U);
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_b = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+    ASSERT_NE(block_a, block_b);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle =
+            OpenSubdevice(dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    // Map two regions inside block_a and one inside block_b.
+    const uint64_t a_off0 = block_a;
+    const uint64_t a_off1 = block_a + 0x4000ULL;
+    const uint64_t b_off0 = block_b;
+    for (uint64_t off : {a_off0, a_off1, b_off0}) {
+        mem_ptr->Put(kPingGpa, AddressSpacePing{.offset = bar1_state->guest_phys_base + off,
+                                                .size = 4096ULL,
+                                                .metadata = kHostMemCmdAllocate});
+        dev.Write(kAsRegPing, handle);
+        ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    }
+    EXPECT_EQ(bar1_state->mappings.size(), 3U);
+
+    // Deallocate block_a: both block_a regions must be unmapped, while block_b stays mapped.
+    dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(block_a));
+    dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(block_a >> 32));
+    dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+
+    EXPECT_FALSE(bar1_state->mappings.contains(a_off0));
+    EXPECT_FALSE(bar1_state->mappings.contains(a_off1));
+    EXPECT_TRUE(bar1_state->mappings.contains(b_off0));
+    EXPECT_NE(gpu.resolve_dma_cb(bar1_state->guest_phys_base + b_off0), nullptr);
+}
+
+TEST(GoldfishAddressSpaceTest,
+     HostMemoryAllocatorSubdeviceRejectsOverlappingMisalignedAndOverflowRequests) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    bar1_state->host_page_size = 16384ULL;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    dev.Write(kAsRegBlockSizeLow, 0x10000U);  // 64 KiB
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t block_offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                                  dev.Read(kAsRegBlockOffsetLow);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle =
+            OpenSubdevice(dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+    const uint64_t expected_einval = static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEinval));
+
+    // Overflowing size on page roundup must be rejected.
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.offset = bar1_state->guest_phys_base + block_offset,
+                                            .size = std::numeric_limits<uint64_t>::max() - 10ULL,
+                                            .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, expected_einval);
+
+    // Offset not aligned to 16 KiB effective page size must be rejected.
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = bar1_state->guest_phys_base + block_offset + 4096ULL,
+                                  .size = 16384ULL,
+                                  .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, expected_einval);
+
+    // Map [0, 32 KiB).
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.offset = bar1_state->guest_phys_base + block_offset,
+                                            .size = 32768ULL,
+                                            .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+
+    // Overlapping [16 KiB, 32 KiB) must be rejected without disturbing [0, 32 KiB).
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = bar1_state->guest_phys_base + block_offset + 16384ULL,
+                                  .size = 16384ULL,
+                                  .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, expected_einval);
+    EXPECT_TRUE(bar1_state->mappings.contains(block_offset));
+
+    // Non-overlapping [32 KiB, 48 KiB) succeeds.
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = bar1_state->guest_phys_base + block_offset + 32768ULL,
+                                  .size = 16384ULL,
+                                  .metadata = kHostMemCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    EXPECT_TRUE(bar1_state->mappings.contains(block_offset + 32768ULL));
 }
 
 }  // namespace
