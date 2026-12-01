@@ -50,6 +50,7 @@
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/logcat_pipe_plug.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_codec_options.h"
 #include "goldfish/sensors/foldable.h"
@@ -318,6 +319,13 @@ absl::Status AvdExtendedUniverse::Initialize() {
                                         avd_universe.adb_qemud_service_);
     }
 
+    if (android::goldfish::UseLegacyLogcatPipe(avd_props.avd_api)) {
+        avd_universe.logcat_pipe_sink_ =
+                std::make_shared<legacy::LogcatPipeSink>(avd_props.logcat_output);
+        legacy::RegisterLogcatPipeService(registry, avd_universe.logcat_pipe_sink_, client_loop,
+                                          qemu_loop.get());
+    }
+
     avd_universe.multi_display = display::IMultiDisplay::Create(
             client_loop, qemu_loop.get(),
             avd_universe.GetSensorsPhysicalModel().GetFoldableConfig());
@@ -412,6 +420,11 @@ AvdExtendedUniverse::~AvdExtendedUniverse() {
     if (qemu_event_loop) {
         WaitUntilEventLoopsIdle();
         ShutdownQemuLoop();
+    }
+
+    if (logcat_pipe_sink_) {
+        logcat_pipe_sink_->Flush();
+        logcat_pipe_sink_.reset();
     }
 
     // Input clients that outlive the universe may still hold the dispatcher.

@@ -39,6 +39,7 @@
 #include "goldfish/devices/unix_pipe/unix_pipe.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/logcat_pipe_plug.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/perf_stat_reporter.h"
 #include "goldfish/metrics/snapshot_metrics.h"
@@ -178,6 +179,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::shared_ptr<::goldfish::grpc::v2::InputDispatcher> input_dispatcher_;
     DisplayEventSubscription input_display_subscription_;
     std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
+    std::shared_ptr<legacy::LogcatPipeSink> logcat_pipe_sink_;
     struct ShutdownNotifierDeleter {
         void operator()(Notifier* notifier) const;
     };

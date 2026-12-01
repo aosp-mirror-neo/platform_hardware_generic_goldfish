@@ -1813,6 +1813,103 @@ TEST_F(LauncherTest, LogcatOutputLogsErrorAndSkipsFileChardevOnUserBuild) {
                 testing::Not(testing::Contains(testing::HasSubstr("file,id=forhvc1"))));
 }
 
+TEST_F(LauncherTest, LegacyApiRoutesLogcatOutputThroughAvdstartInsteadOfVirtconsole) {
+    const CpuAccelerator prev_accel = GetCurrentCpuAccelerator();
+    const AndroidCpuAcceleration prev_code = GetCurrentCpuAcceleratorStatusCode();
+    const std::string prev_status = GetCurrentCpuAcceleratorStatus();
+    const absl::Cleanup restore_accel = [prev_accel, prev_code, prev_status]() {
+        if (prev_accel == CPU_ACCELERATOR_NONE) {
+            SetCurrentCpuAcceleratorForTesting(prev_accel, prev_code, prev_status.c_str());
+        }
+    };
+    if (prev_accel == CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CPU_ACCELERATOR_KVM, ANDROID_CPU_ACCELERATION_READY, "");
+    }
+
+    char logcat_output[] = "/tmp/legacy,logcat.txt";
+    opts.logcat_output = logcat_output;
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(30));
+    EXPECT_CALL(*avd, BuildType()).WillRepeatedly(Return("userdebug"));
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection,
+                                       std::nullopt,
+                                       {}}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("null,id=forhvc1"));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("file,id=forhvc1"))));
+    EXPECT_THAT(launch_config->args,
+                testing::Contains(testing::AllOf(
+                        testing::StartsWith("avdstart,"),
+                        testing::HasSubstr(",logcat_output=/tmp/legacy,,logcat.txt,"))));
+}
+
+TEST_F(LauncherTest, LegacyApiUserBuildLogsErrorAndOmitsAvdstartLogcatOutput) {
+    const CpuAccelerator prev_accel = GetCurrentCpuAccelerator();
+    const AndroidCpuAcceleration prev_code = GetCurrentCpuAcceleratorStatusCode();
+    const std::string prev_status = GetCurrentCpuAcceleratorStatus();
+    const absl::Cleanup restore_accel = [prev_accel, prev_code, prev_status]() {
+        if (prev_accel == CPU_ACCELERATOR_NONE) {
+            SetCurrentCpuAcceleratorForTesting(prev_accel, prev_code, prev_status.c_str());
+        }
+    };
+    if (prev_accel == CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CPU_ACCELERATOR_KVM, ANDROID_CPU_ACCELERATION_READY, "");
+    }
+
+    char logcat_output[] = "/tmp/legacy_user_logcat.txt";
+    opts.logcat_output = logcat_output;
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(29));
+    EXPECT_CALL(*avd, BuildType()).WillRepeatedly(Return("user"));
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection,
+                                       std::nullopt,
+                                       {}}};
+
+    absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _,
+                              testing::AllOf(testing::HasSubstr("-logcat-output"),
+                                             testing::HasSubstr("'user' system image"),
+                                             testing::HasSubstr("'userdebug' and 'eng'"),
+                                             testing::HasSubstr("adb logcat"))))
+            .Times(1);
+    mock_log.StartCapturingLogs();
+
+    auto launch_config = emulator.launch_config();
+    mock_log.StopCapturingLogs();
+
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("null,id=forhvc1"));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("file,id=forhvc1"))));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("logcat_output="))));
+}
+
 TEST_F(LauncherTest, ShutsDownDirectlyWhenNoEmulatorProcess) {
     auto avd = CreateMockAvd();
 

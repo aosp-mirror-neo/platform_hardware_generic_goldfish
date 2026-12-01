@@ -177,10 +177,17 @@ TEST(LogSanitizerTest, RedactsCliFlagsKeyValuePropertiesAndProxyCredentials) {
     EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
                       "avdstart,serial_number=5554,avd_display_name=Doe,, Jane,"
                       "avd_dir=/home/Doe,, Jane/.android/avd/test.avd,"
+                      "logcat_output=/home/Doe,, Jane/secret_logcat.txt,"
                       "snapshot_name=custom_snap,metrics_user_id=00112233-4455-6677-8899-"
                       "aabbccddeeff"),
               "avdstart,serial_number=5554,avd_display_name=<redacted>,"
-              "avd_dir=<redacted>,snapshot_name=<redacted>,metrics_user_id=<redacted>");
+              "avd_dir=<redacted>,logcat_output=<redacted>,"
+              "snapshot_name=<redacted>,metrics_user_id=<redacted>");
+
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "avdstart,serial_number=5554,logcat_output=secret_logcat.txt,"
+                      "snapshot_name=default_boot"),
+              "avdstart,serial_number=5554,logcat_output=<redacted>,snapshot_name=default_boot");
 
     EXPECT_EQ(
             SanitizeLogMessageForCrashAnnotation(

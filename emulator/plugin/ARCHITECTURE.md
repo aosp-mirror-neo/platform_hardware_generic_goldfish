@@ -25,7 +25,7 @@
 | **wasapi** | Windows WASAPI audio backend (`AudioMixengBackend`). | [Architecture](wasapi/ARCHITECTURE.md) |
 | **media** | Shared GPU-agnostic FFmpeg video decoder/encoder core for API <= 36 and API >= 37 transports. | [README](media/README.md) |
 | **hal** | Hardware Abstraction Layer devices (GPS, Sensors, Camera, Vehicle, Multi-Display, XR, virtio-gpu-gfxstream). | [Architecture](hal/ARCHITECTURE.md) |
-| **legacy** | Legacy API <= 36 devices (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `goldfish_gpu`, `common`). | [Architecture](legacy/ARCHITECTURE.md) |
+| **legacy** | Legacy API <= 36 devices (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `logcat_pipe`, `goldfish_gpu`, `common`). | [Architecture](legacy/ARCHITECTURE.md) |
 | **legacy/goldfish_gpu** | gfxstream renderer host for API <= 36 guests (`goldfish_pipe` / `goldfish_address_space` / `goldfish_sync` transport, snapshots). | [Architecture](legacy/goldfish_gpu/ARCHITECTURE.md) |
 
 ### Control & Management

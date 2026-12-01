@@ -24,6 +24,7 @@
 #include "absl/strings/str_join.h"
 
 #include "android/base/system.h"
+#include "android/goldfish/constants.h"
 #include "android/status/status_macros.h"
 #include "goldfish/metrics/configure_metrics_writer.h"
 #include "goldfish/timezone/host_timezone.h"
@@ -126,6 +127,12 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
 
     if (const char* icc_profile = emulator.opts().icc_profile) {
         params.emplace_back("icc_profile", icc_profile);
+    }
+
+    if (UseLegacyLogcatPipe(emulator.avd().ApiLevel()) &&
+        emulator.opts().logcat_output != nullptr && *emulator.opts().logcat_output != '\0' &&
+        SupportsLogcatOutput(emulator.avd().BuildType())) {
+        params.emplace_back("logcat_output", emulator.opts().logcat_output);
     }
 
     if (emulator.opts().monitor_adb) {

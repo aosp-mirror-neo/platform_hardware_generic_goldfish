@@ -2,7 +2,7 @@
 
 **Namespace:** `goldfish::legacy`
 
-MMIO/PCI devices and bridges for API <= 36 guests (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `goldfish_gpu`, and shared `common` interfaces/fakes). Package map: [ARCHITECTURE.md](ARCHITECTURE.md). For `GoldfishGpu` internals (transport verbs, 7-step snapshot phase machine, and lock nesting), read [goldfish_gpu/ARCHITECTURE.md](goldfish_gpu/ARCHITECTURE.md).
+MMIO/PCI devices and bridges for API <= 36 guests (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `logcat_pipe`, `goldfish_gpu`, and shared `common` interfaces/fakes). Package map: [ARCHITECTURE.md](ARCHITECTURE.md). For `GoldfishGpu` internals (transport verbs, 7-step snapshot phase machine, and lock nesting), read [goldfish_gpu/ARCHITECTURE.md](goldfish_gpu/ARCHITECTURE.md).
 
 ---
 
@@ -51,10 +51,12 @@ bazel test --config=asan --test_output=errors @goldfish//emulator/plugin/legacy/
   @goldfish//emulator/plugin/legacy/goldfish_sync:goldfish_sync_test
 bazel test --config=tsan --test_output=errors @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:asg_blob_table_test \
   @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:opengles_pipe_table_test \
-  @goldfish//emulator/plugin/legacy/adb_pipe:adb_qemud_pipe_plug_test
+  @goldfish//emulator/plugin/legacy/adb_pipe:adb_qemud_pipe_plug_test \
+  @goldfish//emulator/plugin/legacy/logcat_pipe:logcat_pipe_plug_test
 bazel test --config=tidy @goldfish//emulator/plugin/legacy/goldfish_pipe:tidy \
   @goldfish//emulator/plugin/legacy/goldfish_address_space:tidy \
   @goldfish//emulator/plugin/legacy/adb_pipe:tidy \
+  @goldfish//emulator/plugin/legacy/logcat_pipe:tidy \
   @goldfish//emulator/plugin/legacy/goldfish_events:tidy
 bazel build -c opt @goldfish//emulator/plugin/legacy/goldfish_pipe:goldfish_pipe_perf
 ```

@@ -28,6 +28,7 @@
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/avd/multidisplay_config.h"
+#include "goldfish/devices/boot/boot_properties_device.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "input_service.pb.h"
 
@@ -209,13 +210,45 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
     props.hw_config.vm_heapSize = 256_MiB;
 
     const auto map = BuildBootPropertiesMap(props, "back");
-    EXPECT_THAT(map, testing::UnorderedElementsAre(
-                             testing::Pair("qemu.sf.fake_camera", "back"),
-                             testing::Pair("qemu.sf.lcd_density", "420"),
-                             testing::Pair("net.wifi_mac_prefix", "5554"),
-                             testing::Pair("ro.opengles.version", "196609"),
-                             testing::Pair("dalvik.vm.heapsize", "256m"),
-                             testing::Pair("qemu.timezone", "America/Los_Angeles")));
+    EXPECT_THAT(
+            map,
+            testing::UnorderedElementsAre(
+                    testing::Pair("qemu.sf.fake_camera", "back"),
+                    testing::Pair("qemu.sf.lcd_density", "420"),
+                    testing::Pair("net.wifi_mac_prefix", "5554"),
+                    testing::Pair("ro.opengles.version", "196609"),
+                    testing::Pair("dalvik.vm.heapsize", "256m"),
+                    testing::Pair("qemu.timezone", "America/Los_Angeles"),
+                    testing::Pair(
+                            "qemu.cmdline",
+                            "androidboot.logcat=*:V androidboot.consolepipe=qemu_pipe,pipe:logcat"),
+                    testing::Pair("qemu.logcat", "start")));
+    EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
+}
+
+TEST(BuildBootPropertiesMapTest, LegacyLogcatBootPropertiesMatchApiBoundary) {
+    for (int api : {24, 30}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(
+                map,
+                testing::Contains(testing::Pair(
+                        "qemu.cmdline",
+                        "androidboot.logcat=*:V androidboot.consolepipe=qemu_pipe,pipe:logcat")));
+        EXPECT_THAT(map, testing::Contains(testing::Pair("qemu.logcat", "start")));
+        EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
+    }
+
+    for (int api : {0, 31, 37}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.cmdline"))));
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+    }
 }
 
 TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {

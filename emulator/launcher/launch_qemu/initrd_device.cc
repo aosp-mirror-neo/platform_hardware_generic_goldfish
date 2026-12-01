@@ -145,7 +145,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
             hasBootconfig ? "androidboot.qemu.hwcodec.vp9enc" : "qemu.hwcodec.vp9enc";
     std::string qemuHwcodecAv1encProp =
             hasBootconfig ? "androidboot.qemu.hwcodec.av1enc" : "qemu.hwcodec.av1enc";
-    std::string androidbootLogcatProp = hasBootconfig ? "androidboot.logcat" : "qemu.logcat";
+    std::string androidbootLogcatProp = "androidboot.logcat";
     std::string adbKeyProp = "androidboot.qemu.adb.pubkey";
     std::string avdNameProp = hasBootconfig ? "androidboot.qemu.avd_name" : "qemu.avd_name";
     std::string deviceStateProp =
@@ -328,6 +328,13 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
 
     params.push_back({androidbootLogcatProp,
                       opts.logcat ? absl::StrReplaceAll(opts.logcat, {{" ", ","}}) : "*:V"});
+    if (UseLegacyLogcatPipe(apiLevel)) {
+        // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which falls
+        // back to `/proc/cmdline` when `qemu-props` has not set `qemu.cmdline`
+        // yet (notably on API 28-29 where `goldfish-logcat` starts in `on boot`
+        // before `class core`).
+        params.push_back({"androidboot.consolepipe", "qemu_pipe,pipe:logcat"});
+    }
 
     // Send adb public key to device
     if (hasBootconfig) {
