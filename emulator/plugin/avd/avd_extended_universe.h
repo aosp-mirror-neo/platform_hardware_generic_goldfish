@@ -62,7 +62,14 @@ struct AvdExtendedUniverse : public AvdUniverse {
             std::unique_ptr<AvdProperties> props,
             std::unique_ptr<display::IMultiDisplay> multi_display,
             std::unique_ptr<async::EventLoop> qemu_loop);
+    static std::unique_ptr<AvdExtendedUniverse> CreateForTesting(
+            std::unique_ptr<AvdProperties> props,
+            std::unique_ptr<display::IMultiDisplay> multi_display,
+            std::unique_ptr<async::EventLoop> qemu_loop,
+            std::unique_ptr<adb::AdbShellRunner> adb_shell);
     AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props);
+    AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props,
+                        std::unique_ptr<adb::AdbShellRunner> adb_shell);
 
     ~AvdExtendedUniverse() override;
 
@@ -127,6 +134,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
                                                                          display::DisplayEvent>>;
 
     absl::Status Initialize();
+    void RegisterBootCompletedSubscription();
     void RegisterShutdownNotifier();
     void UpdateSnapshotsCrashAnnotation(std::string_view last_op, std::optional<bool> last_op_ok,
                                         std::optional<bool> config_mismatch) const;
@@ -147,6 +155,11 @@ struct AvdExtendedUniverse : public AvdUniverse {
     // on BOOT_COMPLETED. Sends that broadcast over ADB when the guest reports
     // boot complete (also re-fired after a snapshot load).
     void StartGuestMultiDisplayService();
+
+    // Publishes `Settings.Global` `display_features` over ADB on boot complete
+    // (and after snapshot load) for standalone hinge-based foldable AVDs so
+    // Jetpack WindowManager exposes the configured FoldingFeature.
+    void PublishFoldableDisplayFeatures();
 
     template <typename State>
     static void OnVmStateChanged(void* opaque, bool running, State state);

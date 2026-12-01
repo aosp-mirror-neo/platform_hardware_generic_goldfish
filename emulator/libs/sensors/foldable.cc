@@ -16,8 +16,10 @@
 
 #include "goldfish/sensors/foldable.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 
 #include "android/status/status_macros.h"
@@ -256,6 +258,37 @@ absl::StatusOr<FoldableConfig> MakeFoldableConfig(const android::goldfish::Hardw
     RETURN_IF_ERROR(InitFoldableHinge(cfg, hw));
     RETURN_IF_ERROR(InitFoldableRoll(cfg, hw));
     return cfg;
+}
+
+absl::StatusOr<std::optional<std::string>> FormatFoldableDisplayFeatures(
+        const android::goldfish::HardwareConfig& hw) {
+    if (!hw.hw_sensor_hinge || hw.hw_sensor_hinge_count == 0 || !hw.hw_resizable_configs.empty()) {
+        return std::nullopt;
+    }
+
+    // Pixel Fold devices ship system RRO overlays (EmulationPixelFoldOverlay /
+    // EmulationPixel9ProFoldOverlay) with calibrated config_display_features;
+    // skip writing Settings.Global display_features so we do not override them.
+    // Generic foldables ("foldable_4_3", "foldable_1_1") and other foldables
+    // have no RRO overlay and rely on Settings.Global display_features.
+    const std::string_view device_name = hw.hw_device_name;
+    if (device_name != "foldable_4_3" && device_name != "foldable_1_1" &&
+        absl::StrContainsIgnoreCase(device_name, "pixel") &&
+        absl::StrContainsIgnoreCase(device_name, "fold")) {
+        return std::nullopt;
+    }
+
+    ASSIGN_OR_RETURN(const FoldableConfig cfg, MakeFoldableConfig(hw));
+
+    const std::string_view type = (hw.hw_sensor_hinge_sub_type == 0) ? "fold" : "hinge";
+    std::vector<std::string> features;
+    features.reserve(cfg.num_hinges);
+    for (unsigned i = 0; i < cfg.num_hinges; ++i) {
+        const FoldableHingeParameters& p = cfg.hinge_params[i];
+        features.push_back(absl::StrCat(type, "-[", p.x, ",", p.y, ",", p.x + p.width, ",",
+                                        p.y + p.height, "]"));
+    }
+    return absl::StrJoin(features, ";");
 }
 
 }  // namespace goldfish::sensors
