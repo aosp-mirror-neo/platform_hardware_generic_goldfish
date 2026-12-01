@@ -41,6 +41,8 @@
 #include "android/goldfish/qemu_vm_operations.h"
 #include "android/goldfish/vm_interface.h"
 #include "android/status/status_matcher_macros.h"
+#include "emulator/plugin/vminterface/qemu_vm_operations_internal.h"
+#include "emulator/plugin/vminterface/snapshot_thp_guard.h"
 #include "emulator/plugin/vminterface/test/test_vm_lock.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/test_event_loop.h"
@@ -155,6 +157,40 @@ class QemuVmOperationsTest : public ::testing::Test {
                 /*event_loop=*/loop_.get(), /*qemu_loop=*/qemu_loop_.get(),
                 QemuSnapshotConfig{.store = std::move(store), .enabled = snapshots_enabled},
                 /*hang_detector=*/&hang_detector_, /*clock=*/clock_);
+    }
+
+    struct FakeThpState {
+        bool zero_page_disabled = true;
+        int prior_thp_disable = 0;
+        int host_checks = 0;
+        std::vector<bool> set_calls;
+    };
+
+    // (Re)creates vm_ops_ with injected THP operations backed by shared state
+    // so callbacks remain valid even if a test exits early before TearDown().
+    std::shared_ptr<FakeThpState> CreateVmOpsWithFakeThp(bool snapshots_enabled) {
+        auto state = std::make_shared<FakeThpState>();
+        vm_ops_.reset();
+        auto store = std::make_unique<FileSnapshotStore>(temp_dir_.Path(), kSnapshotVersion);
+        store_ = store.get();
+        vm_ops_ = CreateQemuVmOperationsWithThpOps(
+                /*event_loop=*/loop_.get(), /*qemu_loop=*/qemu_loop_.get(),
+                QemuSnapshotConfig{.store = std::move(store), .enabled = snapshots_enabled},
+                /*hang_detector=*/&hang_detector_, /*clock=*/clock_,
+                SnapshotThpOps{
+                    .host_disables_thp_zero_page =
+                            [state]() {
+                                ++state->host_checks;
+                                return state->zero_page_disabled;
+                            },
+                    .get_thp_disable = [state]() { return state->prior_thp_disable; },
+                    .set_thp_disable =
+                            [state](bool disable) {
+                                state->set_calls.push_back(disable);
+                                return 0;
+                            },
+                });
+        return state;
     }
 
     // Marks `name` as a snapshot this emulator can load.
@@ -734,11 +770,11 @@ TEST_F(QemuVmOperationsTest, LoadSnapshotRejectsIncompatibleVersionWithoutStoppi
 
     // No version file at all (e.g. saved by a QEMU-only path).
     mock_snapshot_calls_reset();
-    EXPECT_THAT(vm_ops_->LoadSnapshot("unknown", /*and_resume=*/true),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         AllOf(HasSubstr("Cannot load snapshot 'unknown'"),
-                               HasSubstr("incompatible"), HasSubstr("missing"),
-                               HasSubstr("DeleteSnapshot"))));
+    EXPECT_THAT(
+            vm_ops_->LoadSnapshot("unknown", /*and_resume=*/true),
+            StatusIs(absl::StatusCode::kFailedPrecondition,
+                     AllOf(HasSubstr("Cannot load snapshot 'unknown'"), HasSubstr("incompatible"),
+                           HasSubstr("missing"), HasSubstr("DeleteSnapshot"))));
     EXPECT_EQ(mock_snapshot_call_count(), 0);
     EXPECT_EQ(vm_ops_->GetRunState(), EmuRunState::Running);
 
@@ -1125,9 +1161,8 @@ TEST_F(QemuVmOperationsTest, GetSnapshotProgressDoesNotTakeBqlAndHandlesNullStri
 
     const auto failed_prog = vm_ops_->GetSnapshotProgress();
     EXPECT_EQ(failed_prog.phase, VmOperations::SnapshotPhase::Failed);
-    EXPECT_THAT(failed_prog.error_message,
-                AllOf(HasSubstr("Cannot save snapshot 'default_boot'"),
-                      HasSubstr("unspecified snapshot failure")));
+    EXPECT_THAT(failed_prog.error_message, AllOf(HasSubstr("Cannot save snapshot 'default_boot'"),
+                                                 HasSubstr("unspecified snapshot failure")));
 }
 
 TEST_F(QemuVmOperationsTest, SnapshotProgressPercentCoversWeightingAndBounds) {
@@ -1610,6 +1645,128 @@ TEST_F(QemuVmOperationsTest, DestructorUnregistersWatchdogOfSnapshotStillInFligh
     vm_ops_.reset();
 
     EXPECT_FALSE(hang_detector_.HasPredicate(kWatchdogName));
+}
+
+TEST_F(QemuVmOperationsTest, SnapshotProgressDisablesAndRestoresThpForLoadAndSave) {
+    const auto thp = CreateVmOpsWithFakeThp(/*snapshots_enabled=*/true);
+
+    QemuSnapshotProgress qprog{};
+    auto fire = [&] {
+        return qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); });
+    };
+
+    // Boot-time or HMP load: disabled on PREPARING, untouched across TRANSFERRING,
+    // restored on COMPLETED.
+    qprog.operation = QEMU_SNAPSHOT_OP_LOAD;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.name = "default_boot";
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 1);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true));
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_TRANSFERRING;
+    qprog.transferred_bytes = 4096;
+    ASSERT_OK(fire());
+    qprog.transferred_bytes = 8192;
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 1);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true));
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(fire());
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false));
+
+    // Failed load still restores THP.
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 2);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true));
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    qprog.error_message = "I/O error";
+    ASSERT_OK(fire());
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false));
+
+    // Save (e.g. exit-time -savevm or HMP savevm) is guarded the same way.
+    ASSERT_OK(store_->Prepare("default_boot"));
+    qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.error_message = nullptr;
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 3);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false, true));
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(fire());
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false, true, false));
+
+    // Host with THP zero page enabled: checked once per operation, no prctl calls.
+    thp->zero_page_disabled = false;
+    qprog.operation = QEMU_SNAPSHOT_OP_LOAD;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(fire());
+    qprog.phase = QEMU_SNAPSHOT_PHASE_TRANSFERRING;
+    ASSERT_OK(fire());
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 4);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false, true, false));
+
+    // Caller already disabled THP: never re-enabled on completion.
+    thp->zero_page_disabled = true;
+    thp->prior_thp_disable = 1;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(fire());
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(fire());
+    EXPECT_EQ(thp->host_checks, 5);
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false, true, false));
+}
+
+TEST_F(QemuVmOperationsTest, SaveAndLoadSnapshotToggleThpDuringQemuTransfer) {
+    ::goldfish::avd::FakeAvdUniverse fake_avd;
+    const auto thp = CreateVmOpsWithFakeThp(/*snapshots_enabled=*/true);
+    mock_runstate_set(RUN_STATE_RUNNING);
+    mock_snapshot_op_ok_set(true);
+
+    SetSnapshotOpHook([thp](std::string_view name) {
+        const std::string snapshot_name(name);
+        QemuSnapshotProgress qprog{};
+        qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+        qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+        qprog.name = snapshot_name.c_str();
+        mock_fire_snapshot_progress(&qprog);
+        EXPECT_THAT(thp->set_calls, ElementsAre(true));
+    });
+    ASSERT_OK(vm_ops_->SaveSnapshot("snap_thp", /*overwrite=*/true));
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false));
+
+    SetSnapshotOpHook([thp](std::string_view name) {
+        const std::string snapshot_name(name);
+        QemuSnapshotProgress qprog{};
+        qprog.operation = QEMU_SNAPSHOT_OP_LOAD;
+        qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+        qprog.name = snapshot_name.c_str();
+        mock_fire_snapshot_progress(&qprog);
+        EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true));
+    });
+    ASSERT_OK(vm_ops_->LoadSnapshot("snap_thp", /*and_resume=*/true));
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false, true, false));
+}
+
+TEST_F(QemuVmOperationsTest, DestructorRestoresThpOfSnapshotStillInFlight) {
+    const auto thp = CreateVmOpsWithFakeThp(/*snapshots_enabled=*/true);
+
+    QemuSnapshotProgress qprog{};
+    qprog.operation = QEMU_SNAPSHOT_OP_LOAD;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.name = "default_boot";
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    ASSERT_THAT(thp->set_calls, ElementsAre(true));
+
+    vm_ops_.reset();
+
+    EXPECT_THAT(thp->set_calls, ElementsAre(true, false));
 }
 
 TEST_F(QemuVmOperationsTest, ShutdownIsIdempotentWhenQemuLoopHasAlreadyShutDown) {

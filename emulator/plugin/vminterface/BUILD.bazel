@@ -49,13 +49,44 @@ cc_library(
 )
 
 cc_library(
+    name = "snapshot_thp_guard",
+    srcs = ["snapshot_thp_guard.cc"],
+    hdrs = ["snapshot_thp_guard.h"],
+    deps = [
+        "//emulator/libs/file",
+        "//emulator/libs/system:eintr_wrapper",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "snapshot_thp_guard_test",
+    size = "small",
+    srcs = ["snapshot_thp_guard_test.cc"],
+    deps = [
+        ":snapshot_thp_guard",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+    ],
+)
+
+cc_library(
     name = "vm_ops",
-    srcs = ["qemu_vm_operations.cc"],
+    srcs = [
+        "qemu_vm_operations.cc",
+        "qemu_vm_operations_internal.h",
+    ],
     hdrs = ["include/android/goldfish/qemu_vm_operations.h"],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
         ":machine_info",
+        ":snapshot_thp_guard",
         ":vm_lock",
         ":vminterface",
         "//emulator/crashreport:crash_reporter",
@@ -82,11 +113,15 @@ cc_library(
     name = "vm_ops_with_fake_machine_info",
     testonly = True,
     srcs = ["qemu_vm_operations.cc"],
-    hdrs = ["include/android/goldfish/qemu_vm_operations.h"],
+    hdrs = [
+        "include/android/goldfish/qemu_vm_operations.h",
+        "qemu_vm_operations_internal.h",
+    ],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
         ":fake_machine_info",
+        ":snapshot_thp_guard",
         ":vm_lock",
         ":vminterface",
         "//emulator/crashreport:crash_reporter",
@@ -137,6 +172,8 @@ cc_test(
     includes = ["test"],
     visibility = ["//visibility:public"],
     deps = [
+        ":snapshot_thp_guard",
+        ":vm_ops_with_fake_machine_info",
         ":vminterface-test",
         "//emulator/crashreport:crash_reporter",
         "//emulator/libs/async:async_testing",
@@ -181,6 +218,8 @@ clang_tidy_test(
         ":vm_lock",
         ":machine_info",
         ":fake_machine_info",
+        ":snapshot_thp_guard",
+        ":snapshot_thp_guard_test",
         ":vminterface",
         ":vm_ops",
         ":vm_ops_with_fake_machine_info",
