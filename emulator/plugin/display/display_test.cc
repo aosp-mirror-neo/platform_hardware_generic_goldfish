@@ -963,6 +963,10 @@ TEST(VirtualDisplayApi36Test, CapturesLiveGoldfishGpuFramesOffQemuLoopWithoutReb
     props->serial_number = 5554;
     ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
 
+    // Declare before qemu_loop so they outlive its worker thread on scope exit.
+    absl::Notification unblock_qemu;
+    absl::Notification qemu_blocked;
+    absl::Notification qemu_unblocked;
     auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
     auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
     TestConnectorRegistry registry;
@@ -983,17 +987,17 @@ TEST(VirtualDisplayApi36Test, CapturesLiveGoldfishGpuFramesOffQemuLoopWithoutReb
 
     // Block qemu_loop completely during capture to prove VirtualDisplay never
     // runs CaptureSurface / ReadColorBuffer on qemu_loop (under the QEMU BQL).
-    absl::Notification unblock_qemu;
-    absl::Notification qemu_blocked;
     ASSERT_TRUE(qemu_loop
                         ->Post([&] {
                             qemu_blocked.Notify();
                             unblock_qemu.WaitForNotification();
+                            qemu_unblocked.Notify();
                         })
                         .ok());
     qemu_blocked.WaitForNotification();
     absl::Cleanup release_qemu = [&] {
         if (!unblock_qemu.HasBeenNotified()) unblock_qemu.Notify();
+        qemu_unblocked.WaitForNotification();
     };
 
     auto multi_display = IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), nullptr);
