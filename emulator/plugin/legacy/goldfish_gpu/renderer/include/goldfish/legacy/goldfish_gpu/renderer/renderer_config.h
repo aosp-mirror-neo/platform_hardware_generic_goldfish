@@ -41,11 +41,10 @@ constexpr bool IsGoldfishGpuVulkanSupported(uint32_t guest_api_level) {
            guest_api_level <= kMaxGoldfishGpuVulkanApiLevel;
 }
 
-// Maps the ANDROID_EMU_RENDERER value to the gfxstream backend. Every software
-// mode resolves to lavapipe (SwiftShader is being removed, b/570473107), and
-// host GPU is not wired up on the goldfish_pipe path below API 37 yet, so it
-// falls back to lavapipe with a warning instead of silently changing the mode.
-// An empty value selects lavapipe.
+// Maps the ANDROID_EMU_RENDERER value to the gfxstream backend. "host" and "on"
+// select SELECTED_RENDERER_HOST; deprecated SwiftShader values and empty or
+// unrecognized values resolve to lavapipe (SwiftShader is being removed,
+// b/570473107).
 SelectedRenderer ParseRendererBackend(std::string_view env_value);
 
 /// Fills `features` with the goldfish_pipe defaults (host GLES + host Vulkan on

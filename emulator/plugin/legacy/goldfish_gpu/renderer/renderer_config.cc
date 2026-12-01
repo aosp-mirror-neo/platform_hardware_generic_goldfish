@@ -31,10 +31,7 @@ SelectedRenderer ParseRendererBackend(std::string_view value) {
         return selected;
     }
     if (value == "host" || value == "on") {
-        LOG(WARNING) << "goldfish_gpu: ANDROID_EMU_RENDERER '" << value
-                     << "' requests the host GPU, which is not available on the "
-                        "goldfish_pipe path below API 37 yet; using lavapipe";
-        selected = SELECTED_RENDERER_LAVAPIPE;
+        selected = SELECTED_RENDERER_HOST;
     } else if (value == "swiftshader" || value == "swiftshader_indirect") {
         LOG(WARNING) << "goldfish_gpu: ANDROID_EMU_RENDERER '" << value
                      << "' is deprecated (SwiftShader is being removed); using lavapipe";

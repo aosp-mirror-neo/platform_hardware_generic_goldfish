@@ -14,6 +14,7 @@
 
 #include "goldfish/legacy/goldfish_gpu/renderer/gfxstream_library_loader.h"
 
+#include <array>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -22,15 +23,19 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+
+#include <system_error>
 #else
 #include <dlfcn.h>
 #endif
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/synchronization/mutex.h"
+
 #include "goldfish/file/file.h"
 
 namespace goldfish::legacy {
@@ -58,6 +63,45 @@ std::string LastDynamicLoaderError() {
     const char* err = ::dlerror();
     return err != nullptr ? std::string(err) : std::string("dlopen failed");
 #endif
+}
+
+// TODO(b/520445586): Consolidate ANDROID_EMU_VK_ICD -> VK_DRIVER_FILES /
+// VK_ICD_FILENAMES and MVK_CONFIG_* setup into gfxstream's initIcdPaths() by
+// invoking it from FrameBuffer::Impl::Create() even when features.Vulkan is
+// disabled, then remove the duplicated ICD/MoltenVK logic here.
+std::string_view BundledIcdJsonFilename(SelectedRenderer selected_renderer,
+                                        std::string_view vk_icd) {
+    if (selected_renderer != SELECTED_RENDERER_HOST) {
+        return "lvp_icd.json";
+    }
+    if (vk_icd == "kosmickrisp") {
+        return "libkosmickrisp_icd.json";
+    }
+    if (vk_icd == "moltenvk") {
+        return "MoltenVK_icd.json";
+    }
+    if (vk_icd == "lavapipe") {
+        return "lvp_icd.json";
+    }
+    return {};
+}
+
+// Mirrors gfxstream's initIcdPaths() MoltenVK configuration so ANGLE-on-Vulkan
+// gets the same workarounds (e.g., b/364055067) even when features.Vulkan is
+// disabled and initIcdPaths() does not run.
+void ApplyMoltenVkDefaults(android::base::System* system) {
+    const char* log_level = (system->EnvGet("ANDROID_EMUGL_VERBOSE") == "1") ? "4" : "1";
+    const std::array<std::pair<const char*, const char*>, 4> defaults = {{
+        {"MVK_CONFIG_LOG_LEVEL", log_level},
+        {"MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE", "0"},
+        {"MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0"},
+        {"MVK_CONFIG_USE_MTLHEAP", "1"},
+    }};
+    for (const auto& [name, value] : defaults) {
+        if (system->EnvGet(name).empty()) {
+            system->EnvSet(name, value);
+        }
+    }
 }
 
 }  // namespace
@@ -112,7 +156,7 @@ std::vector<std::filesystem::path> GfxstreamLibraryCandidates(
     return candidates;
 }
 
-void ApplySoftwareEglDefaults(android::base::System* system,
+void ApplyRendererEnvDefaults(android::base::System* system, SelectedRenderer selected_renderer,
                               const std::filesystem::path& plugin_dir) {
 #if defined(__linux__)
     if (system->EnvGet("EGL_PLATFORM").empty()) {
@@ -122,31 +166,82 @@ void ApplySoftwareEglDefaults(android::base::System* system,
         system->EnvSet("LIBGL_ALWAYS_SOFTWARE", "1");
     }
 #endif
-    if (system->EnvGet("VK_DRIVER_FILES").empty() && system->EnvGet("VK_ICD_FILENAMES").empty()) {
-        std::vector<std::filesystem::path> roots;
-        const std::string lib_dir = system->EnvGet("ANDROID_EMULATOR_LIBRARY_DIR");
-        if (!lib_dir.empty()) {
-            roots.emplace_back(lib_dir);
+    const std::string vk_icd = system->EnvGet("ANDROID_EMU_VK_ICD");
+    if (selected_renderer == SELECTED_RENDERER_HOST && vk_icd == "moltenvk") {
+        ApplyMoltenVkDefaults(system);
+    }
+    if (!system->EnvGet("VK_DRIVER_FILES").empty() || !system->EnvGet("VK_ICD_FILENAMES").empty()) {
+        return;
+    }
+    const std::string_view icd_filename = BundledIcdJsonFilename(selected_renderer, vk_icd);
+    if (icd_filename.empty()) {
+        if (selected_renderer == SELECTED_RENDERER_HOST && !vk_icd.empty()) {
+            LOG(WARNING) << "goldfish_gpu: unrecognized ANDROID_EMU_VK_ICD '" << vk_icd
+                         << "' (expected 'kosmickrisp', 'moltenvk', 'lavapipe', or empty for the "
+                            "system host driver); leaving VK_DRIVER_FILES / VK_ICD_FILENAMES unset "
+                            "(set VK_DRIVER_FILES directly for a custom manifest)";
         }
-        const std::string launcher_dir = system->EnvGet("ANDROID_EMULATOR_LAUNCHER_DIR");
-        if (!launcher_dir.empty()) {
-            roots.push_back(std::filesystem::path(launcher_dir) / "lib64");
-        }
-        if (!plugin_dir.empty()) {
-            roots.push_back(plugin_dir);
-        }
-        for (const std::filesystem::path& root : roots) {
-            for (const std::filesystem::path& candidate :
-                 {root / "vulkan" / "lvp_icd.json", root / "lvp_icd.json"}) {
-                if (android::base::file::is_file(candidate)) {
-                    const std::string icd_path = candidate.string();
-                    system->EnvSet("VK_DRIVER_FILES", icd_path);
-                    system->EnvSet("VK_ICD_FILENAMES", icd_path);
-                    return;
+        return;
+    }
+    std::vector<std::filesystem::path> roots;
+    const std::string lib_dir = system->EnvGet("ANDROID_EMULATOR_LIBRARY_DIR");
+    if (!lib_dir.empty()) {
+        roots.emplace_back(lib_dir);
+    }
+    const std::string launcher_dir = system->EnvGet("ANDROID_EMULATOR_LAUNCHER_DIR");
+    if (!launcher_dir.empty()) {
+        roots.push_back(std::filesystem::path(launcher_dir) / "lib64");
+    }
+    if (!plugin_dir.empty()) {
+        roots.push_back(plugin_dir);
+    }
+    const std::filesystem::path icd_file(icd_filename);
+    for (const std::filesystem::path& raw_root : roots) {
+        std::filesystem::path root = raw_root;
+        if (root.is_relative()) {
+#if defined(_WIN32)
+            // Collapse `..` lexically against CWD before touching Win32 file
+            // APIs so deep working directories + relative roots do not trip
+            // Windows MAX_PATH (260) on the un-normalized path.
+            if (!root.has_root_path()) {
+                std::error_code ec;
+                if (const std::filesystem::path cwd = std::filesystem::current_path(ec); !ec) {
+                    root = (cwd / root).lexically_normal();
+                }
+            }
+#endif
+            if (root.is_relative()) {
+                if (const absl::StatusOr<std::filesystem::path> abs_root =
+                            android::base::file::make_absolute(root);
+                    abs_root.ok()) {
+#if defined(_WIN32)
+                    root = abs_root->lexically_normal();
+#else
+                    root = *abs_root;
+#endif
                 }
             }
         }
+        for (const std::filesystem::path& candidate :
+             {root / "vulkan" / icd_file, root / icd_file}) {
+            if (android::base::file::is_file(candidate)) {
+                const std::string icd_path = candidate.string();
+                system->EnvSet("VK_DRIVER_FILES", icd_path);
+                system->EnvSet("VK_ICD_FILENAMES", icd_path);
+                return;
+            }
+        }
     }
+    std::vector<std::string> searched_roots;
+    searched_roots.reserve(roots.size());
+    for (const std::filesystem::path& root : roots) {
+        searched_roots.push_back(root.string());
+    }
+    LOG(WARNING) << "goldfish_gpu: bundled Vulkan ICD manifest '" << icd_filename
+                 << "' not found under ["
+                 << (searched_roots.empty() ? "<none>" : absl::StrJoin(searched_roots, ", "))
+                 << "]; leaving VK_DRIVER_FILES / VK_ICD_FILENAMES unset (set "
+                    "ANDROID_EMULATOR_LIBRARY_DIR or VK_DRIVER_FILES)";
 }
 
 absl::StatusOr<gfxstream::RenderLibPtr> GfxstreamLibraryLoader::Load(std::string_view lib_dir) {

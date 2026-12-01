@@ -14,17 +14,23 @@
 
 #include "goldfish/legacy/goldfish_gpu/renderer/renderer_config.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 
 #include "android/status/status_matcher_macros.h"
 #include "gfxstream/host/features.h"
+#include "render-utils/renderer_enums.h"
 
 namespace goldfish::legacy {
 namespace {
 
+using ::absl::ScopedMockLog;
 using ::absl_testing::StatusIs;
+using ::testing::_;
 
 TEST(RendererConfigTest, RendererBackendDefaultsToLavapipe) {
     EXPECT_EQ(ParseRendererBackend(""), SELECTED_RENDERER_LAVAPIPE);
@@ -32,9 +38,16 @@ TEST(RendererConfigTest, RendererBackendDefaultsToLavapipe) {
     EXPECT_EQ(ParseRendererBackend("vulkan"), SELECTED_RENDERER_LAVAPIPE);
 }
 
-TEST(RendererConfigTest, RendererBackendHostAndSwiftshaderFallBackToLavapipe) {
-    EXPECT_EQ(ParseRendererBackend("host"), SELECTED_RENDERER_LAVAPIPE);
-    EXPECT_EQ(ParseRendererBackend("on"), SELECTED_RENDERER_LAVAPIPE);
+TEST(RendererConfigTest, RendererBackendHost) {
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
+    log.StartCapturingLogs();
+    EXPECT_EQ(ParseRendererBackend("host"), SELECTED_RENDERER_HOST);
+    EXPECT_EQ(ParseRendererBackend("on"), SELECTED_RENDERER_HOST);
+    log.StopCapturingLogs();
+}
+
+TEST(RendererConfigTest, RendererBackendSwiftshaderAndUnknownFallBackToLavapipe) {
     EXPECT_EQ(ParseRendererBackend("swiftshader"), SELECTED_RENDERER_LAVAPIPE);
     EXPECT_EQ(ParseRendererBackend("swiftshader_indirect"), SELECTED_RENDERER_LAVAPIPE);
     EXPECT_EQ(ParseRendererBackend("no-such-renderer"), SELECTED_RENDERER_LAVAPIPE);
