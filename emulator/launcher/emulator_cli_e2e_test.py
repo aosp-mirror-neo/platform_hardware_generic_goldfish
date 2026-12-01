@@ -14,8 +14,8 @@
 """End-to-end CLI lifecycle tests for the emulator launcher binary.
 
 Verifies one-shot flags (`-version`, `-help`) and early-exit teardown paths
-when metrics writers (`StudioFileMetricsWriter`, `PlaystoreMetricsWriter`) have
-registered repeating timers on the launcher event loop.
+when metrics writers (`StudioFileMetricsWriter`, `PlaystoreMetricsWriter`) are
+configured on the launcher.
 """
 
 import argparse

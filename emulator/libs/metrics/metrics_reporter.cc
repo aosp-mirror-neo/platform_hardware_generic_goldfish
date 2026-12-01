@@ -15,9 +15,13 @@
 
 #include "goldfish/metrics/metrics_reporter.h"
 
+#include <optional>
+#include <utility>
+
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
+#include "absl/time/clock.h"
 
 #include "android/base/system.h"
 #include "goldfish/tools/aemu_version.h"
@@ -30,14 +34,14 @@ thread_local const MetricsReporter* g_active_worker_reporter = nullptr;
 
 }  // namespace
 
-MetricsReporter::MetricsReporter(Uuid session_id) : session_id_(session_id.ToString()) {
+MetricsReporter::MetricsReporter(Uuid session_id) : MetricsReporter(session_id, kFlushInterval) {}
+
+MetricsReporter::MetricsReporter(Uuid session_id, absl::Duration flush_interval)
+        : session_id_(session_id.ToString())
+        , flush_interval_(flush_interval > absl::ZeroDuration() ? flush_interval : kFlushInterval) {
+    DCHECK_GT(flush_interval, absl::ZeroDuration())
+            << "MetricsReporter flush_interval must be positive";
     debug_printer_.SetSingleLineMode(true);
-    absl::MutexLock shutdown_lock(shutdown_mutex_);
-    {
-        absl::MutexLock lock(mutex_);
-        running_ = true;
-    }
-    worker_thread_ = std::thread(&MetricsReporter::Run, this);
     LOG(INFO) << "Metrics session started: " << session_id_;
 }
 
@@ -52,16 +56,25 @@ void MetricsReporter::Shutdown() {
     absl::MutexLock shutdown_lock(shutdown_mutex_);
     DCHECK_NE(std::this_thread::get_id(), worker_thread_.get_id())
             << "MetricsReporter::Shutdown() must not be called from its worker thread";
+
+    // Start the exit budget before waiting for anything: an upload that the worker thread is
+    // running is then cancelled when the budget runs out, instead of holding up the exit until
+    // its own timeout. The writer's destructor sends the remaining events once, if time is left.
+    MetricsWriter* active_writer = nullptr;
     {
         absl::MutexLock lock(mutex_);
-        running_ = false;
+        shutdown_ = true;
+        active_writer = writer_.get();
+    }
+    if (active_writer != nullptr) {
+        active_writer->BeginShutdown(kExitUploadBudget);
     }
 
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
 
-    std::shared_ptr<MetricsWriter> writer_to_destroy;
+    std::unique_ptr<MetricsWriter> writer_to_destroy;
     {
         absl::MutexLock lock(mutex_);
         writer_to_destroy = std::move(writer_);
@@ -70,18 +83,31 @@ void MetricsReporter::Shutdown() {
 }
 
 void MetricsReporter::SetWriter(std::unique_ptr<MetricsWriter> writer) {
-    std::shared_ptr<MetricsWriter> next_writer(std::move(writer));
-    std::shared_ptr<MetricsWriter> old_writer;
+    DCHECK_NE(g_active_worker_reporter, this)
+            << "MetricsReporter::SetWriter() must not be called from its worker thread";
     {
-        absl::MutexLock lock(mutex_);
-        if (!running_) {
-            old_writer = std::move(next_writer);
-        } else {
-            old_writer = std::move(writer_);
-            writer_ = std::move(next_writer);
+        absl::MutexLock shutdown_lock(shutdown_mutex_);
+        MetricsWriter* started_writer = nullptr;
+        {
+            absl::MutexLock lock(mutex_);
+            if (!shutdown_) {
+                if (writer_ != nullptr) {
+                    DCHECK(writer_ == nullptr) << "MetricsReporter::SetWriter() must not be called "
+                                                  "after the worker thread has started";
+                    LOG(ERROR) << "Ignoring MetricsReporter::SetWriter(): worker thread already "
+                                  "started";
+                } else if (writer != nullptr) {
+                    writer_ = std::move(writer);
+                    started_writer = writer_.get();
+                }
+            }
+        }
+        if (started_writer != nullptr) {
+            worker_thread_ = std::thread(&MetricsReporter::Run, this, started_writer);
+            return;
         }
     }
-    old_writer.reset();
+    writer.reset();
 }
 
 void MetricsReporter::SetBaseFields(android_studio::AndroidStudioEvent& event) {
@@ -104,10 +130,23 @@ void MetricsReporter::SetBaseFields(android_studio::AndroidStudioEvent& event) {
     details.set_wall_time(times.wall_clock_ms);
 }
 
+void MetricsReporter::LogEventForDebug(const MetricsEvent& event) const {
+    if (!VLOG_IS_ON(kMetricsWriterDebugVlogLevel)) {
+        return;
+    }
+    std::string buf;
+    LOG_IF(ERROR, !debug_printer_.PrintToString(event.as_event, &buf))
+            << "Failed to format metrics event";
+    VLOG(kMetricsWriterDebugVlogLevel) << "event time " << event.time_ms << "ms\n{ " << buf << "}";
+}
+
 void MetricsReporter::Report(const Callback& callback) {
     absl::MutexLock lock(mutex_);
-    if (!running_) {
+    if (shutdown_) {
         LOG(WARNING) << "Metric being skipped because reporter isn't running";
+        return;
+    }
+    if (writer_ == nullptr && !VLOG_IS_ON(kMetricsWriterDebugVlogLevel)) {
         return;
     }
 
@@ -115,6 +154,10 @@ void MetricsReporter::Report(const Callback& callback) {
     event.time_ms = android::base::System::Get()->GetUnixTimeUs() / 1000;
     SetBaseFields(event.as_event);
     callback(event.as_event);
+    if (writer_ == nullptr) {
+        LogEventForDebug(event);
+        return;
+    }
     event_queue_.push(std::move(event));
     ++enqueued_seq_;
 }
@@ -130,42 +173,50 @@ void MetricsReporter::Flush() {
     mutex_.Await(absl::Condition(&flushed));
 }
 
-void MetricsReporter::Run() {
+void MetricsReporter::Run(MetricsWriter* writer) {
+    DCHECK(writer != nullptr);
     VLOG(1) << "Metrics reporter Run enter";
     g_active_worker_reporter = this;
+    absl::Time next_flush = absl::Now() + flush_interval_;
     while (true) {
-        MetricsEvent event;
-        std::shared_ptr<MetricsWriter> writer;
+        std::optional<MetricsEvent> event;
+        bool flush = false;
         {
             auto has_event = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-                return !event_queue_.empty() || !running_;
+                return !event_queue_.empty() || shutdown_;
             };
             absl::MutexLock lock(mutex_);
-            mutex_.Await(absl::Condition(&has_event));
+            const bool woke_for_condition =
+                    mutex_.AwaitWithDeadline(absl::Condition(&has_event), next_flush);
 
-            if (event_queue_.empty() && !running_) {
+            if (event_queue_.empty() && shutdown_) {
                 break;
             }
 
-            event = std::move(event_queue_.front());
-            event_queue_.pop();
-            writer = writer_;
+            if (!event_queue_.empty()) {
+                event = std::move(event_queue_.front());
+                event_queue_.pop();
+            }
+            // Not once Shutdown() has started: the writer's destructor sends the remaining events.
+            flush = !shutdown_ && (!woke_for_condition || absl::Now() >= next_flush);
         }
 
-        if (VLOG_IS_ON(kMetricsWriterDebugVlogLevel)) {
-            std::string buf;
-            LOG_IF(ERROR, !debug_printer_.PrintToString(event.as_event, &buf))
-                    << "Failed to format metrics event";
-            VLOG(kMetricsWriterDebugVlogLevel)
-                    << "event time " << event.time_ms << "ms\n{ " << buf << "}";
+        // Write() and Flush() run without mutex_: a Flush() can upload for up to 15 s, and
+        // Report() must not wait for it.
+        if (event) {
+            LogEventForDebug(*event);
+            writer->Write(std::move(*event));
+            {
+                absl::MutexLock lock(mutex_);
+                ++written_seq_;
+                flush = flush && !shutdown_;
+            }
         }
 
-        if (writer) {
-            writer->Write(std::move(event));
-        }
-        {
-            absl::MutexLock lock(mutex_);
-            ++written_seq_;
+        if (flush) {
+            VLOG(1) << "Flushing metrics (every " << flush_interval_ << ")";
+            writer->Flush();
+            next_flush = absl::Now() + flush_interval_;
         }
     }
     g_active_worker_reporter = nullptr;
