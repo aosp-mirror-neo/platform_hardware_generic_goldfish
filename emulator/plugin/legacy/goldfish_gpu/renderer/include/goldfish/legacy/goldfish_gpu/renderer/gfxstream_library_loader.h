@@ -25,6 +25,7 @@
 #include "android/base/system.h"
 #include "goldfish/os/dynamic_library.h"
 #include "render-utils/RenderLib.h"
+#include "render-utils/renderer_enums.h"
 
 // Finds and loads libgfxstream_backend and resolves its `initLibrary` entry
 // point. The library handle is kept for the lifetime of the loader (the
@@ -50,16 +51,29 @@ std::vector<std::filesystem::path> GfxstreamLibraryCandidates(
 // On Linux the bundled Mesa libEGL.so defaults to _EGL_PLATFORM_X11 and
 // libgallium_dri.so is built with only GALLIUM_LLVMPIPE (swrast). QEMU runs
 // without an X11 display, so select the surfaceless EGL platform and the
-// software rasterizer unless the user already set them.
+// software rasterizer for Mesa EGL unless the user already set them (this does
+// not affect host Vulkan ICD selection).
 //
-// On macOS and Windows the bundled libEGL is ANGLE-on-Vulkan
-// (ANGLE_DEFAULT_PLATFORM=vulkan). When guest Vulkan is disabled
-// (features.Vulkan = false), gfxstream's FrameBuffer::Impl::Create() skips
-// vk::vkDispatch() / initIcdPaths(), which would otherwise translate
-// ANDROID_EMU_VK_ICD=lavapipe into VK_DRIVER_FILES / VK_ICD_FILENAMES. Point
-// both variables at the bundled lvp_icd.json when neither is set so ANGLE's
-// Vulkan loader selects Lavapipe instead of an unsupported host ICD.
-void ApplySoftwareEglDefaults(android::base::System* system,
+// For Vulkan ICD discovery (notably on macOS and Windows where bundled libEGL
+// is ANGLE-on-Vulkan with ANGLE_DEFAULT_PLATFORM=vulkan): when guest Vulkan is
+// disabled (features.Vulkan = false), gfxstream's FrameBuffer::Impl::Create()
+// skips vk::vkDispatch() / initIcdPaths(), which would otherwise translate
+// ANDROID_EMU_VK_ICD into VK_DRIVER_FILES / VK_ICD_FILENAMES and MoltenVK
+// MVK_CONFIG_* defaults. For SELECTED_RENDERER_HOST with
+// ANDROID_EMU_VK_ICD=moltenvk, default MVK_CONFIG_* workarounds matching
+// initIcdPaths() are applied if unset (even when VK_DRIVER_FILES /
+// VK_ICD_FILENAMES is already set). When neither loader variable is already
+// set:
+// - Software backends (anything other than SELECTED_RENDERER_HOST) default to
+//   the bundled lvp_icd.json so ANGLE's Vulkan loader selects Lavapipe.
+// - SELECTED_RENDERER_HOST resolves an explicitly named bundled ICD from
+//   ANDROID_EMU_VK_ICD ("kosmickrisp", "moltenvk", or "lavapipe") and leaves
+//   both variables unset otherwise so the system Vulkan loader selects the host
+//   GPU driver.
+// Note: when features.Vulkan is enabled (API 31..36), gfxstream's
+// initIcdPaths() still overrides VK_DRIVER_FILES / VK_ICD_FILENAMES whenever
+// ANDROID_EMU_VK_ICD is non-empty.
+void ApplyRendererEnvDefaults(android::base::System* system, SelectedRenderer selected_renderer,
                               const std::filesystem::path& plugin_dir = CurrentModuleDirectory());
 
 class GfxstreamLibraryLoader {

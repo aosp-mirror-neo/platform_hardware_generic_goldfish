@@ -46,6 +46,7 @@
 #include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
+#include "render-utils/renderer_enums.h"
 
 namespace goldfish::legacy {
 namespace {
@@ -194,6 +195,21 @@ TEST_F(GoldfishGpuTest, StartConfiguresRenderLibAndFeatures) {
 
     GetGoldfishGpu().FlushReadPixelPipeline();
     EXPECT_EQ(MockRenderer::last_flushed_display_id_, 0);
+}
+
+TEST_F(GoldfishGpuTest, StartForwardsHostRendererBackend) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 4;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+
+    for (const char* renderer_env : {"host", "on"}) {
+        last_lib_ = nullptr;
+        test_sys_.EnvSet("ANDROID_EMU_RENDERER", renderer_env);
+        ASSERT_OK(GetGoldfishGpu().Start(cfg));
+        ASSERT_NE(last_lib_, nullptr);
+        EXPECT_EQ(last_lib_->selected_renderer, SELECTED_RENDERER_HOST) << renderer_env;
+    }
 }
 
 TEST_F(GoldfishGpuTest, InvalidRendererFeaturesReturnsError) {

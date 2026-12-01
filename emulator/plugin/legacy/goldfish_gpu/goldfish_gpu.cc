@@ -64,6 +64,7 @@
 #include "goldfish/legacy/goldfish_gpu/verify/goldfish_gpu_verifier.h"
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
+#include "render-utils/renderer_enums.h"
 #include "render-utils/snapshot_operations.h"
 #include "render-utils/sync_device.h"
 #include "render-utils/virtio_gpu_ops.h"
@@ -271,7 +272,10 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         RETURN_IF_ERROR(BuildFeatureSet(config.renderer_features, egl_on_egl, &features,
                                         config.guest_api_level));
 
-        android::base::System::Get()->EnvSet("ANDROID_EMU_HEADLESS", "1");
+        android::base::System* system = android::base::System::Get();
+        system->EnvSet("ANDROID_EMU_HEADLESS", "1");
+        const SelectedRenderer selected_renderer =
+                ParseRendererBackend(system->EnvGet("ANDROID_EMU_RENDERER"));
 
         RenderLibFactory factory;
         {
@@ -286,8 +290,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                 return absl::InternalError("RenderLibFactory returned nullptr");
             }
         } else {
-            android::base::System* system = android::base::System::Get();
-            ApplySoftwareEglDefaults(system);
+            ApplyRendererEnvDefaults(system, selected_renderer);
             absl::StatusOr<gfxstream::RenderLibPtr> loaded =
                     library_loader_.Load(system->EnvGet("ANDROID_EMULATOR_LIBRARY_DIR"));
             if (!loaded.ok()) {
@@ -297,10 +300,8 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         }
 
         const bool has_secondary = config.secondary_width != 0 && config.secondary_height != 0;
-        RenderLibBridge::Configure(
-                render_lib.get(), config.guest_api_level,
-                ParseRendererBackend(android::base::System::Get()->EnvGet("ANDROID_EMU_RENDERER")),
-                config.secondary_width, config.secondary_height);
+        RenderLibBridge::Configure(render_lib.get(), config.guest_api_level, selected_renderer,
+                                   config.secondary_width, config.secondary_height);
 
         gfxstream::RendererPtr renderer = render_lib->initRenderer(
                 static_cast<int>(config.width), static_cast<int>(config.height), features,

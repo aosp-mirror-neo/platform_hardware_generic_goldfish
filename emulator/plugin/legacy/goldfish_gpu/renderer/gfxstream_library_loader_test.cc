@@ -20,15 +20,24 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
 
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
+#include "render-utils/renderer_enums.h"
 
 namespace goldfish::legacy {
 namespace {
 
+using ::absl::ScopedMockLog;
+using ::testing::_;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
@@ -72,20 +81,22 @@ TEST(GfxstreamLibraryLoaderTest, LoadReportsEveryCandidateWhenNothingLoads) {
 }
 
 TEST(GfxstreamLibraryLoaderTest, LinuxEglDefaultsRespectExistingValues) {
-    android::base::TestSystem sys("");
-    sys.SetOsType(android::base::OsType::kLinux);
-    ApplySoftwareEglDefaults(&sys, {});
+    for (const SelectedRenderer renderer : {SELECTED_RENDERER_LAVAPIPE, SELECTED_RENDERER_HOST}) {
+        android::base::TestSystem sys("");
+        ApplyRendererEnvDefaults(&sys, renderer, {});
 #if defined(__linux__)
-    EXPECT_EQ(sys.EnvGet("EGL_PLATFORM"), "surfaceless");
-    EXPECT_EQ(sys.EnvGet("LIBGL_ALWAYS_SOFTWARE"), "1");
+        EXPECT_EQ(sys.EnvGet("EGL_PLATFORM"), "surfaceless");
+        EXPECT_EQ(sys.EnvGet("LIBGL_ALWAYS_SOFTWARE"), "1");
 #else
-    EXPECT_TRUE(sys.EnvGet("EGL_PLATFORM").empty());
+        EXPECT_TRUE(sys.EnvGet("EGL_PLATFORM").empty());
+        EXPECT_TRUE(sys.EnvGet("LIBGL_ALWAYS_SOFTWARE").empty());
 #endif
-    sys.EnvSet("EGL_PLATFORM", "x11");
-    sys.EnvSet("LIBGL_ALWAYS_SOFTWARE", "0");
-    ApplySoftwareEglDefaults(&sys, {});
-    EXPECT_EQ(sys.EnvGet("EGL_PLATFORM"), "x11");
-    EXPECT_EQ(sys.EnvGet("LIBGL_ALWAYS_SOFTWARE"), "0");
+        sys.EnvSet("EGL_PLATFORM", "x11");
+        sys.EnvSet("LIBGL_ALWAYS_SOFTWARE", "0");
+        ApplyRendererEnvDefaults(&sys, renderer, {});
+        EXPECT_EQ(sys.EnvGet("EGL_PLATFORM"), "x11");
+        EXPECT_EQ(sys.EnvGet("LIBGL_ALWAYS_SOFTWARE"), "0");
+    }
 }
 
 TEST(GfxstreamLibraryLoaderTest, LavapipeIcdDefaultsConfigureVulkanLoaderAndRespectOverrides) {
@@ -101,15 +112,181 @@ TEST(GfxstreamLibraryLoaderTest, LavapipeIcdDefaultsConfigureVulkanLoaderAndResp
 
     android::base::TestSystem sys("");
     sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
-    ApplySoftwareEglDefaults(&sys, {});
+    ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_LAVAPIPE, {});
     EXPECT_EQ(sys.EnvGet("VK_DRIVER_FILES"), icd_path.string());
     EXPECT_EQ(sys.EnvGet("VK_ICD_FILENAMES"), icd_path.string());
 
     sys.EnvSet("VK_DRIVER_FILES", "/custom/icd.json");
     sys.EnvSet("VK_ICD_FILENAMES", "");
-    ApplySoftwareEglDefaults(&sys, {});
+    ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_LAVAPIPE, {});
     EXPECT_EQ(sys.EnvGet("VK_DRIVER_FILES"), "/custom/icd.json");
     EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+
+    sys.EnvSet("VK_DRIVER_FILES", "");
+    sys.EnvSet("VK_ICD_FILENAMES", "/legacy/icd.json");
+    ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_LAVAPIPE, {});
+    EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+    EXPECT_EQ(sys.EnvGet("VK_ICD_FILENAMES"), "/legacy/icd.json");
+}
+
+TEST(GfxstreamLibraryLoaderTest, HostRendererLeavesSystemIcdUnsetAndResolvesExplicitBundledIcds) {
+    android::base::TestTempDir temp_dir("gfxstream_loader_host_icd");
+    const std::filesystem::path lib_dir = temp_dir.path / "测试_🚀_é" / "lib64";
+    const std::filesystem::path vulkan_dir = lib_dir / "vulkan";
+    std::filesystem::create_directories(vulkan_dir);
+    const std::filesystem::path lvp_path = vulkan_dir / "lvp_icd.json";
+    const std::filesystem::path kk_path = vulkan_dir / "libkosmickrisp_icd.json";
+    const std::filesystem::path mvk_path = vulkan_dir / "MoltenVK_icd.json";
+    for (const auto& path : {lvp_path, kk_path, mvk_path}) {
+        std::ofstream out(path);
+        out << "{}";
+    }
+
+    // Empty ANDROID_EMU_VK_ICD (Linux/Windows system host driver) must not force Lavapipe.
+    {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, _)).Times(0);
+        log.StartCapturingLogs();
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        log.StopCapturingLogs();
+        EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+        EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+    }
+
+    // Explicit bundled ICD names resolve to their packaged JSON manifests.
+    for (const auto& [icd_name, expected_path] :
+         std::vector<std::pair<const char*, std::filesystem::path>>{
+             {"kosmickrisp", kk_path},
+             {"moltenvk", mvk_path},
+             {"lavapipe", lvp_path},
+         }) {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", icd_name);
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        EXPECT_EQ(sys.EnvGet("VK_DRIVER_FILES"), expected_path.string()) << icd_name;
+        EXPECT_EQ(sys.EnvGet("VK_ICD_FILENAMES"), expected_path.string()) << icd_name;
+    }
+
+    // MoltenVK applies default MVK_CONFIG_* workarounds and respects existing overrides.
+    {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "moltenvk");
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        EXPECT_EQ(sys.EnvGet("MVK_CONFIG_LOG_LEVEL"), "1");
+        EXPECT_EQ(sys.EnvGet("MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE"), "0");
+        EXPECT_EQ(sys.EnvGet("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"), "0");
+        EXPECT_EQ(sys.EnvGet("MVK_CONFIG_USE_MTLHEAP"), "1");
+
+        android::base::TestSystem verbose_sys("");
+        verbose_sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        verbose_sys.EnvSet("ANDROID_EMU_VK_ICD", "moltenvk");
+        verbose_sys.EnvSet("ANDROID_EMUGL_VERBOSE", "1");
+        verbose_sys.EnvSet("MVK_CONFIG_USE_MTLHEAP", "0");
+        ApplyRendererEnvDefaults(&verbose_sys, SELECTED_RENDERER_HOST, {});
+        EXPECT_EQ(verbose_sys.EnvGet("MVK_CONFIG_LOG_LEVEL"), "4");
+        EXPECT_EQ(verbose_sys.EnvGet("MVK_CONFIG_USE_MTLHEAP"), "0");
+    }
+
+    // Existing VK_DRIVER_FILES or VK_ICD_FILENAMES override is preserved in host mode too.
+    {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "kosmickrisp");
+        sys.EnvSet("VK_DRIVER_FILES", "/custom/host_icd.json");
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        EXPECT_EQ(sys.EnvGet("VK_DRIVER_FILES"), "/custom/host_icd.json");
+        EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+
+        sys.EnvSet("VK_DRIVER_FILES", "");
+        sys.EnvSet("VK_ICD_FILENAMES", "/legacy/host_icd.json");
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+        EXPECT_EQ(sys.EnvGet("VK_ICD_FILENAMES"), "/legacy/host_icd.json");
+    }
+
+    // Unrecognized ANDROID_EMU_VK_ICD warns with accepted values and leaves loader variables unset.
+    {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lib_dir.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "unknown_icd");
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("unknown_icd"), HasSubstr("'kosmickrisp'"),
+                                   HasSubstr("'moltenvk'"), HasSubstr("'lavapipe'"),
+                                   HasSubstr("VK_DRIVER_FILES"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        log.StopCapturingLogs();
+        EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+        EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+    }
+
+    // Missing requested host manifest warns with searched roots and does not fall back to
+    // lvp_icd.json.
+    {
+        android::base::TestTempDir missing_dir("gfxstream_loader_missing_mvk");
+        const std::filesystem::path lvp_only_lib = missing_dir.path / "lib64";
+        std::filesystem::create_directories(lvp_only_lib / "vulkan");
+        {
+            std::ofstream out(lvp_only_lib / "vulkan" / "lvp_icd.json");
+            out << "{}";
+        }
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", lvp_only_lib.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "moltenvk");
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("MoltenVK_icd.json"), HasSubstr(lvp_only_lib.string()),
+                                   HasSubstr("ANDROID_EMULATOR_LIBRARY_DIR"),
+                                   HasSubstr("VK_DRIVER_FILES"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        log.StopCapturingLogs();
+        EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+        EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+    }
+
+    // Missing manifest with no configured search roots logs "<none>".
+    {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "kosmickrisp");
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("libkosmickrisp_icd.json"), HasSubstr("[<none>]"),
+                                   HasSubstr("ANDROID_EMULATOR_LIBRARY_DIR"))))
+                .Times(1);
+        log.StartCapturingLogs();
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        log.StopCapturingLogs();
+        EXPECT_TRUE(sys.EnvGet("VK_DRIVER_FILES").empty());
+        EXPECT_TRUE(sys.EnvGet("VK_ICD_FILENAMES").empty());
+    }
+
+    // Relative ANDROID_EMULATOR_LIBRARY_DIR resolves to an absolute manifest path.
+    std::error_code ec;
+    const std::filesystem::path rel_lib_dir =
+            std::filesystem::relative(lib_dir, std::filesystem::current_path(ec), ec);
+    if (!ec && !rel_lib_dir.empty() && rel_lib_dir.is_relative()) {
+        android::base::TestSystem sys("");
+        sys.EnvSet("ANDROID_EMULATOR_LIBRARY_DIR", rel_lib_dir.string());
+        sys.EnvSet("ANDROID_EMU_VK_ICD", "kosmickrisp");
+        ApplyRendererEnvDefaults(&sys, SELECTED_RENDERER_HOST, {});
+        const std::string vk_driver = sys.EnvGet("VK_DRIVER_FILES");
+        EXPECT_TRUE(std::filesystem::path(vk_driver).is_absolute())
+                << "rel_lib_dir='" << rel_lib_dir.string() << "', VK_DRIVER_FILES='" << vk_driver
+                << "'";
+        EXPECT_EQ(vk_driver, sys.EnvGet("VK_ICD_FILENAMES"));
+        std::error_code eq_ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(vk_driver), kk_path, eq_ec))
+                << "vk_driver='" << vk_driver << "', kk_path='" << kk_path.string() << "'";
+        EXPECT_FALSE(eq_ec);
+    }
 }
 
 }  // namespace
