@@ -61,6 +61,7 @@ constexpr auto kSensitiveKeys = std::to_array<std::string_view>({
     "metrics-user-id",
     "password",
     "path",
+    "phone-number",
     "proxy",
     "secret",
     "snapshot",

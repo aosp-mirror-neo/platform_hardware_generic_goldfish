@@ -361,6 +361,10 @@ void avd_info_set_logcat_output(Object* obj, const char* value, Error** errp) {
             (value != nullptr && *value != '\0') ? fs::path(value) : fs::path();
 }
 
+void avd_info_set_phone_number(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).phone_number = value ? value : "";
+}
+
 void avd_info_set_timezone(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).timezone = value;
 }
@@ -493,6 +497,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
                                   avd_info_set_dump_perf_stat_path);
     object_class_property_add_str(oc, "icc_profile", nullptr, avd_info_set_icc_profile);
     object_class_property_add_str(oc, "logcat_output", nullptr, avd_info_set_logcat_output);
+    object_class_property_add_str(oc, "phone_number", nullptr, avd_info_set_phone_number);
     object_class_property_add_str(oc, "timezone", nullptr, avd_info_set_timezone);
     object_class_property_add_str(oc, "host_timezone", nullptr, avd_info_set_host_timezone);
     object_class_property_add_bool(oc, "hw_video_decode", nullptr, avd_info_set_hw_video_decode);

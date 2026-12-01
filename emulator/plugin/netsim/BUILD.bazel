@@ -132,6 +132,7 @@ cc_test(
         ":packet_transport",
         "//emulator/libs/async:fake_qemu_callbacks",
         "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/avd:avd_properties",
         "//emulator/plugin/avd:fake_avd_universe",
         "@abseil-cpp//absl/status",
         "@qemu//:qemu-headers-exported",

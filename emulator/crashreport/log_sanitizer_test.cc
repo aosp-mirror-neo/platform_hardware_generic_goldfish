@@ -276,6 +276,13 @@ TEST(LogSanitizerTest, RedactsQemuOptionValuesContainingPlainSpaces) {
               "Failed to load snapshot_name=<redacted> from disk, retrying");
 }
 
+TEST(LogSanitizerTest, RedactsAvdStartPhoneNumber) {
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "-device avdstart,serial_number=5554,phone_number=+15551234567,"
+                      "avd_id=Pixel_9"),
+              "-device avdstart,serial_number=5554,phone_number=<redacted>,avd_id=<redacted>");
+}
+
 TEST(LogSanitizerTest, AllCmdlineParameterFlagsAreClassifiedOrRedacted) {
     constexpr std::string_view kCanarySecret = "CustomSensitiveCanaryValue99";
     const std::vector<std::string_view> param_flags = CollectAllCmdlineParamFlags();

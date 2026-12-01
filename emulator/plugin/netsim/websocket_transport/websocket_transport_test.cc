@@ -386,7 +386,11 @@ TEST(WebSocketTransportTest, SimProfileAndNullLoopValidation) {
 
     auto transport = CreateWebSocketTransport(peer.loop(), peer.Options(), received.Callback(),
                                               peer.socket_factory());
-    EXPECT_EQ(transport->initialize({.kind = ChipKind::kCellular, .sim_profile = "<xml/>"}).code(),
+    EXPECT_EQ(transport
+                      ->initialize(
+                              {.kind = ChipKind::kCellular,
+                               .cellular_properties = CellularProperties{.sim_profile = "<xml/>"}})
+                      .code(),
               absl::StatusCode::kUnimplemented);
 
     absl::Notification done;
@@ -400,6 +404,31 @@ TEST(WebSocketTransportTest, SimProfileAndNullLoopValidation) {
                         .ok());
     done.WaitForNotification();
     EXPECT_EQ(loop_init_status.code(), absl::StatusCode::kFailedPrecondition);
+}
+
+TEST(WebSocketTransportTest, RejectsCellularPhoneNumber) {
+    FakeWebSocketPeer peer;
+    PacketQueue received;
+    auto transport = CreateWebSocketTransport(peer.loop(), peer.Options(), received.Callback(),
+                                              peer.socket_factory());
+
+    const absl::Status status = transport->initialize(
+            {.kind = ChipKind::kCellular,
+             .cellular_properties = CellularProperties{.phone_number = "+15551234567"}});
+    EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented);
+    EXPECT_NE(status.message().find("cellular_properties"), std::string_view::npos) << status;
+}
+
+TEST(WebSocketTransportTest, AllowsEmptyCellularProperties) {
+    FakeWebSocketPeer peer;
+    PacketQueue received;
+    auto transport = CreateWebSocketTransport(peer.loop(), peer.Options(), received.Callback(),
+                                              peer.socket_factory());
+
+    EXPECT_TRUE(transport
+                        ->initialize({.kind = ChipKind::kCellular,
+                                      .cellular_properties = CellularProperties{}})
+                        .ok());
 }
 
 TEST(WebSocketTransportTest, HandshakeAndBidirectionalStreaming) {

@@ -1,4 +1,29 @@
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+cc_library(
+    name = "startup_chip",
+    srcs = ["startup_chip.cc"],
+    hdrs = ["startup_chip.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//emulator/plugin/netsim:packet_transport",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_proto",
+    ],
+)
+
+cc_test(
+    name = "startup_chip_test",
+    size = "small",
+    srcs = ["startup_chip_test.cc"],
+    deps = [
+        ":startup_chip",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/netsim:packet_transport",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_proto",
+        "@protobuf",
+    ],
+)
 
 cc_library(
     name = "grpc_transport",
@@ -6,6 +31,7 @@ cc_library(
     hdrs = ["grpc_transport.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":startup_chip",
         "//emulator/libs/grpc_client",
         "//emulator/plugin/avd:avd_info",
         "//emulator/plugin/netsim:netsim_connection",
@@ -13,8 +39,19 @@ cc_library(
         "//emulator/tools:aemu_version",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/synchronization",
         "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_proto",
         "@grpc//:grpc++",
     ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":startup_chip",
+        ":startup_chip_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
 )

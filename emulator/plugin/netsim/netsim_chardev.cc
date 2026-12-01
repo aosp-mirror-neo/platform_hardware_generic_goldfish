@@ -329,17 +329,24 @@ class CellularProtocol : public Protocol {
 
     ChipConfig chip_info() override {
         ChipConfig chip{.kind = ChipKind::kCellular};
+        CellularProperties cellular_props;
 
         auto& props = goldfish::avd::GetAvd().Props();
         if (!props.icc_profile.empty()) {
             if (auto content = android::base::file::read_whole_file(props.icc_profile, false);
                 content.ok()) {
-                chip.sim_profile = *std::move(content);
+                cellular_props.sim_profile = *std::move(content);
                 VLOG(1) << "NETSIM CELL: Loaded custom SIM profile from " << props.icc_profile;
             } else {
                 LOG(ERROR) << "NETSIM CELL: Failed to read custom SIM profile at "
                            << props.icc_profile << ": " << content.status();
             }
+        }
+        if (!props.phone_number.empty()) {
+            cellular_props.phone_number = props.phone_number;
+        }
+        if (cellular_props.sim_profile || cellular_props.phone_number) {
+            chip.cellular_properties = std::move(cellular_props);
         }
         return chip;
     }

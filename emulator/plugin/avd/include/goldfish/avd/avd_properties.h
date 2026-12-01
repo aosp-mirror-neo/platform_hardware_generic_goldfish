@@ -54,6 +54,8 @@ struct AvdProperties {
     // Host destination path for legacy `pipe:logcat` streaming (API 24-30);
     // empty discards incoming guest logcat bytes.
     std::filesystem::path logcat_output;
+    /// Optional SIM phone number (MSISDN) passed via `-phone-number`, or empty when unset.
+    std::string phone_number;
     // The zoneinfo name of the timezone that the guest switches to when it boots (e.g.
     // "Europe/Paris"), or empty to keep the timezone of the guest.
     std::string timezone;

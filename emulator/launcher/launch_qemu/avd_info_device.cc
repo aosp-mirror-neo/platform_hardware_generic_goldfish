@@ -201,6 +201,11 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
         params.emplace_back("logcat_output", emulator.opts().logcat_output);
     }
 
+    if (const char* phone_number = emulator.opts().phone_number;
+        phone_number != nullptr && *phone_number != '\0') {
+        params.emplace_back("phone_number", phone_number);
+    }
+
     if (emulator.opts().monitor_adb) {
         params.emplace_back("monitor_adb", "true");
     }

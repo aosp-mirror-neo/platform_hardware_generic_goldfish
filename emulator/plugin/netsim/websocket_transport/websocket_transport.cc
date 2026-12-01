@@ -591,11 +591,12 @@ class WebSocketPacketTransport : public PacketTransport {
                     "(chip='%s')",
                     kind_name));
         }
-        if (chip.sim_profile) {
+        if (chip.cellular_properties &&
+            (chip.cellular_properties->sim_profile || chip.cellular_properties->phone_number)) {
             return absl::UnimplementedError(absl::StrFormat(
-                    "WebSocketPacketTransport does not support ChipConfig::sim_profile "
-                    "(chip='%s'); use CreatePacketTransport (gRPC) for cellular SIM profile "
-                    "initialization or omit sim_profile",
+                    "WebSocketPacketTransport does not support ChipConfig::cellular_properties "
+                    "(chip='%s'); use CreatePacketTransport (gRPC) for cellular property "
+                    "initialization or omit cellular_properties",
                     kind_name));
         }
         {

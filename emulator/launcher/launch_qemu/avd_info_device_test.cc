@@ -548,4 +548,21 @@ TEST(AvdInfoDeviceTest, OmitsDeviceSkinOverlayWhenDisabledUnsupportedOrInvalid) 
     }
 }
 
+TEST(AvdInfoDeviceTest, OmitsPhoneNumberWhenUnsetOrEmpty) {
+    EXPECT_THAT(GetAvdStartProperties(AndroidOptions{}, std::nullopt, /*factory_boot=*/false),
+                Not(HasSubstr(",phone_number=")));
+
+    std::string empty;
+    const AndroidOptions empty_opts{.phone_number = empty.data()};
+    EXPECT_THAT(GetAvdStartProperties(empty_opts, std::nullopt, /*factory_boot=*/false),
+                Not(HasSubstr(",phone_number=")));
+}
+
+TEST(AvdInfoDeviceTest, ForwardsPhoneNumber) {
+    std::string phone_number = "+1 555-123-4567";
+    const AndroidOptions opts{.phone_number = phone_number.data()};
+    EXPECT_THAT(GetAvdStartProperties(opts, std::nullopt, /*factory_boot=*/false),
+                HasSubstr(",phone_number=+1 555-123-4567,"));
+}
+
 }  // namespace android::goldfish::test

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 
 #include "emulator/plugin/netsim/packet_transport.h"
 #include "fake_qemu_callbacks.h"
+#include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/fake_avd_universe.h"
 
 extern "C" {
@@ -55,6 +57,7 @@ struct FakeChardevEnv {
     int transport_destroy_count = 0;
     int next_recv_count = 0;
     goldfish::netsim::PacketTransport::RecvCallback recv_cb;
+    std::optional<goldfish::netsim::ChipConfig> initialized_chip;
     std::vector<goldfish::netsim::Packet> sent_packets;
     std::vector<std::string> guest_writes;
 };
@@ -71,7 +74,8 @@ class FakePacketTransport : public goldfish::netsim::PacketTransport {
         GetFakeEnv().recv_cb = std::move(recv_cb);
     }
     ~FakePacketTransport() override { ++GetFakeEnv().transport_destroy_count; }
-    absl::Status initialize(const goldfish::netsim::ChipConfig& /*chip*/) override {
+    absl::Status initialize(const goldfish::netsim::ChipConfig& chip) override {
+        GetFakeEnv().initialized_chip = chip;
         return absl::OkStatus();
     }
     void send(goldfish::netsim::Packet packet) override {
@@ -127,6 +131,7 @@ class NetsimChardevTest : public ::testing::Test {
 
     void SetUp() override {
         GetFakeEnv() = FakeChardevEnv{};
+        fake_avd_ = std::make_unique<::goldfish::avd::FakeAvdUniverse>();
         fake_qemu_reset();
         fake_qemu_set_bql_tracking(true);
         bql_lock();
@@ -144,6 +149,12 @@ class NetsimChardevTest : public ::testing::Test {
             chr_ = nullptr;
         }
         fake_qemu_reset();
+        fake_avd_.reset();
+    }
+
+    void SetAvdProperties(std::unique_ptr<::goldfish::avd::AvdProperties> props) {
+        fake_avd_.reset();
+        fake_avd_ = std::make_unique<::goldfish::avd::FakeAvdUniverse>(std::move(props));
     }
 
     void CreateChardev(const std::string& type) {
@@ -185,7 +196,7 @@ class NetsimChardevTest : public ::testing::Test {
         EXPECT_EQ(env.guest_writes.back(), "OK\r\n");
     }
 
-    ::goldfish::avd::FakeAvdUniverse fake_avd_;
+    std::unique_ptr<::goldfish::avd::FakeAvdUniverse> fake_avd_;
     ChardevClass chr_class_{};
     std::unique_ptr<uint8_t[]> storage_;
     std::string label_ = "cellular";
@@ -371,6 +382,29 @@ TEST_F(NetsimChardevTest, SnapshotLoadSendsUwbDeviceStateError) {
     chr_class_.chr_set_fe_open(chr_, 1);
     ASSERT_EQ(env.guest_writes.size(), 1);
     EXPECT_EQ(env.guest_writes[0], std::string("\x60\x01\x00\x01\xff", 5));
+}
+
+TEST_F(NetsimChardevTest, CellularChardevForwardsConfiguredPhoneNumber) {
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    props->phone_number = "+15551234567";
+    SetAvdProperties(std::move(props));
+
+    CreateChardev("chardev-netsim-cellular");
+    chr_class_.chr_set_fe_open(chr_, 1);
+
+    ASSERT_TRUE(GetFakeEnv().initialized_chip.has_value());
+    EXPECT_EQ(GetFakeEnv().initialized_chip->kind, ChipKind::kCellular);
+    ASSERT_TRUE(GetFakeEnv().initialized_chip->cellular_properties.has_value());
+    EXPECT_EQ(GetFakeEnv().initialized_chip->cellular_properties->phone_number, "+15551234567");
+}
+
+TEST_F(NetsimChardevTest, CellularChardevOmitsCellularPropertiesWhenUnset) {
+    CreateChardev("chardev-netsim-cellular");
+    chr_class_.chr_set_fe_open(chr_, 1);
+
+    ASSERT_TRUE(GetFakeEnv().initialized_chip.has_value());
+    EXPECT_EQ(GetFakeEnv().initialized_chip->kind, ChipKind::kCellular);
+    EXPECT_FALSE(GetFakeEnv().initialized_chip->cellular_properties.has_value());
 }
 
 }  // namespace
