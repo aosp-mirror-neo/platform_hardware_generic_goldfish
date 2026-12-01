@@ -103,7 +103,7 @@ class CompatibilityCheckTest : public ::testing::Test {
         sys_.SetOsType(android::base::OsType::kLinux);
         sys_.SetCpuCoreCount(8);
         ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         ON_CALL(avd_, ApiLevel()).WillByDefault(Return(36));
         ON_CALL(avd_, Arch()).WillByDefault(Return(Avd::CpuArchitecture::kArm));
     }
@@ -149,7 +149,7 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
 
     // XR AVD forced onto lavapipe fails with GPU_CHECK_DISABLED.
     {
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
         auto ctx = DefaultContext();
         ctx.gpu_selection.emu_renderer = "lavapipe";
         const auto issues = internal::CheckHardwareGpu(ctx);
@@ -161,7 +161,7 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
     // Mac Intel on XR fails; Apple Silicon on XR succeeds.
     {
         sys_.SetOsType(android::base::OsType::kMac);
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
         auto ctx = DefaultContext();
         ctx.gpu_selection.emu_renderer = "host";
         ctx.host.is_apple_silicon = false;
@@ -312,7 +312,7 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
 
     // Non-XR phone warns when maxMemoryAllocationCount < 4096.
     {
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         auto ctx = DefaultContext();
         ctx.gpu_selection.emu_renderer = "host";
         ctx.gpu_selection.selected_host_gpu =
@@ -325,7 +325,7 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
         EXPECT_THAT(issues[0].user_message, HasSubstr("suggested: 4096"));
     }
 
-    ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+    ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
 
     // NVIDIA XR VRAM: < 2000 MiB Error, < 4000 MiB Warning.
     {

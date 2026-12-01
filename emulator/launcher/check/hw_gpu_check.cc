@@ -39,7 +39,7 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
         }};
     }
 
-    const bool is_xr = (ctx.avd.GetDeviceType() == DeviceType::kXr);
+    const bool is_xr = (ctx.avd.DeviceType() == DeviceType::kXr);
     const bool uses_host_gpu = ctx.gpu_selection.UsesHostGpu();
     if (!is_xr && !uses_host_gpu) {
         return {};

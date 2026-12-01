@@ -338,7 +338,7 @@ class LauncherTest : public testing::Test {
         EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kX86));
         EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("x86_64"));
 #endif
-        EXPECT_CALL(*avd, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
+        EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
         EXPECT_CALL(*avd, Hw()).WillRepeatedly(testing::ReturnRef(hw));
         EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(kVirtioReadyApiLevel));
         EXPECT_CALL(*avd, BuildType()).WillRepeatedly(testing::Return("userdebug"));

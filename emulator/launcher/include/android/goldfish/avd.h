@@ -129,7 +129,7 @@ class Avd {
 
     // Type of the device this will be extracted for the build.prop
     // file associated with the system image used by this avd.
-    virtual DeviceType GetDeviceType() const = 0;
+    virtual android::goldfish::DeviceType DeviceType() const = 0;
 
     /**
      * @brief Returns the path to the AVD's content directory. Before

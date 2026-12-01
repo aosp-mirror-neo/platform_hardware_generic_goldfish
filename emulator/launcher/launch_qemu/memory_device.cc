@@ -57,11 +57,11 @@ absl::Status MemoryDevice::initialize(const EmulatorConfig& emulator) {
     }
 
     ASSIGN_OR_RETURN(StorageCapacity min_ram,
-                     MemoryConfig::CalculateMinimumRam(hw, avd.ApiLevel(), avd.GetDeviceType()));
+                     MemoryConfig::CalculateMinimumRam(hw, avd.ApiLevel(), avd.DeviceType()));
 
     if (emulator.opts().lowram) {
         LOG(INFO) << "Resetting min RAM to 0; [reason='lowram_flag_active', api_level="
-                  << avd.ApiLevel() << ", device_type=" << static_cast<int>(avd.GetDeviceType())
+                  << avd.ApiLevel() << ", device_type=" << static_cast<int>(avd.DeviceType())
                   << "]";
         min_ram = 0_B;
     }
@@ -72,7 +72,7 @@ absl::Status MemoryDevice::initialize(const EmulatorConfig& emulator) {
                   << "original_mib=" << memory_size.MiB() << ", "
                   << "target_mib=" << min_ram.MiB() << ", "
                   << "api_level=" << avd.ApiLevel() << ", "
-                  << "device_type=" << static_cast<int>(avd.GetDeviceType()) << "]";
+                  << "device_type=" << static_cast<int>(avd.DeviceType()) << "]";
         memory_size = min_ram;
     }
 

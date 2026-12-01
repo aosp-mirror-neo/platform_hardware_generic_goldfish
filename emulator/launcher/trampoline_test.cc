@@ -36,8 +36,7 @@ TEST(TrampolineTest, shouldTrampolineIfApiLevelIsLessThan24) {
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
     auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
+    EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
     EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(23));
 
     EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd)));
@@ -49,7 +48,7 @@ TEST(TrampolineTest, shouldNotTrampolinePhoneDevicesForSupportedApiLevels) {
 
     for (int api : {24, 28, 29, 30, 34, 36, 37, 38}) {
         auto avd = std::make_unique<MockAvd>();
-        EXPECT_CALL(*avd, GetDeviceType())
+        EXPECT_CALL(*avd, DeviceType())
                 .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
         EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(api));
 
@@ -93,8 +92,7 @@ TEST(TrampolineTest, shouldNotTrampolineIfLastRunVersionIs2) {
 
     auto avd = std::make_unique<MockAvd>();
     EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
+    EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
     EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
     EXPECT_CALL(*avd, GetLastRunQemuVersion()).Times(0);
 
@@ -111,7 +109,7 @@ TEST(TrampolineTest, shouldTrampolineIfDeviceIsNotPhone) {
           android::goldfish::DeviceType::kXr, android::goldfish::DeviceType::kGlasses}) {
         auto avd = std::make_unique<MockAvd>();
         EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-        EXPECT_CALL(*avd, GetDeviceType()).WillRepeatedly(Return(device_type));
+        EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(device_type));
 
         EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd)));
     }
@@ -124,7 +122,7 @@ TEST(TrampolineTest, shouldNotTrampolineIfDeviceIsUnknownAndSupportedApi) {
     for (int api : {24, 37}) {
         auto avd = std::make_unique<MockAvd>();
         EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-        EXPECT_CALL(*avd, GetDeviceType())
+        EXPECT_CALL(*avd, DeviceType())
                 .WillRepeatedly(Return(android::goldfish::DeviceType::kUnknown));
         EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(api));
 

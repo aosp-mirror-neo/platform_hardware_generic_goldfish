@@ -112,7 +112,7 @@ class GpuSelectionTest : public ::testing::Test {
     void SetUp() override {
         ON_CALL(avd_, ApiLevel()).WillByDefault(Return(kVirtioReadyApiLevel));
         ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         EXPECT_CALL(avd_, Hw()).WillRepeatedly(ReturnRef(hw_));
         EXPECT_CALL(avd_, GetSystemImagePaths()).WillRepeatedly(ReturnRef(system_image_paths_));
     }
@@ -1023,7 +1023,7 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
     sys_.SetOsType(::android::base::OsType::kLinux);
     hw_.hw_gpu_mode = "auto";
 
-    EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
+    EXPECT_CALL(avd_, DeviceType()).WillRepeatedly(Return(DeviceType::kPhone));
     const GpuSelection phone_selection =
             SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 35U)});
     EXPECT_EQ(phone_selection.emu_renderer, "lavapipe");
@@ -1033,7 +1033,7 @@ TEST_F(GpuSelectionTest, AutoModeSelectsHostGpuForXrAndKeepsLavapipeForNonXr) {
     EXPECT_EQ(phone_selection.selected_host_gpu->DeviceName(), "NVIDIA GeForce RTX 4080");
     EXPECT_FALSE(phone_selection.active_vulkan_gpu.has_value());
 
-    EXPECT_CALL(avd_, GetDeviceType()).WillRepeatedly(Return(DeviceType::kXr));
+    EXPECT_CALL(avd_, DeviceType()).WillRepeatedly(Return(DeviceType::kXr));
     const GpuSelection xr_selection = SelectGpuForDevices("", {MakeCapableNvidiaDevice(553U, 34U)});
     EXPECT_EQ(xr_selection.emu_renderer, "host");
     EXPECT_TRUE(xr_selection.UsesHostGpu());

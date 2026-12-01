@@ -80,7 +80,7 @@ class PrelaunchTest : public ::testing::Test {
         avd_base_dir_ = temp_dir_.path / "base_avd";
 
         ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         ON_CALL(avd_, ApiLevel()).WillByDefault(Return(kVirtioReadyApiLevel));
         ON_CALL(avd_, Arch()).WillByDefault(Return(Avd::CpuArchitecture::kArm));
         ON_CALL(avd_, Hw()).WillByDefault(ReturnRef(hw_));
