@@ -238,14 +238,15 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
         }
     }
 
-    // Enable virtual queue on virtio-gpu for non-skiagl renderers (defaults to
-    // skiavkthreaded), or when explicitly overridden for skiagl. Legacy
-    // goldfish_pipe keeps VulkanVirtualQueue disabled.
-    const std::string_view systemui_renderer =
-            opts.systemui_renderer ? opts.systemui_renderer : "skiavkthreaded";
-    if (!legacy_goldfish_gpu && ff.IsEnabled(S::VULKAN_VIRTUAL_QUEUE) &&
-        (!systemui_renderer.starts_with("skiagl") || ff.IsOverridden(S::VULKAN_VIRTUAL_QUEUE))) {
+    // Virtual graphics queue emulation is mainly needed for skiavk on various
+    // system images; enable it whenever the feature flag is enabled to avoid
+    // divergence in testing.
+    if (ff.IsEnabled(S::VULKAN_VIRTUAL_QUEUE)) {
         renderer_features.push_back("VulkanVirtualQueue:enabled");
+    }
+
+    if (ff.IsEnabled(S::MINIGBM)) {
+        renderer_features.push_back("Minigbm:enabled");
     }
 
     // Snapshots can also be taken at runtime (gRPC, console), not only at exit.
