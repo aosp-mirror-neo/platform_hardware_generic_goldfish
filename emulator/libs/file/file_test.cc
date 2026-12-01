@@ -483,4 +483,43 @@ TEST(File, scopedFdClosesAndMovesHandle) {
 }
 #endif
 
+TEST(File, openAppendCreatesAppendsAndHandlesNonAsciiAndErrors) {
+    const TestTempDir tmpdir("OpenAppend");
+    const fs::path unicode_dir = tmpdir.Path() / "测试_🚀_é";
+    ASSERT_THAT(file::mkdir_recursive(unicode_dir, 0755), absl_testing::IsOk());
+    const fs::path log_file = unicode_dir / "append_测试.log";
+
+    {
+        auto stream = file::open_append(log_file, /*binary=*/true);
+        ASSERT_THAT(stream, absl_testing::IsOk());
+        **stream << "line1\r\n";
+        (*stream)->flush();
+        ASSERT_TRUE(**stream);
+    }
+
+    {
+        auto stream = file::open_append(log_file, /*binary=*/true);
+        ASSERT_THAT(stream, absl_testing::IsOk());
+        const char bytes[] = {'a', '\0', 'b', '\n'};
+        (*stream)->write(bytes, sizeof(bytes));
+        (*stream)->flush();
+        ASSERT_TRUE(**stream);
+    }
+
+    const std::string expected = std::string("line1\r\n") + std::string("a\0b\n", 4);
+    EXPECT_THAT(file::read_whole_file(log_file, /*binary=*/true),
+                absl_testing::IsOkAndHolds(expected));
+
+    // Missing parent directory and directory paths fail cleanly.
+    const fs::path missing_path = unicode_dir / "missing_dir" / "out.log";
+    EXPECT_THAT(file::open_append(missing_path, /*binary=*/true).status(),
+                absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                       std::string("Failed to open file for appending: ") +
+                                               missing_path.string()));
+    EXPECT_THAT(file::open_append(unicode_dir, /*binary=*/true).status(),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kUnavailable,
+                        std::string("Failed to open file for appending: ") + unicode_dir.string()));
+}
+
 }  // namespace android::base

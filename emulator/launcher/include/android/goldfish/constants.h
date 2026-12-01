@@ -40,6 +40,39 @@ constexpr int kAdbKeysInBootconfigApiLevel = 31;
 // goldfish_pipe ("pipe:qemud:adb:<port>") for ADB.
 constexpr int kVirtioVsockMinApiLevel = 31;
 
+/**
+ * @brief Minimum Android API level whose guest `goldfish-logcat` service writes
+ *        to `/dev/hvc1` (virtconsole) instead of `pipe:logcat` (`logcat -Q`).
+ */
+constexpr int kVirtconsoleLogcatMinApiLevel = 31;
+
+/**
+ * @brief Reports whether guest logcat streams over the legacy `pipe:logcat` pipe.
+ *
+ * Returns true for API 24-30 guests, which run `/system/bin/logcat -Q` with
+ * `androidboot.consolepipe=qemu_pipe,pipe:logcat`. API 31+ (and unknown API <= 0)
+ * stream through `/dev/hvc1` (`forhvc1` virtconsole chardev).
+ *
+ * @param api_level Guest Android API level (`Avd::ApiLevel()`).
+ * @return True when the legacy `pipe:logcat` service should handle logcat streaming.
+ */
+constexpr bool UseLegacyLogcatPipe(int api_level) {
+    return api_level > 0 && api_level < kVirtconsoleLogcatMinApiLevel;
+}
+
+/**
+ * @brief Reports whether a guest build type permits host `-logcat-output` streaming.
+ *
+ * Production `user` (e.g. Play Store) system images restrict `logcat` access to
+ * `logd`, so `-logcat-output` is supported only on `userdebug` and `eng` images.
+ *
+ * @param build_type Guest build type (`Avd::BuildType()`).
+ * @return True when @p build_type is `"userdebug"` or `"eng"`.
+ */
+constexpr bool SupportsLogcatOutput(std::string_view build_type) {
+    return build_type == "userdebug" || build_type == "eng";
+}
+
 // Minimum Android API level with dual-screen foldable support
 // (SupportPixelFold, HWC external foldable display, and misc/pixel_fold data).
 constexpr int kMinFoldableApiLevel = 34;

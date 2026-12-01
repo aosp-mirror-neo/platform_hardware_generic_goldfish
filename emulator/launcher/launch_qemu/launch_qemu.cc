@@ -65,10 +65,6 @@ namespace {
 // nfc, modem), so capping max_ports at 8 reduces virtqueue allocation to 18.
 constexpr int kVirtioSerialMaxPorts = 8;
 
-bool SupportsVirtconsoleLogcat(std::string_view build_type) {
-    return build_type == "userdebug" || build_type == "eng";
-}
-
 // Disables virtio ioeventfd on accelerators that lack kernel-level ioeventfd
 // support (e.g., Windows WHPX/AEHD, macOS HVF, TCG). Without kernel ioeventfd,
 // every guest virtqueue kick already causes a VM-exit and acquires the BQL in
@@ -170,17 +166,21 @@ absl::Status LaunchQemu::addDevices() {
     std::string logcat_chardev = "null,id=forhvc1";
     if (o.logcat_output != nullptr && *o.logcat_output != '\0') {
         const std::string build_type = a.BuildType();
-        if (SupportsVirtconsoleLogcat(build_type)) {
-            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
-                                          Device::EscapeQemuOptionValue(o.logcat_output));
-        } else {
+        if (!SupportsLogcatOutput(build_type)) {
             ABSL_LOG(ERROR)
                     << "Ignoring '-logcat-output " << o.logcat_output << "': AVD '" << a.Name()
                     << "' uses a '" << build_type
-                    << "' system image, which disables virtconsole logcat output; "
+                    << "' system image, which disables host logcat output; "
                        "'-logcat-output' is only supported on 'userdebug' and 'eng' images "
                        "(use 'adb logcat' instead, or switch to a 'userdebug' / 'eng' image).";
+        } else if (!UseLegacyLogcatPipe(a.ApiLevel())) {
+            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
+                                          Device::EscapeQemuOptionValue(o.logcat_output));
         }
+        // On API 24-30, AvdInfoDevice forwards `logcat_output` to the plugin's
+        // `pipe:logcat` sink; keep `forhvc1` attached to `null` so QEMU does
+        // not truncate/race on the output file and virtio-serial `ports_map`
+        // stays unchanged for snapshot compatibility.
     }
     addDevice<ParameterList>(std::initializer_list<std::string>{
         // Actual logcat location.

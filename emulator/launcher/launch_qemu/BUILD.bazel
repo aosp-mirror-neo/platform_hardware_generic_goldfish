@@ -178,6 +178,7 @@ cc_library(
     deps = [
         ":device",
         ":snapshot_device",
+        "//emulator/launcher:constants",
         "//emulator/libs/system",
         "//emulator/libs/timezone",
         "@abseil-cpp//absl/log",

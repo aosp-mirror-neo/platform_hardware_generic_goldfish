@@ -106,6 +106,7 @@ cc_library(
         "//emulator/plugin/hal/vehicle",
         "//emulator/plugin/hal/xr:xr_device",
         "//emulator/plugin/legacy/adb_pipe",
+        "//emulator/plugin/legacy/logcat_pipe",
         "//emulator/plugin/media",
         "//emulator/plugin/system:qemu_virtual_clock",
         "//emulator/plugin/vminterface:vm_lock",
@@ -224,6 +225,7 @@ cc_test(
         # pulls in through //emulator/plugin/hal/multidisplay.
         "//emulator/plugin/display:test-display",
         "//emulator/plugin/grpc/input:input_dispatcher_interface",
+        "//emulator/plugin/hal/bootproperties",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
@@ -245,7 +247,6 @@ cc_library(
     name = "gralloc_impl",
     srcs = ["gralloc_impl.cc"],
     hdrs = ["include/goldfish/avd/gralloc_impl.h"],
-    implementation_deps = [":gralloc_impl_internal"],
     includes = ["include"],
     visibility = [
         "//visibility:public",
@@ -257,6 +258,7 @@ cc_library(
         "//emulator/plugin/legacy/goldfish_gpu",
         "@abseil-cpp//absl/log",
     ],
+    implementation_deps = [":gralloc_impl_internal"],
 )
 
 cc_test(

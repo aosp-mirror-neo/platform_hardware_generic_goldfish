@@ -19,6 +19,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <ostream>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
@@ -469,6 +472,18 @@ absl::Status touch(const fs::path& path) noexcept {
         return absl::OkStatus();
     }
     return absl::DataLossError(absl::StrCat("Unable to create file: ", path.string()));
+}
+
+absl::StatusOr<std::unique_ptr<std::ostream>> open_append(const fs::path& path,
+                                                          bool binary) noexcept {
+    const std::ios::openmode mode =
+            std::ios::out | std::ios::app | (binary ? std::ios::binary : std::ios::openmode{});
+    auto stream = std::make_unique<std::ofstream>(path, mode);
+    if (!stream->is_open()) {
+        return absl::UnavailableError(
+                absl::StrCat("Failed to open file for appending: ", path.string()));
+    }
+    return stream;
 }
 
 absl::StatusOr<std::string> read_whole_file(const fs::path& path, bool binary) noexcept {

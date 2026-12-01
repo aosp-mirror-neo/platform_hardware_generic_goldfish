@@ -476,4 +476,14 @@ TEST(Kernel, WifiHwsimParamsFollowFeatureFlagsAndApiLevel) {
                                testing::Not(testing::HasSubstr("qemu.wifi="))));
 }
 
+TEST(Kernel, LegacyApiAppendsLogcatConsolepipeToKernelCmdline) {
+    EXPECT_THAT(GetKernelAppend(/*api_level=*/30),
+                testing::AllOf(testing::HasSubstr("androidboot.logcat=*:V"),
+                               testing::HasSubstr("androidboot.consolepipe=qemu_pipe,pipe:logcat"),
+                               testing::Not(testing::HasSubstr("qemu.logcat="))));
+    EXPECT_THAT(GetKernelAppend(/*api_level=*/31),
+                testing::AllOf(testing::HasSubstr("bootconfig"),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+}
+
 }  // namespace android::goldfish::test

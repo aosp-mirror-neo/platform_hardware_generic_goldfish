@@ -7,7 +7,7 @@
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `File` | `:file` | `include/goldfish/file/file.h` | Helpers for file and path operations (`mkdir`, `rm`, `exists`, `read_symlink`, `touch`, `free_space`, `kDiskPressureLimit`). |
+| `File` | `:file` | `include/goldfish/file/file.h` | Helpers for file and path operations (`mkdir`, `rm`, `exists`, `read_symlink`, `touch`, `open_append`, `read_whole_file`, `free_space`, `kDiskPressureLimit`). |
 | `AtomicFile` | `:file` | `include/goldfish/file/file_atomic.h` | Atomic write replacement using temporary files. |
 | `PrivateDir` | `:private_dir` | `include/goldfish/file/private_dir.h` | Private directory creation and validation (`EnsurePrivateDir`, `CreatePrivateDirExclusive`) enforcing `0700` non-symlink ownership on POSIX and protected owner-only DACLs on Windows. |
 | `ScopedTempDir` | `:scoped_temp_dir` | `include/goldfish/file/scoped_temp_dir.h` | Move-only RAII temporary directory (`ScopedTempDir::Create(temp_root, prefix)`) created with owner-only permissions (`0700` / protected DACL). |

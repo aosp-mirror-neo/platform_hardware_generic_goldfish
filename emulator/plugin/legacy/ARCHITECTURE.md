@@ -1,6 +1,6 @@
 # Component: Legacy Goldfish Devices (`emulator/plugin/legacy`)
 
-**Role:** QEMU devices and host transports for guests below `kVirtioReadyApiLevel` (API <= 36; [`constants.h`](../../launcher/include/android/goldfish/constants.h)), where virtio-gpu-gfxstream has not yet replaced `goldfish_pipe`, `goldfish_sync`, and `goldfish_address_space`. `goldfish_events` (API 24–28) and `adb_pipe` (API 24–30) serve narrower ranges.
+**Role:** QEMU devices and host transports for guests below `kVirtioReadyApiLevel` (API <= 36; [`constants.h`](../../launcher/include/android/goldfish/constants.h)), where virtio-gpu-gfxstream has not yet replaced `goldfish_pipe`, `goldfish_sync`, and `goldfish_address_space`. `goldfish_events` (API 24–28), `adb_pipe` (API 24–30), and `logcat_pipe` (API 24–30) serve narrower ranges.
 **Location:** `hardware/generic/goldfish/emulator/plugin/legacy`
 **Namespace:** `goldfish::legacy`
 
@@ -20,6 +20,7 @@ There is no `emulator/plugin/legacy/BUILD.bazel`: each subpackage defines its ow
 | **goldfish_sync** | `//emulator/plugin/legacy/goldfish_sync:goldfish_sync`, `:impl`, `:goldfish_sync_test` | Legacy MMIO sync timeline and fence signaling device (`GoldfishSyncDevice`). | [Playbook](AGENTS.md) |
 | **goldfish_events** | `//emulator/plugin/legacy/goldfish_events:goldfish_events`, `:impl`, `:goldfish_events_test` | SysBus `goldfish-events` (`GFSH0002`, `"qwerty2"`) touch/keyboard fallback for API 24–28 guests lacking `CONFIG_VIRTIO_INPUT`. | [Playbook](AGENTS.md) |
 | **adb_pipe** | `//emulator/plugin/legacy/adb_pipe:adb_pipe` (alias `:adb_qemud_pipe_plug`), `:adb_qemud_pipe_plug_test` | Bridges legacy `pipe:qemud:adb:<port>` guest pipes (API 24–30) to the host ADB TCP listener and `AdbHostServer`. | [Playbook](AGENTS.md) |
+| **logcat_pipe** | `//emulator/plugin/legacy/logcat_pipe:logcat_pipe`, `:logcat_pipe_plug_test` | Streams legacy `pipe:logcat` guest logcat output (API 24–30) into a shared `LogcatPipeSink` (`-logcat-output` file or discard), with snapshot persistence. | [Playbook](AGENTS.md) |
 
 ## Threading & Lifecycle Summary
 

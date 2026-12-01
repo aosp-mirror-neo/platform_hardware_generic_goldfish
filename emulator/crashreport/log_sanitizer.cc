@@ -55,6 +55,7 @@ constexpr auto kSensitiveKeys = std::to_array<std::string_view>({
     "jwt-public-key",
     "key",
     "launcher-dir",
+    "logcat-output",
     "metrics-file-path",
     "metrics-spool-dir",
     "metrics-user-id",

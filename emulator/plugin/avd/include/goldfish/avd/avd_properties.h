@@ -50,6 +50,9 @@ struct AvdProperties {
     ::goldfish::metrics::MetricsWriterConfig metrics_writer_config;
     std::filesystem::path dump_perf_stat_path;
     std::filesystem::path icc_profile;
+    // Host destination path for legacy `pipe:logcat` streaming (API 24-30);
+    // empty discards incoming guest logcat bytes.
+    std::filesystem::path logcat_output;
     // The zoneinfo name of the timezone that the guest switches to when it boots (e.g.
     // "Europe/Paris"), or empty to keep the timezone of the guest.
     std::string timezone;

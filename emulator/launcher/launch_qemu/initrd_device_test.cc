@@ -1365,4 +1365,43 @@ TEST(BootProperties, WifiPropsFollowFeatureFlagsAndNoWifiOption) {
     EXPECT_THAT(suppressed, testing::Not(testing::Contains(testing::Key("androidboot.qemu.wifi"))));
 }
 
+TEST(BootProperties, LegacyApiEmitsAndroidbootLogcatAndConsolepipe) {
+    base::TestSystem sys("");
+    auto hw = HardwareConfig();
+
+    for (int api_level : {24, 26, 30}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        FakeEmulator emu;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        const auto props = getBootProperties(emu.config(), "lavapipe");
+        EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
+                               std::pair{std::string("androidboot.logcat"), std::string("*:V")},
+                               std::pair{std::string("androidboot.consolepipe"),
+                                         std::string("qemu_pipe,pipe:logcat")},
+                           }));
+        EXPECT_THAT(props, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+    }
+
+    // API 31+ uses virtconsole (/dev/hvc1) and must not emit androidboot.consolepipe.
+    {
+        FakeEmulator emu;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(31));
+
+        const auto props = getBootProperties(emu.config(), "lavapipe");
+        EXPECT_THAT(props, testing::Contains(std::pair{std::string("androidboot.logcat"),
+                                                       std::string("*:V")}));
+        EXPECT_THAT(props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
+    }
+}
+
 }  // namespace android::goldfish::test

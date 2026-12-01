@@ -376,4 +376,64 @@ TEST(AvdInfoDeviceTest, PassesMonitorAdbWhenEnabled) {
                 HasSubstr(",monitor_adb=true,"));
 }
 
+TEST(AvdInfoDeviceTest, PassesEscapedAndUnicodeLogcatOutputOnLegacyApi) {
+    for (const std::string_view build_type : {"userdebug", "eng"}) {
+        std::string logcat_path = "/tmp/测试_🚀_é/log,cat.txt";
+        const AndroidOptions opts{.logcat_output = logcat_path.data()};
+        FakeEmulator emu(opts);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(30));
+        EXPECT_CALL(emu.mock_avd(), BuildType()).WillRepeatedly(Return(std::string(build_type)));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"),
+                                HasSubstr(",logcat_output=/tmp/测试_🚀_é/log,,cat.txt,")));
+    }
+}
+
+TEST(AvdInfoDeviceTest, OmitsLogcatOutputOnModernApiOrUserBuildOrEmpty) {
+    std::string logcat_path = "/tmp/logcat.txt";
+
+    // API 31+ streams logcat through virtconsole forhvc1 rather than avdstart.
+    {
+        const AndroidOptions opts{.logcat_output = logcat_path.data()};
+        FakeEmulator emu(opts);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(31));
+        EXPECT_CALL(emu.mock_avd(), BuildType()).WillRepeatedly(Return("userdebug"));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), Not(HasSubstr("logcat_output="))));
+    }
+
+    // Legacy user (Play Store) images disable -logcat-output.
+    {
+        const AndroidOptions opts{.logcat_output = logcat_path.data()};
+        FakeEmulator emu(opts);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(30));
+        EXPECT_CALL(emu.mock_avd(), BuildType()).WillRepeatedly(Return("user"));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), Not(HasSubstr("logcat_output="))));
+    }
+
+    // Empty -logcat-output omits the property on legacy APIs.
+    {
+        std::string empty_path;
+        const AndroidOptions opts{.logcat_output = empty_path.data()};
+        FakeEmulator emu(opts);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(28));
+        EXPECT_CALL(emu.mock_avd(), BuildType()).WillRepeatedly(Return("userdebug"));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), Not(HasSubstr("logcat_output="))));
+    }
+}
+
 }  // namespace android::goldfish::test
