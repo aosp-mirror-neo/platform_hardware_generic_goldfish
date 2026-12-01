@@ -19,12 +19,16 @@
 
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
+#include "goldfish/async/async_socket.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/threaded_event_loop.h"
@@ -79,6 +83,16 @@ class ConsoleServerPeer {
         absl::MutexLock lock(mutex);
         return mutex.AwaitWithTimeout(absl::Condition(condition, &args), timeout);
     }
+
+    // Waits until Stop() has closed the listener and taken every pending session loop.
+    static bool WaitForPendingLoopsReclaimed(const ConsoleServer& server, absl::Duration timeout) {
+        absl::Mutex& mutex = const_cast<absl::Mutex&>(server.mutex_);
+        auto condition = +[](const ConsoleServer* arg) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            return arg->server_ == nullptr && arg->pending_loops_.empty();
+        };
+        absl::MutexLock lock(mutex);
+        return mutex.AwaitWithTimeout(absl::Condition(condition, &server), timeout);
+    }
 };
 
 namespace {
@@ -116,6 +130,36 @@ class MockLineCommandHandler : public LineCommandHandler {
     }
 
     std::string WelcomeMessage(const Context& ctx) const override { return "Welcome"; }
+};
+
+/**
+ * @brief Holds a new session inside CreateContext() until the test releases it.
+ *
+ * CreateContext() runs on the session thread after the connection handoff has claimed its loop
+ * and before the session is registered, so a test can stop the server at exactly that point.
+ */
+class BlockingContextHandler : public MockLineCommandHandler {
+  public:
+    std::unique_ptr<Context> CreateContext() const override {
+        if (!entered_.HasBeenNotified()) entered_.Notify();
+        release_.WaitForNotificationWithTimeout(kMaxHold);
+        return LineCommandHandler::CreateContext();
+    }
+
+    bool WaitUntilEntered(absl::Duration timeout) const {
+        return entered_.WaitForNotificationWithTimeout(timeout);
+    }
+
+    void Release() const {
+        if (!release_.HasBeenNotified()) release_.Notify();
+    }
+
+  private:
+    // Bounds the hold so a test that never calls Release() cannot hang the session thread.
+    static constexpr absl::Duration kMaxHold = absl::Seconds(30);
+
+    mutable absl::Notification entered_;
+    mutable absl::Notification release_;
 };
 
 /**
@@ -505,6 +549,120 @@ TEST_F(ConsoleServerTest, RejectsConnectionsExceedingMaxActiveSessions) {
              overflow_client.reset();
              replacement_client.reset();
          }).IgnoreError();
+}
+
+TEST_F(ConsoleServerTest, ConcurrentClientDisconnectAndStopIsRaceFree) {
+    constexpr int kIterations = 40;
+    constexpr size_t kClientsPerIteration = 4;
+    constexpr absl::Duration kTimeout = absl::Seconds(5);
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        std::shared_ptr<ConsoleServer> iter_server;
+        // Scoped sockets close on loop_ even when an assertion below returns early.
+        std::vector<goldfish::async::ScopedAsyncSocket> clients;
+        clients.reserve(kClientsPerIteration);
+
+        loop_->PostAndWait([&]() {
+                 auto handler = std::make_shared<MockLineCommandHandler>();
+                 Endpoint endpoint = ConsoleServerPeer::MakeLoopbackEndpoint();
+                 iter_server = std::make_shared<ConsoleServer>(*factory_, loop_.get(), endpoint,
+                                                               handler, kClientsPerIteration);
+                 ASSERT_TRUE(iter_server->Start().ok());
+
+                 const Endpoint bound = ConsoleServerPeer::GetEndpoint(*iter_server);
+                 for (size_t i = 0; i < kClientsPerIteration; ++i) {
+                     auto& client =
+                             clients.emplace_back(factory_->CreateSocket(loop_.get(), bound));
+                     ASSERT_NE(client.get(), nullptr);
+                     client->SetOnConnectedCallback([](AsyncSocket& sock, absl::Status status) {
+                         if (!status.ok()) return;
+                         sock.SetOnReadCallbackNoFlowControl([](std::string_view, absl::Status) {});
+                     });
+                     EXPECT_TRUE(client->Connect().ok());
+                 }
+             }).IgnoreError();
+
+        ASSERT_TRUE(ConsoleServerPeer::WaitForSessionCount(*iter_server, kClientsPerIteration,
+                                                           kTimeout));
+
+        // Close all clients on the loop so peer disconnects queue RequestTeardown ->
+        // RemoveConnection on main_loop_ concurrently with StopActiveConnections().
+        loop_->PostAndWait([&]() {
+                 for (auto& c : clients) {
+                     c->Close();
+                 }
+             }).IgnoreError();
+
+        EXPECT_TRUE(iter_server->Stop(kTimeout).ok());
+        iter_server.reset();
+
+        loop_->PostAndWait([&]() { clients.clear(); }).IgnoreError();
+    }
+}
+
+TEST_F(ConsoleServerTest, StopDuringConnectionHandoffLeavesNoSession) {
+    constexpr absl::Duration kTimeout = absl::Seconds(5);
+    auto handler = std::make_shared<BlockingContextHandler>();
+    std::shared_ptr<ConsoleServer> server;
+    goldfish::async::ScopedAsyncSocket client;
+    // Client callbacks run on loop_, so these flags are only touched there.
+    auto welcomed = std::make_shared<bool>(false);
+    auto settled = std::make_shared<bool>(false);
+    auto client_settled = std::make_shared<absl::Notification>();
+    auto settle = [settled, client_settled]() {
+        if (!*settled) {
+            *settled = true;
+            client_settled->Notify();
+        }
+    };
+
+    loop_->PostAndWait([&]() {
+             server = std::make_shared<ConsoleServer>(
+                     *factory_, loop_.get(), ConsoleServerPeer::MakeLoopbackEndpoint(), handler);
+             ASSERT_TRUE(server->Start().ok());
+             client = goldfish::async::ScopedAsyncSocket(
+                     factory_->CreateSocket(loop_.get(), ConsoleServerPeer::GetEndpoint(*server)));
+             ASSERT_NE(client.get(), nullptr);
+             client->SetOnCloseCallback(settle);
+             client->SetOnConnectedCallback([welcomed, settle](AsyncSocket& sock,
+                                                               absl::Status status) {
+                 if (!status.ok()) {
+                     settle();
+                     return;
+                 }
+                 sock.SetOnReadCallbackNoFlowControl(
+                         [welcomed, settle](std::string_view data, absl::Status err) {
+                             if (err.ok() && data.find("Welcome") != std::string_view::npos) {
+                                 *welcomed = true;
+                                 settle();
+                             }
+                         });
+             });
+             EXPECT_TRUE(client->Connect().ok());
+         }).IgnoreError();
+
+    // The session thread has claimed its loop but has not registered the session yet.
+    EXPECT_TRUE(handler->WaitUntilEntered(kTimeout));
+
+    absl::Status stop_status;
+    std::thread stopper([&]() { stop_status = server->Stop(kTimeout); });
+    // Resume the handoff only once Stop() has closed the listener and reclaimed pending loops.
+    EXPECT_TRUE(ConsoleServerPeer::WaitForPendingLoopsReclaimed(*server, kTimeout));
+    handler->Release();
+    stopper.join();
+    EXPECT_TRUE(stop_status.ok()) << stop_status;
+
+    // The client either sees its connection closed (handoff rejected) or a welcome message (the
+    // connection became a session despite Stop()).
+    EXPECT_TRUE(client_settled->WaitForNotificationWithTimeout(kTimeout));
+    bool session_welcomed = false;
+    loop_->PostAndWait([&]() { session_welcomed = *welcomed; }).IgnoreError();
+    EXPECT_FALSE(session_welcomed) << "A connection that was mid-handoff when Stop() ran became a "
+                                      "session.";
+    EXPECT_EQ(ConsoleServerPeer::GetActiveSessionsCount(*server), 0u);
+
+    server.reset();
+    loop_->PostAndWait([&]() { client = goldfish::async::ScopedAsyncSocket(); }).IgnoreError();
 }
 
 }  // namespace
