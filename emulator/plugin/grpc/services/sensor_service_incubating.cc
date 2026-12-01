@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/grpc_event_stream_support.h"
 #include "android/emulation/control/simple_async_grpc.h"
 
@@ -293,8 +294,8 @@ grpc::Status SensorServiceIncubatingImpl::setPhysicalModel(grpc::ServerContext* 
         interpolation = ::PhysicalInterpolation::kSmooth;
     }
 
-    mPhysicalModel.SetPhysicalParameterValue(*parameter, data.data(), data.size(), interpolation);
-    return grpc::Status::OK;
+    return AbslStatusToGrpcStatus(mPhysicalModel.SetPhysicalParameterValue(
+            *parameter, data.data(), data.size(), interpolation));
 }
 
 grpc::Status SensorServiceIncubatingImpl::getPhysicalModel(grpc::ServerContext* context,

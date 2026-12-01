@@ -660,18 +660,21 @@ TEST_F(DisplayTest, MultiDisplayImplLoadAndResetKeepGpuActiveDisplayConfigInSync
     goldfish::archive::DequeArchive saved_in_tablet;
     saved_in_tablet << uint32_t{0} << uint32_t{0} << false << uint32_t{2};
     ASSERT_TRUE(multi_display->Load(saved_in_tablet).ok());
-    EXPECT_EQ(multi_display->GetDisplayMode(), 2U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 2);
 
     multi_display->Reset();
-    EXPECT_EQ(multi_display->GetDisplayMode(), 0U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kPhone);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
 
     // A mode GoldfishGpu knows nothing about leaves the GPU's active config alone.
     goldfish::archive::DequeArchive saved_in_unknown_mode;
     saved_in_unknown_mode << uint32_t{0} << uint32_t{0} << false << uint32_t{3};
     ASSERT_TRUE(multi_display->Load(saved_in_unknown_mode).ok());
-    EXPECT_EQ(multi_display->GetDisplayMode(), 3U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kDesktop);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
 
     qemu_loop->RunAll();
@@ -862,20 +865,21 @@ class DisplayModeAdbTest : public ::testing::Test {
 };
 
 TEST_F(DisplayModeAdbTest, Api35SelectsSurfaceFlingerConfigDensityAndOrientationOverAdb) {
+    using DisplayMode = ::goldfish::sensors::PhysicalModel::DisplayMode;
     SetUpAvd(35);
     // TABLET (mode 2) of a 3-mode table: guest mode id 2 - 2 = 0.
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, /*guest_mode_id=*/0);
+    multi_display_->SetDisplayMode(DisplayMode::kTablet, 1920, 1200, 240, /*guest_mode_id=*/0);
     EXPECT_THAT(WaitForCommands(3),
                 ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
                                        "wm density 240",
                                        "cmd window set-ignore-orientation-request true"));
 
     // Re-selecting the current mode sends nothing.
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    multi_display_->SetDisplayMode(DisplayMode::kTablet, 1920, 1200, 240, 0);
     EXPECT_EQ(CommandsAfter(absl::Milliseconds(100)).size(), 3U);
 
     // Back to PHONE: orientation requests are honored again.
-    multi_display_->SetDisplayMode(0, 1080, 2400, 420, 2);
+    multi_display_->SetDisplayMode(DisplayMode::kPhone, 1080, 2400, 420, 2);
     EXPECT_THAT(WaitForCommands(6),
                 ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
                                        "wm density 240",
@@ -887,7 +891,8 @@ TEST_F(DisplayModeAdbTest, Api35SelectsSurfaceFlingerConfigDensityAndOrientation
 
 TEST_F(DisplayModeAdbTest, Api36LeavesTheSurfaceFlingerConfigToSetDisplay) {
     SetUpAvd(36);
-    multi_display_->SetDisplayMode(1, 2208, 1840, 420, 1);
+    multi_display_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable, 2208,
+                                   1840, 420, 1);
     EXPECT_THAT(WaitForCommands(2),
                 ::testing::ElementsAre("wm density 420",
                                        "cmd window set-ignore-orientation-request true"));
@@ -895,9 +900,11 @@ TEST_F(DisplayModeAdbTest, Api36LeavesTheSurfaceFlingerConfigToSetDisplay) {
 
 TEST_F(DisplayModeAdbTest, NothingIsSentBeforeTheGuestBooted) {
     SetUpAvd(35, /*booted=*/false);
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    multi_display_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet, 1920,
+                                   1200, 240, 0);
     EXPECT_TRUE(CommandsAfter(absl::Milliseconds(100)).empty());
-    EXPECT_EQ(multi_display_->GetDisplayMode(), 2U);
+    EXPECT_EQ(multi_display_->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
 }
 
 namespace {
@@ -1166,4 +1173,78 @@ TEST(VirtualDisplayApi36Test, SnapshotLoadReplacesPreLoadDisplaysAndPreservesCol
     auto restored_frame = d1->WaitForFreshFrame(absl::Now() + absl::Seconds(2));
     ASSERT_TRUE(restored_frame.ok()) << restored_frame.status();
     EXPECT_EQ(ReadRgbaFromFrame(*restored_frame), post_restore_pixels);
+}
+
+TEST(VirtualDisplayApi36Test, MultiDisplaySyncsPhysicalModelDisplayMode) {
+    using ::goldfish::archive::DequeArchive;
+    using ::goldfish::async::LibuvEventLoop;
+    using ::goldfish::async::ThreadedEventLoop;
+    using ::goldfish::display::IMultiDisplay;
+    using ::goldfish::sensors::FoldablePostures;
+
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    props->hw_config.hw_resizable_configs =
+            "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+    props->hw_config.hw_sensor_hinge = true;
+    props->hw_config.hw_sensor_hinge_count = 1;
+    props->hw_config.hw_sensor_hinge_type = 1;
+    props->hw_config.hw_sensor_hinge_resizable_config = 1;
+    props->hw_config.hw_sensor_hinge_ranges = "0-180";
+    props->hw_config.hw_sensor_hinge_defaults = "180";
+    props->hw_config.hw_sensor_hinge_areas = "1104-0-0-1840";
+    props->hw_config.hw_sensor_posture_list = "1, 2, 3";
+    props->hw_config.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+    ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
+    auto& pm = avd.GetSensorsPhysicalModel();
+
+    auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
+    auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
+    auto multi_display =
+            IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), pm.GetFoldableConfig());
+
+    // Boots in PHONE mode (0): folding is inactive.
+    EXPECT_FALSE(pm.IsFoldableActive());
+
+    // Switching to FOLDABLE mode (1) activates folding.
+    multi_display->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable, 2208,
+                                  1840, 420, 1);
+    EXPECT_TRUE(pm.IsFoldableActive());
+    pm.SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                        PhysicalInterpolation::kStep);
+    multi_display->SetFolded(true);
+    EXPECT_TRUE(multi_display->IsFolded());
+
+    // Save snapshot while in FOLDABLE mode, then Reset() back to PHONE mode (0).
+    DequeArchive md_archive;
+    ASSERT_TRUE(multi_display->Save(md_archive).ok());
+
+    multi_display->Reset();
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Loading the FOLDABLE-mode snapshot re-activates folding.
+    ASSERT_TRUE(multi_display->Load(md_archive).ok());
+    EXPECT_TRUE(pm.IsFoldableActive());
+    EXPECT_TRUE(multi_display->IsFolded());
+
+    // Switching out of FOLDABLE mode while in a non-closed posture (kHalfOpened) resets
+    // posture and hinge angle to kOpened and clears folded state.
+    pm.SetTargetHingeAngle0(90.0F, PhysicalInterpolation::kStep);
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kHalfOpened);
+    multi_display->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet, 1920,
+                                  1200, 240, 2);
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Loading a snapshot saved with is_folded_=true in a non-foldable display mode clears
+    // is_folded_ instead of trapping the AVD folded.
+    multi_display->SetFolded(true);
+    ASSERT_TRUE(multi_display->IsFolded());
+    DequeArchive bad_phone_archive;
+    ASSERT_TRUE(multi_display->Save(bad_phone_archive).ok());
+    ASSERT_TRUE(multi_display->Load(bad_phone_archive).ok());
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
 }

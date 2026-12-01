@@ -213,8 +213,8 @@ grpc::Status SensorServiceImpl::setPhysicalModel(const PhysicalModelValue& reque
 
     // Default to Step for now.
     const auto interpolation = ::PhysicalInterpolation::kStep;
-    mPhysicalModel.SetPhysicalParameterValue(*parameter, data.data(), data.size(), interpolation);
-    return Status::OK;
+    return AbslStatusToGrpcStatus(mPhysicalModel.SetPhysicalParameterValue(
+            *parameter, data.data(), data.size(), interpolation));
 }
 
 grpc::Status SensorServiceImpl::setPosture(const Posture& request) {
@@ -226,8 +226,7 @@ grpc::Status SensorServiceImpl::setPosture(const Posture& request) {
                       absl::StrCat("Unsupported PostureValue: ", static_cast<int>(posture),
                                    ". Expected a value in [1, 5] (POSTURE_CLOSED..POSTURE_TENT)."));
     }
-    const ::goldfish::sensors::FoldableConfig* config =
-            mPhysicalModel.HasFoldableModel() ? mPhysicalModel.GetFoldableConfig() : nullptr;
+    const ::goldfish::sensors::FoldableConfig* config = mPhysicalModel.GetFoldableConfig();
     if (config == nullptr) {
         return Status(grpc::StatusCode::FAILED_PRECONDITION,
                       "Cannot set posture: the active AVD is not configured as a foldable device.");
@@ -242,9 +241,10 @@ grpc::Status SensorServiceImpl::setPosture(const Posture& request) {
                                    ") is not supported by this foldable AVD's hinge "
                                    "configuration."));
     }
-    mPhysicalModel.SetTargetPosture(static_cast<float>(*foldable_posture),
-                                    ::PhysicalInterpolation::kStep);
-    return Status::OK;
+    const float posture_val = static_cast<float>(*foldable_posture);
+    return AbslStatusToGrpcStatus(mPhysicalModel.SetPhysicalParameterValue(
+            ::goldfish::sensors::PhysicalParameter::POSTURE, &posture_val, 1,
+            ::PhysicalInterpolation::kStep));
 }
 
 grpc::Status SensorServiceImpl::getPhysicalModel(const PhysicalModelValue& request,

@@ -372,5 +372,45 @@ TEST_F(SensorsServiceImplTest, StreamPostureStateHandlesNonFoldableAndFoldableRe
     EXPECT_EQ(status.error_code(), ::grpc::StatusCode::CANCELLED);
 }
 
+TEST_F(SensorsServiceImplTest, UpdatePostureStateGatesResizableDeviceByDisplayMode) {
+    ::android::goldfish::HardwareConfig resizable_hw{};
+    resizable_hw.hw_resizable_configs =
+            "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+    resizable_hw.hw_sensor_hinge = true;
+    resizable_hw.hw_sensor_hinge_count = 1;
+    resizable_hw.hw_sensor_hinge_type = 1;
+    resizable_hw.hw_sensor_hinge_resizable_config = 1;
+    resizable_hw.hw_sensor_hinge_ranges = "0-180";
+    resizable_hw.hw_sensor_hinge_defaults = "180";
+    resizable_hw.hw_sensor_hinge_areas = "540-0-0-2400";
+    resizable_hw.hw_sensor_posture_list = "1,2,3";
+    resizable_hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+    StartServer(resizable_hw);
+
+    UpdatePostureStateRequest req;
+    req.set_transition(TransitionMode::TRANSITION_MODE_STEP);
+    req.set_posture(PostureType::POSTURE_TYPE_CLOSED);
+    PostureState resp;
+
+    // Inactive in initial PHONE mode (0).
+    ::grpc::ClientContext ctx_inactive;
+    const auto inactive_status = stub_->UpdatePostureState(&ctx_inactive, req, &resp);
+    EXPECT_EQ(inactive_status.error_code(), ::grpc::StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(inactive_status.error_message().find("inactive in the current display mode"),
+              std::string::npos);
+
+    // Active in FOLDABLE mode (1).
+    physical_model_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable);
+    ::grpc::ClientContext ctx_active;
+    ASSERT_TRUE(stub_->UpdatePostureState(&ctx_active, req, &resp).ok());
+    EXPECT_EQ(resp.posture(), PostureType::POSTURE_TYPE_CLOSED);
+
+    // Inactive again in TABLET mode (2).
+    physical_model_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
+    ::grpc::ClientContext ctx_tablet;
+    EXPECT_EQ(stub_->UpdatePostureState(&ctx_tablet, req, &resp).error_code(),
+              ::grpc::StatusCode::FAILED_PRECONDITION);
+}
+
 }  // namespace
 }  // namespace goldfish::grpc::v2

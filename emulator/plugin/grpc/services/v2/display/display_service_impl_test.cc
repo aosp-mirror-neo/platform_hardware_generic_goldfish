@@ -1186,9 +1186,12 @@ class FoldableFakeMultiDisplay final : public display::IMultiDisplay {
     absl::Status Save(archive::IWriter& /*writer*/) const override { return absl::OkStatus(); }
     absl::Status Load(archive::IReader& /*reader*/) override { return absl::OkStatus(); }
     void Reset() override {}
-    void SetDisplayMode(uint32_t /*mode*/, uint32_t /*width*/, uint32_t /*height*/,
-                        uint32_t /*dpi*/, uint32_t /*guest_mode_id*/) override {}
-    uint32_t GetDisplayMode() const override { return 0; }
+    void SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode /*mode*/,
+                        uint32_t /*width*/, uint32_t /*height*/, uint32_t /*dpi*/,
+                        uint32_t /*guest_mode_id*/) override {}
+    ::goldfish::sensors::PhysicalModel::DisplayMode GetDisplayMode() const override {
+        return ::goldfish::sensors::PhysicalModel::DisplayMode::kPhone;
+    }
 
   private:
     mutable absl::Mutex mu_;

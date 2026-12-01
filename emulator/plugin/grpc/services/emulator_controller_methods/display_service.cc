@@ -785,8 +785,9 @@ void DisplayServiceImpl::ApplyResizableConfig(
         const ::goldfish::parsing::ResizableDisplayConfig& config) {
     const uint32_t total_modes = static_cast<uint32_t>(resizable_configs_.size());
     const uint32_t guest_mode_id = total_modes - 1 - config.id;
-    ::goldfish::legacy::GetGoldfishGpu().SetDisplayActiveConfig(static_cast<int>(config.id));
-    mMultiDisplay.SetDisplayMode(config.id, config.width, config.height, config.dpi, guest_mode_id);
+    mMultiDisplay.SetDisplayMode(
+            static_cast<::goldfish::sensors::PhysicalModel::DisplayMode>(config.id), config.width,
+            config.height, config.dpi, guest_mode_id);
 }
 
 Status DisplayServiceImpl::setDisplayMode(ServerContext* context, const DisplayMode* request,

@@ -84,12 +84,17 @@ bool IsFiniteInRange(float val, float min_val, float max_val) {
             "Device does not support foldable or rollable postures."};
 }
 
+::grpc::Status FoldableInactiveStatus() {
+    return {::grpc::StatusCode::FAILED_PRECONDITION,
+            "Folding is inactive in the current display mode. Switch to the foldable display "
+            "mode first."};
+}
+
 bool IsNonChangingStateEvent(const PhysicalModelChangeEvent& event) {
     return event.type != PhysicalModelChangeEvent::Type::kPhysicalStateChanging;
 }
 
 using ParamGetter = float (PhysicalModel::*)(::ParameterValueType) const;
-using ParamSetter = void (PhysicalModel::*)(float, ::PhysicalInterpolation);
 
 constexpr std::array<ParamGetter, ::goldfish::sensors::kMaxHinges> kHingeGetters = {
     &PhysicalModel::GetParameterHingeAngle0,
@@ -97,21 +102,23 @@ constexpr std::array<ParamGetter, ::goldfish::sensors::kMaxHinges> kHingeGetters
     &PhysicalModel::GetParameterHingeAngle2,
 };
 
-constexpr std::array<ParamSetter, ::goldfish::sensors::kMaxHinges> kHingeSetters = {
-    &PhysicalModel::SetTargetHingeAngle0,
-    &PhysicalModel::SetTargetHingeAngle1,
-    &PhysicalModel::SetTargetHingeAngle2,
-};
+constexpr std::array<::goldfish::sensors::PhysicalParameter, ::goldfish::sensors::kMaxHinges>
+        kHingeParams = {
+            ::goldfish::sensors::PhysicalParameter::HINGE_ANGLE0,
+            ::goldfish::sensors::PhysicalParameter::HINGE_ANGLE1,
+            ::goldfish::sensors::PhysicalParameter::HINGE_ANGLE2,
+        };
 
 constexpr std::array<ParamGetter, ::goldfish::sensors::kMaxRolls> kRollableGetters = {
     &PhysicalModel::GetParameterRollable0,
     &PhysicalModel::GetParameterRollable1,
 };
 
-constexpr std::array<ParamSetter, ::goldfish::sensors::kMaxRolls> kRollableSetters = {
-    &PhysicalModel::SetTargetRollable0,
-    &PhysicalModel::SetTargetRollable1,
-};
+constexpr std::array<::goldfish::sensors::PhysicalParameter, ::goldfish::sensors::kMaxRolls>
+        kRollableParams = {
+            ::goldfish::sensors::PhysicalParameter::ROLLABLE0,
+            ::goldfish::sensors::PhysicalParameter::ROLLABLE1,
+        };
 
 ::PhysicalInterpolation ToPhysicalInterpolation(TransitionMode mode) {
     switch (mode) {
@@ -481,6 +488,9 @@ absl::Status SensorsServiceImpl::ApplySensorsUpdate(const UpdateSensorsStateRequ
     if (!physical_model_.HasFoldableModel()) {
         return FoldableUnsupportedStatus();
     }
+    if (!physical_model_.IsFoldableActive()) {
+        return FoldableInactiveStatus();
+    }
 
     const auto* config = physical_model_.GetFoldableConfig();
     const unsigned num_hinges = config != nullptr ? config->num_hinges : 0;
@@ -501,7 +511,7 @@ absl::Status SensorsServiceImpl::ApplySensorsUpdate(const UpdateSensorsStateRequ
             return {::grpc::StatusCode::INVALID_ARGUMENT,
                     "Hinge angle_degrees must be finite and within [0.0, 360.0]."};
         }
-        if (hinge.hinge_id() >= num_hinges || hinge.hinge_id() >= kHingeSetters.size()) {
+        if (hinge.hinge_id() >= num_hinges || hinge.hinge_id() >= kHingeParams.size()) {
             return {::grpc::StatusCode::INVALID_ARGUMENT, "Unsupported hinge_id."};
         }
     }
@@ -512,7 +522,7 @@ absl::Status SensorsServiceImpl::ApplySensorsUpdate(const UpdateSensorsStateRequ
                     "Rollable extension_percent must be finite and within [0.0, 100.0]."};
         }
         if (rollable.rollable_id() >= num_rolls ||
-            rollable.rollable_id() >= kRollableSetters.size()) {
+            rollable.rollable_id() >= kRollableParams.size()) {
             return {::grpc::StatusCode::INVALID_ARGUMENT, "Unsupported rollable_id."};
         }
     }
@@ -520,16 +530,30 @@ absl::Status SensorsServiceImpl::ApplySensorsUpdate(const UpdateSensorsStateRequ
     const ::PhysicalInterpolation mode = ToPhysicalInterpolation(request->transition());
 
     if (target_posture.has_value()) {
-        physical_model_.SetTargetPosture(static_cast<float>(*target_posture), mode);
+        const float posture_val = static_cast<float>(*target_posture);
+        if (const absl::Status status = physical_model_.SetPhysicalParameterValue(
+                    ::goldfish::sensors::PhysicalParameter::POSTURE, &posture_val, 1, mode);
+            !status.ok()) {
+            return ::android::emulation::control::AbslStatusToGrpcStatus(status);
+        }
     }
 
     for (const auto& hinge : request->hinges()) {
-        (physical_model_.*kHingeSetters[hinge.hinge_id()])(hinge.angle_degrees(), mode);
+        const float angle = hinge.angle_degrees();
+        if (const absl::Status status = physical_model_.SetPhysicalParameterValue(
+                    kHingeParams[hinge.hinge_id()], &angle, 1, mode);
+            !status.ok()) {
+            return ::android::emulation::control::AbslStatusToGrpcStatus(status);
+        }
     }
 
     for (const auto& rollable : request->rollables()) {
-        (physical_model_.*kRollableSetters[rollable.rollable_id()])(rollable.extension_percent(),
-                                                                    mode);
+        const float pct = rollable.extension_percent();
+        if (const absl::Status status = physical_model_.SetPhysicalParameterValue(
+                    kRollableParams[rollable.rollable_id()], &pct, 1, mode);
+            !status.ok()) {
+            return ::android::emulation::control::AbslStatusToGrpcStatus(status);
+        }
     }
 
     *response = BuildPostureState();

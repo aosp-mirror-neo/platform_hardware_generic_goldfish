@@ -17,6 +17,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 
 #include "absl/time/time.h"
@@ -666,6 +667,224 @@ TEST_F(PhysicalModelTest, FoldableInitialize) {
     }
 
     EXPECT_EQ(FoldablePostures::kOpened, model->GetFoldablePosture());
+}
+
+TEST_F(PhysicalModelTest, ResizableDeviceGatesFoldableByDisplayMode) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_resizable_config = 1;  // FOLDABLE
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    hw.hw_sensor_posture_list = "1, 2, 3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+
+    auto resizable_model = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    EXPECT_TRUE(resizable_model->HasFoldableModel());
+    // Boots in PHONE mode (0) != hw_sensor_hinge_resizable_config (1).
+    EXPECT_FALSE(resizable_model->IsFoldableActive());
+
+    // Posture and hinge changes are ignored in PHONE mode and SetPhysicalParameterValue fails.
+    resizable_model->SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                                      PhysicalInterpolation::kStep);
+    resizable_model->SetTargetHingeAngle0(45.0F, PhysicalInterpolation::kStep);
+    const float closed_val = static_cast<float>(FoldablePostures::kClosed);
+    const absl::Status inactive_status = resizable_model->SetPhysicalParameterValue(
+            PhysicalParameter::POSTURE, &closed_val, 1, PhysicalInterpolation::kStep);
+    EXPECT_EQ(inactive_status.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Switching to FOLDABLE mode (1) activates folding.
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+    EXPECT_TRUE(resizable_model->IsFoldableActive());
+    EXPECT_TRUE(resizable_model
+                        ->SetPhysicalParameterValue(PhysicalParameter::POSTURE, &closed_val, 1,
+                                                    PhysicalInterpolation::kStep)
+                        .ok());
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kClosed);
+
+    // Switching to TABLET mode (2) deactivates folding and resets posture/hinge to kOpened.
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kTablet);
+    EXPECT_FALSE(resizable_model->IsFoldableActive());
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kOpened);
+    EXPECT_FLOAT_EQ(resizable_model->GetParameterHingeAngle0(ParameterValueType::kCurrent), 165.0F);
+    EXPECT_EQ(resizable_model
+                      ->SetPhysicalParameterValue(PhysicalParameter::POSTURE, &closed_val, 1,
+                                                  PhysicalInterpolation::kStep)
+                      .code(),
+              absl::StatusCode::kFailedPrecondition);
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Non-closed postures (e.g. kHalfOpened) also reset to kOpened when leaving FOLDABLE mode.
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+    resizable_model->SetTargetHingeAngle0(90.0F, PhysicalInterpolation::kStep);
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kHalfOpened);
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kPhone);
+    EXPECT_FALSE(resizable_model->IsFoldableActive());
+    EXPECT_EQ(resizable_model->GetFoldablePosture(), FoldablePostures::kOpened);
+    EXPECT_FLOAT_EQ(resizable_model->GetParameterHingeAngle0(ParameterValueType::kCurrent), 165.0F);
+
+    // Standalone (non-resizable) foldables stay active regardless of display mode changes.
+    hw.hw_resizable_configs.clear();
+    auto standalone_model = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    EXPECT_TRUE(standalone_model->IsFoldableActive());
+    standalone_model->SetDisplayMode(PhysicalModel::DisplayMode::kPhone);
+    EXPECT_TRUE(standalone_model->IsFoldableActive());
+    standalone_model->SetDisplayMode(PhysicalModel::DisplayMode::kTablet);
+    EXPECT_TRUE(standalone_model->IsFoldableActive());
+}
+
+TEST_F(PhysicalModelTest, ResizableNegativeConfigRejectsUint32MaxDisplayMode) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_resizable_config = -1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    hw.hw_sensor_posture_list = "1, 2, 3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+
+    auto resizable_model = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    EXPECT_FALSE(resizable_model->IsFoldableActive());
+    resizable_model->SetDisplayMode(
+            static_cast<PhysicalModel::DisplayMode>(std::numeric_limits<uint32_t>::max()));
+    EXPECT_FALSE(resizable_model->IsFoldableActive());
+}
+
+TEST_F(PhysicalModelTest, RejectedFoldableUpdateDoesNotCorruptChangingState) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_resizable_config = 1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    hw.hw_sensor_posture_list = "1, 2, 3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+
+    auto resizable_model = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    ASSERT_FALSE(resizable_model->IsFoldableActive());
+
+    int changing_count = 0;
+    int stabilized_count = 0;
+    auto sub = android::base::eventing::MakeScopedCallback(
+            *resizable_model, [&](const PhysicalModelChangeEvent& event) {
+                if (event.type == PhysicalModelChangeEvent::Type::kPhysicalStateChanging) {
+                    ++changing_count;
+                } else if (event.type == PhysicalModelChangeEvent::Type::kPhysicalStateStabilized) {
+                    ++stabilized_count;
+                }
+            });
+
+    // Rejected update in inactive mode must not emit state-changing events or leave
+    // is_physical_state_changing_ set.
+    resizable_model->SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                                      PhysicalInterpolation::kStep);
+    EXPECT_EQ(changing_count, 0);
+    EXPECT_EQ(stabilized_count, 0);
+    resizable_model->SetCurrentTime(1000);
+    EXPECT_EQ(stabilized_count, 0);
+
+    // Rejected update during an in-flight smooth inertial transition must not prematurely
+    // emit kPhysicalStateStabilized.
+    resizable_model->SetTargetRotation(glm::vec3(0.0F, 0.0F, 90.0F),
+                                       PhysicalInterpolation::kSmooth);
+    resizable_model->SetCurrentTime(1000 + 100'000'000LL);
+    EXPECT_EQ(stabilized_count, 0);
+    resizable_model->SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                                      PhysicalInterpolation::kStep);
+    EXPECT_EQ(stabilized_count, 0);
+}
+
+TEST_F(PhysicalModelTest, SetDisplayModeAfterSnapshotLoadResetsStaleFoldAndPreservesOverrides) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_resizable_config = 1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    hw.hw_sensor_posture_list = "1, 2, 3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+
+    // Save a snapshot in PHONE mode with an accelerometer override and default kOpened posture.
+    auto phone_src = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    phone_src->OverrideAccelerometer(glm::vec3(1.0F, 2.0F, 3.0F));
+    ASSERT_TRUE(phone_src->IsSensorOverridden(AndroidSensor::ACCELERATION));
+    archive::DequeArchive phone_archive;
+    phone_archive << *phone_src;
+
+    // Load the PHONE snapshot into a model currently in kFoldable mode: syncing to kPhone must
+    // preserve the restored sensor override because foldable_model_ is already kOpened.
+    auto model_in_foldable = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    model_in_foldable->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+    ASSERT_TRUE(model_in_foldable->IsFoldableActive());
+    ASSERT_TRUE(ReadValue(phone_archive, *model_in_foldable).ok());
+    model_in_foldable->SetDisplayMode(PhysicalModel::DisplayMode::kPhone);
+    EXPECT_FALSE(model_in_foldable->IsFoldableActive());
+    EXPECT_TRUE(model_in_foldable->IsSensorOverridden(AndroidSensor::ACCELERATION));
+    EXPECT_EQ(model_in_foldable->GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Save a snapshot with a folded posture (simulating a pre-fix snapshot saved folded in PHONE).
+    auto folded_src = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    folded_src->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+    folded_src->SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                                 PhysicalInterpolation::kStep);
+    archive::DequeArchive folded_archive;
+    folded_archive << *folded_src;
+
+    // Load into a model already in kPhone (foldable_active_ == false): syncing to kPhone must
+    // still reset the stale folded posture back to kOpened.
+    auto model_in_phone = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    ASSERT_FALSE(model_in_phone->IsFoldableActive());
+    ASSERT_TRUE(ReadValue(folded_archive, *model_in_phone).ok());
+    ASSERT_EQ(model_in_phone->GetFoldablePosture(), FoldablePostures::kClosed);
+    model_in_phone->SetDisplayMode(PhysicalModel::DisplayMode::kPhone);
+    EXPECT_FALSE(model_in_phone->IsFoldableActive());
+    EXPECT_EQ(model_in_phone->GetFoldablePosture(), FoldablePostures::kOpened);
+}
+
+TEST_F(PhysicalModelTest, DeferredStabilizationEmitsInOrderAfterFoldableUpdate) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_resizable_config = 1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    hw.hw_sensor_posture_list = "1, 2, 3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+
+    auto resizable_model = std::make_unique<PhysicalModel>(hw, virtual_clock_);
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+
+    std::vector<PhysicalModelChangeEvent::Type> events;
+    auto sub = android::base::eventing::MakeScopedCallback(
+            *resizable_model, [&](const PhysicalModelChangeEvent& event) {
+                events.push_back(event.type);
+                if (event.type == PhysicalModelChangeEvent::Type::kPhysicalStateChanging) {
+                    resizable_model->SetCurrentTime(1000);
+                }
+            });
+
+    resizable_model->SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                                      PhysicalInterpolation::kStep);
+    EXPECT_THAT(events,
+                testing::ElementsAre(PhysicalModelChangeEvent::Type::kPhysicalStateChanging,
+                                     PhysicalModelChangeEvent::Type::kTargetStateChanged,
+                                     PhysicalModelChangeEvent::Type::kPhysicalStateStabilized));
 }
 
 TEST_F(PhysicalModelTest, NonFoldableDevicePostureAndHingeAnglesDoNotCrash) {

@@ -1366,17 +1366,17 @@ TEST_F(DisplayServiceTest, ResizableDisplayConfigsForwardToGoldfishGpuAndMultiDi
     ASSERT_EQ(mock_renderer->display_configs.size(), 4U);
     EXPECT_EQ(mock_renderer->display_configs[1].width, 2208);
     EXPECT_EQ(mock_renderer->display_configs[1].height, 1840);
-    EXPECT_EQ(mock_renderer->active_display_config, 0);
-    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 0U);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kPhone);
 
-    // Switching to FOLDABLE (mode 1) updates GoldfishGpu active config and display 0 dimensions.
+    // Switching to FOLDABLE (mode 1) updates display mode and display 0 dimensions.
     DisplayMode mode_req;
     mode_req.set_value(FOLDABLE);
     Empty empty_reply;
     ServerContext ctx;
     ASSERT_GRPC_STATUS(resizable_service->setDisplayMode(&ctx, &mode_req, &empty_reply));
-    EXPECT_EQ(mock_renderer->active_display_config, 1);
-    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 1U);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable);
     auto d0 = mMultiDisplay->GetDisplay(0)->lock();
     ASSERT_NE(d0, nullptr);
     EXPECT_EQ(d0->GetDimensions().width, 2208U);
