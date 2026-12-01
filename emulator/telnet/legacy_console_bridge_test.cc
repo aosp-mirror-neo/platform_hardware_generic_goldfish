@@ -998,20 +998,37 @@ TEST_F(LegacyConsoleBridgeTest, SensorStatusReturnsFormattedList) {
     ctx->authenticated = true;
 
     int get_sensor_calls = 0;
+    int get_physical_calls = 0;
+    std::vector<android::emulation::control::PhysicalModelValue::PhysicalType>
+            queried_physical_targets;
     auto mock_stub = std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
     EXPECT_CALL(*mock_stub, getSensor(_, _, _))
             .Times(testing::AtLeast(1))
             .WillRepeatedly(
-                    [&ctx, &get_sensor_calls](
+                    [&ctx, &get_sensor_calls, &get_physical_calls](
                             grpc::ClientContext* context,
                             const android::emulation::control::SensorValue& request,
                             android::emulation::control::SensorValue* response) -> grpc::Status {
                         ++get_sensor_calls;
                         EXPECT_NE(context, nullptr);
-                        EXPECT_EQ(ctx->new_context_count, get_sensor_calls)
-                                << "Each getSensor RPC must use a new grpc::ClientContext";
+                        EXPECT_EQ(ctx->new_context_count, get_sensor_calls + get_physical_calls);
                         response->set_target(request.target());
                         response->set_status(android::emulation::control::SensorValue::OK);
+                        return grpc::Status::OK;
+                    });
+    EXPECT_CALL(*mock_stub, getPhysicalModel(_, _, _))
+            .WillRepeatedly(
+                    [&ctx, &get_sensor_calls, &get_physical_calls, &queried_physical_targets](
+                            grpc::ClientContext* context,
+                            const android::emulation::control::PhysicalModelValue& request,
+                            android::emulation::control::PhysicalModelValue* response)
+                            -> grpc::Status {
+                        ++get_physical_calls;
+                        EXPECT_NE(context, nullptr);
+                        EXPECT_EQ(ctx->new_context_count, get_sensor_calls + get_physical_calls);
+                        queried_physical_targets.push_back(request.target());
+                        response->set_target(request.target());
+                        response->set_status(android::emulation::control::PhysicalModelValue::OK);
                         return grpc::Status::OK;
                     });
     ctx->mock_stub = std::move(mock_stub);
@@ -1019,11 +1036,22 @@ TEST_F(LegacyConsoleBridgeTest, SensorStatusReturnsFormattedList) {
     auto result = (*bridge_)("sensor status", *ctx);
 
     ASSERT_TRUE(result.ok()) << result.status().message();
-    EXPECT_EQ(get_sensor_calls, 18);
+    EXPECT_EQ(get_sensor_calls, 14);
+    EXPECT_EQ(get_physical_calls, 4);
+    using PhysicalModelValue = android::emulation::control::PhysicalModelValue;
+    EXPECT_EQ(queried_physical_targets,
+              (std::vector<PhysicalModelValue::PhysicalType>{
+                      PhysicalModelValue::HINGE_ANGLE0,
+                      PhysicalModelValue::HINGE_ANGLE1,
+                      PhysicalModelValue::HINGE_ANGLE2,
+                      PhysicalModelValue::WRIST_TILT,
+              }));
     EXPECT_EQ(ctx->new_context_count, 18);
     EXPECT_TRUE(result->find("acceleration: enabled.\r\n") != std::string::npos);
     EXPECT_TRUE(result->find("gyroscope: enabled.\r\n") != std::string::npos);
     EXPECT_TRUE(result->find("light: enabled.\r\n") != std::string::npos);
+    EXPECT_TRUE(result->find("hinge-angle0: enabled.\r\n") != std::string::npos);
+    EXPECT_TRUE(result->find("wrist-tilt: enabled.\r\n") != std::string::npos);
 }
 
 TEST_F(LegacyConsoleBridgeTest, SensorGetReturnsFormattedValues) {
@@ -1199,23 +1227,50 @@ TEST_F(LegacyConsoleBridgeTest, AllSensorsGetAndSetRoundTrip) {
         {"acceleration-uncalibrated", {4.0f, 5.0f, 6.0f}},
     };
 
+    using PhysicalModelValue = android::emulation::control::PhysicalModelValue;
+    auto expected_physical_target =
+            [](std::string_view name) -> std::optional<PhysicalModelValue::PhysicalType> {
+        if (name == "hinge-angle0") return PhysicalModelValue::HINGE_ANGLE0;
+        if (name == "hinge-angle1") return PhysicalModelValue::HINGE_ANGLE1;
+        if (name == "hinge-angle2") return PhysicalModelValue::HINGE_ANGLE2;
+        if (name == "wrist-tilt") return PhysicalModelValue::WRIST_TILT;
+        return std::nullopt;
+    };
+
     for (const auto& [name, values] : kTestSensors) {
+        const auto physical_target = expected_physical_target(name);
         // Test SET
         {
             auto ctx = CreateContext();
             ctx->authenticated = true;
             auto mock_stub =
                     std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
-            EXPECT_CALL(*mock_stub, setSensor(_, _, _))
-                    .WillOnce([&values](grpc::ClientContext* context,
-                                        const android::emulation::control::SensorValue& request,
-                                        google::protobuf::Empty* response) -> grpc::Status {
-                        EXPECT_EQ(request.value().data_size(), values.size());
-                        for (size_t i = 0; i < values.size(); ++i) {
-                            EXPECT_FLOAT_EQ(request.value().data(i), values[i]);
-                        }
-                        return grpc::Status::OK;
-                    });
+            if (physical_target.has_value()) {
+                EXPECT_CALL(*mock_stub, setPhysicalModel(_, _, _))
+                        .WillOnce([&values, expected_target = *physical_target](
+                                          grpc::ClientContext* context,
+                                          const android::emulation::control::PhysicalModelValue&
+                                                  request,
+                                          google::protobuf::Empty* response) -> grpc::Status {
+                            EXPECT_EQ(request.target(), expected_target);
+                            EXPECT_EQ(request.value().data_size(), values.size());
+                            for (size_t i = 0; i < values.size(); ++i) {
+                                EXPECT_FLOAT_EQ(request.value().data(i), values[i]);
+                            }
+                            return grpc::Status::OK;
+                        });
+            } else {
+                EXPECT_CALL(*mock_stub, setSensor(_, _, _))
+                        .WillOnce([&values](grpc::ClientContext* context,
+                                            const android::emulation::control::SensorValue& request,
+                                            google::protobuf::Empty* response) -> grpc::Status {
+                            EXPECT_EQ(request.value().data_size(), values.size());
+                            for (size_t i = 0; i < values.size(); ++i) {
+                                EXPECT_FLOAT_EQ(request.value().data(i), values[i]);
+                            }
+                            return grpc::Status::OK;
+                        });
+            }
             ctx->mock_stub = std::move(mock_stub);
 
             std::string set_cmd = absl::StrCat("sensor set ", name, " ");
@@ -1232,22 +1287,122 @@ TEST_F(LegacyConsoleBridgeTest, AllSensorsGetAndSetRoundTrip) {
             ctx->authenticated = true;
             auto mock_stub =
                     std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
-            EXPECT_CALL(*mock_stub, getSensor(_, _, _))
-                    .WillOnce([&values](grpc::ClientContext* context,
-                                        const android::emulation::control::SensorValue& request,
-                                        android::emulation::control::SensorValue* response)
-                                      -> grpc::Status {
-                        response->set_target(request.target());
-                        for (float v : values) {
-                            response->mutable_value()->add_data(v);
-                        }
-                        return grpc::Status::OK;
-                    });
+            if (physical_target.has_value()) {
+                EXPECT_CALL(*mock_stub, getPhysicalModel(_, _, _))
+                        .WillOnce([&values, expected_target = *physical_target](
+                                          grpc::ClientContext* context,
+                                          const android::emulation::control::PhysicalModelValue&
+                                                  request,
+                                          android::emulation::control::PhysicalModelValue* response)
+                                          -> grpc::Status {
+                            EXPECT_EQ(request.target(), expected_target);
+                            response->set_target(request.target());
+                            for (float v : values) {
+                                response->mutable_value()->add_data(v);
+                            }
+                            return grpc::Status::OK;
+                        });
+            } else {
+                EXPECT_CALL(*mock_stub, getSensor(_, _, _))
+                        .WillOnce([&values](grpc::ClientContext* context,
+                                            const android::emulation::control::SensorValue& request,
+                                            android::emulation::control::SensorValue* response)
+                                          -> grpc::Status {
+                            response->set_target(request.target());
+                            for (float v : values) {
+                                response->mutable_value()->add_data(v);
+                            }
+                            return grpc::Status::OK;
+                        });
+            }
             ctx->mock_stub = std::move(mock_stub);
 
             auto get_res = (*bridge_)(absl::StrCat("sensor get ", name), *ctx);
             ASSERT_TRUE(get_res.ok()) << get_res.status().message();
+            std::string expected_get = absl::StrCat(name, " = ");
+            for (size_t i = 0; i < values.size(); ++i) {
+                absl::StrAppend(&expected_get, i == 0 ? "" : ":", absl::StrFormat("%g", values[i]));
+            }
+            if (physical_target.has_value()) {
+                EXPECT_EQ(*get_res, expected_get) << "sensor=" << name;
+            } else {
+                EXPECT_TRUE(absl::StartsWith(*get_res, expected_get))
+                        << "sensor=" << name << " actual=" << *get_res;
+            }
         }
+    }
+}
+
+TEST_F(LegacyConsoleBridgeTest, PhysicalModelSensorsHandleRpcErrors) {
+    // sensor status marks physical sensors as disabled when getPhysicalModel returns non-OK.
+    {
+        auto ctx = CreateContext();
+        ctx->authenticated = true;
+        auto mock_stub =
+                std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
+        EXPECT_CALL(*mock_stub, getSensor(_, _, _))
+                .WillRepeatedly(
+                        [](grpc::ClientContext* context,
+                           const android::emulation::control::SensorValue& request,
+                           android::emulation::control::SensorValue* response) -> grpc::Status {
+                            response->set_target(request.target());
+                            return grpc::Status::OK;
+                        });
+        EXPECT_CALL(*mock_stub, getPhysicalModel(_, _, _))
+                .WillRepeatedly(
+                        [](grpc::ClientContext* context,
+                           const android::emulation::control::PhysicalModelValue& request,
+                           android::emulation::control::PhysicalModelValue* response)
+                                -> grpc::Status {
+                            return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                                                "Device is not foldable");
+                        });
+        ctx->mock_stub = std::move(mock_stub);
+
+        auto res = (*bridge_)("sensor status", *ctx);
+        ASSERT_TRUE(res.ok()) << res.status().message();
+        EXPECT_NE(res->find("hinge-angle0: disabled."), std::string::npos);
+        EXPECT_NE(res->find("wrist-tilt: disabled."), std::string::npos);
+    }
+
+    // sensor get propagates non-OK getPhysicalModel errors.
+    {
+        auto ctx = CreateContext();
+        ctx->authenticated = true;
+        auto mock_stub =
+                std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
+        EXPECT_CALL(*mock_stub, getPhysicalModel(_, _, _))
+                .WillOnce(
+                        [](grpc::ClientContext* context,
+                           const android::emulation::control::PhysicalModelValue& request,
+                           android::emulation::control::PhysicalModelValue* response)
+                                -> grpc::Status {
+                            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "backend down");
+                        });
+        ctx->mock_stub = std::move(mock_stub);
+
+        auto res = (*bridge_)("sensor get hinge-angle0", *ctx);
+        EXPECT_FALSE(res.ok());
+    }
+
+    // sensor set propagates non-OK setPhysicalModel errors.
+    {
+        auto ctx = CreateContext();
+        ctx->authenticated = true;
+        auto mock_stub =
+                std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
+        EXPECT_CALL(*mock_stub, setPhysicalModel(_, _, _))
+                .WillOnce(
+                        [](grpc::ClientContext* context,
+                           const android::emulation::control::PhysicalModelValue& request,
+                           google::protobuf::Empty* response) -> grpc::Status {
+                            return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                                                "Device is not foldable");
+                        });
+        ctx->mock_stub = std::move(mock_stub);
+
+        auto res = (*bridge_)("sensor set hinge-angle0 90", *ctx);
+        EXPECT_FALSE(res.ok());
     }
 }
 
