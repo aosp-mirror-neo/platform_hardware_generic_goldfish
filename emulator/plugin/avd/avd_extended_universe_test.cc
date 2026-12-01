@@ -16,17 +16,25 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
 #include "fake_qemu_callbacks.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/deque_reader.h"
 #include "goldfish/archive/deque_writer.h"
 #include "goldfish/async/libuv_event_loop.h"
@@ -286,6 +294,181 @@ TEST_F(AvdExtendedUniverseTest, DestructorSetsExitSessionPhaseAndExitStartedAnno
 
     EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationSessionPhase), "EXIT_GENERAL");
     EXPECT_EQ(CrashReporter::Get().GetAttachedData(kAnnotationExitStarted), "true");
+}
+
+TEST_F(AvdExtendedUniverseTest, BootCompletePublishesFoldableDisplayFeatures) {
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/37);
+    props->hw_config.hw_sensor_hinge = true;
+    props->hw_config.hw_sensor_hinge_count = 1;
+    props->hw_config.hw_sensor_hinge_type = 1;
+    props->hw_config.hw_sensor_hinge_sub_type = 0;
+    props->hw_config.hw_sensor_hinge_ranges = "0-180";
+    props->hw_config.hw_sensor_hinge_defaults = "180";
+    props->hw_config.hw_sensor_hinge_areas = "1224-0-0-1848";
+
+    absl::Mutex mu;
+    std::vector<std::string> commands;
+    absl::Notification ran;
+    std::shared_ptr<async::EventLoop> adb_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+    ASSERT_NE(adb_loop, nullptr);
+    auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+            [&](const std::string& command) {
+                const absl::MutexLock lock(&mu);
+                commands.push_back(command);
+                if (!ran.HasBeenNotified()) {
+                    ran.Notify();
+                }
+                return absl::OkStatus();
+            },
+            adb_loop);
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+    universe->GetGuestStatus().SetBootComplete(absl::Now());
+    ASSERT_TRUE(ran.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    // Destroy universe (and its AdbShellRunner) before adb_loop.
+    universe.reset();
+    adb_loop.reset();
+
+    const absl::MutexLock lock(&mu);
+    EXPECT_THAT(commands,
+                ::testing::ElementsAre(
+                        "settings put global display_features 'fold-[1224,0,1224,1848]'"));
+}
+
+TEST_F(AvdExtendedUniverseTest, BootCompleteCoalescesDisplayFeaturesAcrossSnapshotLoad) {
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/37);
+    props->hw_config.hw_sensor_hinge = true;
+    props->hw_config.hw_sensor_hinge_count = 1;
+    props->hw_config.hw_sensor_hinge_type = 1;
+    props->hw_config.hw_sensor_hinge_sub_type = 1;
+    props->hw_config.hw_sensor_hinge_ranges = "0-180";
+    props->hw_config.hw_sensor_hinge_defaults = "180";
+    props->hw_config.hw_sensor_hinge_areas = "1038-0-0-2152";
+
+    absl::Mutex mu;
+    std::vector<std::string> commands;
+    absl::Notification blocker_started;
+    absl::Notification release_blocker;
+    std::shared_ptr<async::EventLoop> adb_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+    ASSERT_NE(adb_loop, nullptr);
+    auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+            [&](const std::string& command) {
+                {
+                    const absl::MutexLock lock(&mu);
+                    commands.push_back(command);
+                }
+                if (command == "blocker") {
+                    blocker_started.Notify();
+                    release_blocker.WaitForNotificationWithTimeout(absl::Seconds(5));
+                }
+                return absl::OkStatus();
+            },
+            adb_loop);
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+    // Hold the AdbShellRunner worker busy so both boot-complete jobs enqueue
+    // behind it and coalesce under the "display_features" key.
+    universe->GetAdbShell()->Run({"blocker"}, adb::AdbShellRunner::kQuickRetry, "",
+                                 [](const absl::Status&) {});
+    ASSERT_TRUE(blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    universe->GetGuestStatus().SetBootComplete(absl::Now());
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+
+    release_blocker.Notify();
+    // Three flushes drain blocker -> Next -> Job 1 -> Next -> any un-coalesced Job 2.
+    for (int i = 0; i < 3; ++i) {
+        absl::Notification flushed;
+        ASSERT_THAT(adb_loop->Post([&flushed] { flushed.Notify(); }), IsOk());
+        ASSERT_TRUE(flushed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    }
+
+    universe.reset();
+    adb_loop.reset();
+
+    const absl::MutexLock lock(&mu);
+    EXPECT_THAT(commands,
+                ::testing::ElementsAre(
+                        "blocker",
+                        "settings put global display_features 'hinge-[1038,0,1038,2152]'"));
+}
+
+TEST_F(AvdExtendedUniverseTest,
+       BootCompleteSkipsDisplayFeaturesForNonFoldableResizableAndInvalidConfigs) {
+    struct Case {
+        const char* name;
+        std::function<void(AvdProperties&)> configure;
+    };
+    const Case cases[] = {
+        {"non_foldable", [](AvdProperties&) {}},
+        {"resizable",
+         [](AvdProperties& p) {
+             p.hw_config.hw_sensor_hinge = true;
+             p.hw_config.hw_sensor_hinge_count = 1;
+             p.hw_config.hw_sensor_hinge_type = 1;
+             p.hw_config.hw_sensor_hinge_ranges = "0-180";
+             p.hw_config.hw_sensor_hinge_defaults = "180";
+             p.hw_config.hw_sensor_hinge_areas = "1224-0-0-1848";
+             p.hw_config.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+         }},
+        {"invalid_hinge",
+         [](AvdProperties& p) {
+             p.hw_config.hw_sensor_hinge = true;
+             p.hw_config.hw_sensor_hinge_count = 1;
+             p.hw_config.hw_sensor_hinge_type = 1;
+             p.hw_config.hw_sensor_hinge_ranges = "0-180";
+             p.hw_config.hw_sensor_hinge_defaults = "180";
+             p.hw_config.hw_sensor_hinge_areas = "malformed";
+         }},
+    };
+
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                      /*avd_api=*/37);
+        c.configure(*props);
+
+        absl::Mutex mu;
+        std::vector<std::string> commands;
+        std::shared_ptr<async::EventLoop> adb_loop =
+                async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+        ASSERT_NE(adb_loop, nullptr);
+        auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+                [&](const std::string& command) {
+                    const absl::MutexLock lock(&mu);
+                    commands.push_back(command);
+                    return absl::OkStatus();
+                },
+                adb_loop);
+
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                std::move(props),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+        universe->GetGuestStatus().SetBootComplete(absl::Now());
+        // Flush the loop to ensure no async ADB command was enqueued.
+        absl::Notification flushed;
+        ASSERT_THAT(adb_loop->Post([&flushed] { flushed.Notify(); }), IsOk());
+        ASSERT_TRUE(flushed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+        universe.reset();
+        adb_loop.reset();
+
+        const absl::MutexLock lock(&mu);
+        EXPECT_THAT(commands, ::testing::IsEmpty());
+    }
 }
 
 }  // namespace

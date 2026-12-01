@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -124,5 +125,26 @@ struct FoldableConfig {
 };
 
 absl::StatusOr<FoldableConfig> MakeFoldableConfig(const android::goldfish::HardwareConfig&);
+
+/**
+ * @brief Formats the Android `Settings.Global` `display_features` value for a
+ *        standalone hinge-based foldable AVD.
+ *
+ * Parses the AVD's hinge geometry via `MakeFoldableConfig(hw)` and formats each
+ * hinge as `<type>-[<left>,<top>,<right>,<bottom>]`, where `<type>` is `"fold"`
+ * when `hw.hw_sensor_hinge_sub_type == 0` and `"hinge"` otherwise. Multiple
+ * hinges are joined with `';'` as expected by Android's
+ * `CommonFoldingFeature.parseListFromString`.
+ *
+ * @param hw Hardware configuration of the AVD.
+ * @return The formatted `display_features` string, `std::nullopt` when the AVD
+ *     is not a standalone hinge-based foldable (no hinge sensor, zero hinges,
+ *     a resizable AVD whose hinge applies only to its foldable mode, or a
+ *     Pixel Fold device whose system RRO overlay provides
+ *     `config_display_features`), or an error status if the hinge configuration
+ *     is malformed.
+ */
+absl::StatusOr<std::optional<std::string>> FormatFoldableDisplayFeatures(
+        const android::goldfish::HardwareConfig& hw);
 
 }  // namespace goldfish::sensors

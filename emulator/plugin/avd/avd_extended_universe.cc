@@ -22,6 +22,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -51,6 +52,7 @@
 #include "goldfish/legacy/adb_qemud_service.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_codec_options.h"
+#include "goldfish/sensors/foldable.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
@@ -127,7 +129,20 @@ absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> AvdExtendedUniverse::Create
 std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
         std::unique_ptr<AvdProperties> props, std::unique_ptr<display::IMultiDisplay> multi_display,
         std::unique_ptr<async::EventLoop> qemu_loop) {
-    auto universe = std::make_unique<AvdExtendedUniverse>(Private(), std::move(props));
+    return CreateForTesting(std::move(props), std::move(multi_display), std::move(qemu_loop),
+                            /*adb_shell=*/nullptr);
+}
+
+std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
+        std::unique_ptr<AvdProperties> props, std::unique_ptr<display::IMultiDisplay> multi_display,
+        std::unique_ptr<async::EventLoop> qemu_loop,
+        std::unique_ptr<adb::AdbShellRunner> adb_shell) {
+    const bool has_injected_adb = adb_shell != nullptr;
+    auto universe =
+            has_injected_adb
+                    ? std::make_unique<AvdExtendedUniverse>(Private(), std::move(props),
+                                                            std::move(adb_shell))
+                    : std::make_unique<AvdExtendedUniverse>(Private(), std::move(props));
     universe->metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
             universe->Props().metrics_session_id);
     universe->qemu_event_loop = std::move(qemu_loop);
@@ -139,14 +154,23 @@ std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
                 *universe->qemu_event_loop, *universe->touch_devices_, /*keyboard=*/nullptr,
                 android::emulation::control::keyboard::ResolveEvdevKeyCode);
     }
+    if (has_injected_adb) {
+        universe->RegisterBootCompletedSubscription();
+    }
     universe->RegisterShutdownNotifier();
     universe->UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
     return universe;
 }
 
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props)
+        : AvdExtendedUniverse(Private(), std::move(props), nullptr) {}
+
+AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props,
+                                         std::unique_ptr<adb::AdbShellRunner> adb_shell)
         : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock())
-        , adb_shell_(std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
+        , adb_shell_(adb_shell
+                             ? std::move(adb_shell)
+                             : std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
 
 template <>
 void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState /*state*/) {
@@ -223,17 +247,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
 
     namespace DEVS = ::goldfish::devices;
 
-    avd_universe.GetGuestStatus().SetGrpcNotificationChannel(
-            &avd_universe.GetGrpcNotificationChannel());
-    avd_universe.boot_completed_subscription_ = MakeScopedCallback(
-            static_cast<android::base::eventing::CallbackEventSource<
-                    avd_universe::grpc::GrpcNotification>&>(
-                    avd_universe.GetGrpcNotificationChannel()),
-            [&avd_universe](const avd_universe::grpc::GrpcNotification& notification) {
-                if (notification.has_booted()) {
-                    avd_universe.StartGuestMultiDisplayService();
-                }
-            });
+    avd_universe.RegisterBootCompletedSubscription();
     avd_universe.GetXrChannel().SetGrpcNotificationChannel(
             &avd_universe.GetGrpcNotificationChannel());
 
@@ -335,6 +349,19 @@ absl::Status AvdExtendedUniverse::Initialize() {
             &avd_universe.GetBattery(), avd_props.hw_config.hw_battery, qemu_loop.get());
 
     return absl::OkStatus();
+}
+
+void AvdExtendedUniverse::RegisterBootCompletedSubscription() {
+    GetGuestStatus().SetGrpcNotificationChannel(&GetGrpcNotificationChannel());
+    boot_completed_subscription_ = MakeScopedCallback(
+            static_cast<android::base::eventing::CallbackEventSource<
+                    avd_universe::grpc::GrpcNotification>&>(GetGrpcNotificationChannel()),
+            [this](const avd_universe::grpc::GrpcNotification& notification) {
+                if (notification.has_booted()) {
+                    StartGuestMultiDisplayService();
+                    PublishFoldableDisplayFeatures();
+                }
+            });
 }
 
 void AvdExtendedUniverse::RegisterShutdownNotifier() {
@@ -751,6 +778,33 @@ void AvdExtendedUniverse::StartGuestMultiDisplayService() {
                          << s;
         }
     });
+}
+
+void AvdExtendedUniverse::PublishFoldableDisplayFeatures() {
+    const absl::StatusOr<std::optional<std::string>> features =
+            sensors::FormatFoldableDisplayFeatures(Props().hw_config);
+    if (!features.ok()) {
+        LOG(WARNING) << "Failed to format foldable display_features from AVD config: "
+                     << features.status();
+        return;
+    }
+    if (!features->has_value()) {
+        return;
+    }
+    const std::string& value = **features;
+    const std::string cmd = absl::StrCat("settings put global display_features '", value, "'");
+    adb_shell_->Run({cmd}, adb::AdbShellRunner::kBootRetry, "display_features",
+                    [value](const absl::Status& s) {
+                        if (s.ok()) {
+                            LOG(INFO) << "Published foldable display_features='" << value
+                                      << "' via ADB.";
+                        } else if (!absl::IsCancelled(s)) {
+                            LOG(WARNING) << "Failed to publish foldable display_features='" << value
+                                         << "' via ADB; FoldingFeature will be unavailable in the "
+                                            "guest: "
+                                         << s;
+                        }
+                    });
 }
 
 void AvdExtendedUniverse::UpdateSnapshotsCrashAnnotation(
