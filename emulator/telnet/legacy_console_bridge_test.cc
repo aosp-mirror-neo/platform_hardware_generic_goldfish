@@ -934,12 +934,22 @@ TEST_F(LegacyConsoleBridgeTest, AvdSnapshotSaveCallsSnapshotService) {
     auto ctx = CreateContext();
     ctx->authenticated = true;
 
+    const auto before = std::chrono::system_clock::now();
     auto mock_stub = std::make_unique<android::emulation::control::MockSnapshotServiceStub>();
     EXPECT_CALL(*mock_stub, SaveSnapshot(_, _, _))
-            .WillOnce([](grpc::ClientContext* context,
-                         const android::emulation::control::SnapshotPackage& request,
-                         android::emulation::control::SnapshotPackage* response) -> grpc::Status {
+            .WillOnce([before](grpc::ClientContext* context,
+                               const android::emulation::control::SnapshotPackage& request,
+                               android::emulation::control::SnapshotPackage* response)
+                              -> grpc::Status {
                 EXPECT_EQ(request.snapshot_id(), "my_snap");
+                const auto deadline = context->deadline();
+                const auto after = std::chrono::system_clock::now();
+                EXPECT_GE(
+                        std::chrono::duration_cast<std::chrono::seconds>(deadline - before).count(),
+                        290);
+                EXPECT_LE(
+                        std::chrono::duration_cast<std::chrono::seconds>(deadline - after).count(),
+                        310);
                 response->set_success(true);
                 return grpc::Status::OK;
             });
