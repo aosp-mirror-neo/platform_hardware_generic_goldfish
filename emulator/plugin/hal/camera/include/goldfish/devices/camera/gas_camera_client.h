@@ -22,15 +22,9 @@
 
 #include "goldfish/devices/camera/camera_device_base.h"
 #include "goldfish/devices/camera/gralloc_details.h"
+#include "goldfish/devices/camera/legacy_camera_utils.h"
 
 namespace goldfish::devices::camera {
-
-inline constexpr uint32_t MakeV4l2Fourcc(char a, char b, char c, char d) {
-    return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
 
 // Implements the legacy Goldfish Address Space (GAS) camera wire protocol used
 // by API 30-36 Android guests (`GasQemuCamera` / `EmulatedQemuCamera3`):
@@ -38,19 +32,13 @@ inline constexpr uint32_t MakeV4l2Fourcc(char a, char b, char c, char d) {
 // Frames are written directly into guest-shared BAR 1 memory via `IGrallocDetails`.
 class GasCameraClient : public CameraDeviceBase {
   public:
-    static constexpr uint32_t kV4l2PixFmtRgb32 = MakeV4l2Fourcc('R', 'G', 'B', '4');   // 876758866
-    static constexpr uint32_t kV4l2PixFmtYuv420 = MakeV4l2Fourcc('Y', 'U', '1', '2');  // 842093913
-    static constexpr uint32_t kV4l2PixFmtYvu420 = MakeV4l2Fourcc('Y', 'V', '1', '2');  // 842094169
-    static constexpr uint32_t kV4l2PixFmtNv12 = MakeV4l2Fourcc('N', 'V', '1', '2');    // 842094158
-    static constexpr uint32_t kV4l2PixFmtNv21 = MakeV4l2Fourcc('N', 'V', '2', '1');    // 825382478
+    static constexpr uint32_t kV4l2PixFmtRgb32 = camera::kV4l2PixFmtRgb32;    // 876758866
+    static constexpr uint32_t kV4l2PixFmtYuv420 = camera::kV4l2PixFmtYuv420;  // 842093913
+    static constexpr uint32_t kV4l2PixFmtYvu420 = camera::kV4l2PixFmtYvu420;  // 842094169
+    static constexpr uint32_t kV4l2PixFmtNv12 = camera::kV4l2PixFmtNv12;      // 842094158
+    static constexpr uint32_t kV4l2PixFmtNv21 = camera::kV4l2PixFmtNv21;      // 825382478
 
-    static_assert(kV4l2PixFmtRgb32 == 876758866U);
-    static_assert(kV4l2PixFmtYuv420 == 842093913U);
-    static_assert(kV4l2PixFmtYvu420 == 842094169U);
-    static_assert(kV4l2PixFmtNv12 == 842094158U);
-    static_assert(kV4l2PixFmtNv21 == 825382478U);
-
-    static constexpr uint32_t kMaxStreamDim = 16384;
+    static constexpr uint32_t kMaxStreamDim = kLegacyCameraMaxStreamDim;
 
     GasCameraClient(SocketPtr socket, void* image_provider, const CameraImageProviderVtbl* vtbl,
                     GrallocDetailsPtr gralloc_details,
@@ -64,7 +52,6 @@ class GasCameraClient : public CameraDeviceBase {
                   size_t framebuffer_size) override;
 
   private:
-    struct PixelFormatSpec;
     struct FrameCaptureContext;
 
     void Start();
@@ -73,9 +60,6 @@ class GasCameraClient : public CameraDeviceBase {
 
     const CameraImageProviderStreamConfig* EnsureStreamConfig(uint16_t width, uint16_t height,
                                                               ImageFormat format);
-
-    static bool ResolvePixelFormat(uint32_t v4l2_format, uint32_t width, uint32_t height,
-                                   PixelFormatSpec* out_spec);
 
     const std::vector<CameraImageProviderRect> supported_frame_sizes_;
     std::vector<CameraImageProviderStreamConfig> stream_cfgs_;

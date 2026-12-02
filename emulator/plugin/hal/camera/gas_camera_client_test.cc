@@ -33,6 +33,7 @@
 
 #include "absl/strings/str_format.h"
 
+#include "fake_image_provider.h"
 #include "goldfish/devices/cable/cable.h"
 #include "goldfish/devices/camera/camera_image_provider_registry.h"
 #include "goldfish/devices/camera/create_camera_device.h"
@@ -48,46 +49,6 @@ using cable::SocketPtr;
 using imaging::AndroidPixelFormat;
 using imaging::ImageFormat;
 using imaging::ImageRef;
-
-struct DecodedReply {
-    bool valid = false;
-    bool ok = false;
-    bool hasPayload = false;
-    std::string payload;
-};
-
-DecodedReply DecodeReply(std::string_view raw) {
-    DecodedReply r;
-    if (raw.size() < 11U) {
-        return r;
-    }
-    const auto maybeLen = parsing::FromChars<size_t>(raw.substr(0, 8), 16);
-    if (!maybeLen || *maybeLen < 3U || raw.size() != 8U + *maybeLen) {
-        return r;
-    }
-    const std::string_view status = raw.substr(8, 2);
-    if (status == "ok"sv) {
-        r.ok = true;
-    } else if (status == "ko"sv) {
-        r.ok = false;
-    } else {
-        return r;
-    }
-    const char sep = raw[10];
-    if (sep == '\0') {
-        if (*maybeLen != 3U) {
-            return r;
-        }
-        r.hasPayload = false;
-    } else if (sep == ':') {
-        r.hasPayload = true;
-        r.payload = std::string(raw.substr(11));
-    } else {
-        return r;
-    }
-    r.valid = true;
-    return r;
-}
 
 struct FakeGasGralloc : public IGrallocDetails {
     struct Mapping {
@@ -161,117 +122,6 @@ struct FakeGasGralloc : public IGrallocDetails {
     bool forceTransferError = false;
 };
 
-struct FakeImageProvider {
-    const char* getId() const { return "fake_gas_provider"; }
-
-    int start(const CameraImageProviderStreamConfig* s, unsigned n) {
-        ++startCalls;
-        if (failNextStart) {
-            return -1;
-        }
-        activeStreams.assign(s, s + n);
-        return 0;
-    }
-
-    int capture(const CameraImageProviderCaptureOpts& opts,
-                CameraImageProviderStreamCaptureSink sink, void* sinkOpaque,
-                const CameraImageProviderStreamCaptureInfo* sci, unsigned scin) {
-        ++captureCalls;
-        lastOpts = opts;
-        if (failNextCapture) {
-            return -1;
-        }
-
-        for (unsigned i = 0; i < scin; ++i) {
-            const CameraImageProviderStreamConfig& cfg = *sci[i].cfg;
-            const auto it = std::find_if(
-                    activeStreams.begin(), activeStreams.end(),
-                    [&cfg](const CameraImageProviderStreamConfig& s) { return s.id == cfg.id; });
-            if (it == activeStreams.end()) {
-                continue;
-            }
-
-            if (customPayload.has_value()) {
-                const int r =
-                        sink(sinkOpaque, &sci[i], customPayload->data(), customPayload->size());
-                if (r != 0) {
-                    return r;
-                }
-                continue;
-            }
-
-            const size_t w = cfg.size.width;
-            const size_t h = cfg.size.height;
-            std::vector<uint8_t> buf;
-            if (static_cast<ImageFormat>(cfg.format) == ImageFormat::kRgba8888) {
-                buf.resize(w * h * 4U);
-                for (size_t idx = 0; idx < buf.size(); ++idx) {
-                    buf[idx] = static_cast<uint8_t>((idx + 17U) & 0xFFU);
-                }
-            } else {
-                // Packed I420 (or NV12): w * h * 3 / 2
-                const size_t ySize = w * h;
-                const size_t chromaSize = (w / 2U) * (h / 2U);
-                buf.resize(ySize + 2U * chromaSize);
-                for (size_t idx = 0; idx < ySize; ++idx) {
-                    buf[idx] = static_cast<uint8_t>(0x10U + (idx % 200U));
-                }
-                for (size_t idx = 0; idx < chromaSize; ++idx) {
-                    buf[ySize + idx] = static_cast<uint8_t>(0x80U + (idx % 60U));
-                    buf[ySize + chromaSize + idx] = static_cast<uint8_t>(0xC0U + (idx % 50U));
-                }
-            }
-            if (shortBufferBytes > 0 && buf.size() > shortBufferBytes) {
-                buf.resize(shortBufferBytes);
-            }
-            const int r = sink(sinkOpaque, &sci[i], buf.data(), buf.size());
-            if (r != 0) {
-                return r;
-            }
-        }
-        return 0;
-    }
-
-    void stop() {
-        ++stopCalls;
-        activeStreams.clear();
-    }
-
-    void dctor() { ++dctorCalls; }
-
-    static const CameraImageProviderVtbl* Vtbl() {
-        static const CameraImageProviderVtbl kVtbl = {
-            .getId =
-                    [](const void* that) {
-                        return static_cast<const FakeImageProvider*>(that)->getId();
-                    },
-            .start = [](void* that, const CameraImageProviderStreamConfig* s,
-                        unsigned n) { return static_cast<FakeImageProvider*>(that)->start(s, n); },
-            .capture =
-                    [](void* that, const CameraImageProviderCaptureOpts* opts,
-                       CameraImageProviderStreamCaptureSink sink, void* sinkOpaque,
-                       const CameraImageProviderStreamCaptureInfo* sci, unsigned scin) {
-                        return static_cast<FakeImageProvider*>(that)->capture(
-                                *opts, sink, sinkOpaque, sci, scin);
-                    },
-            .stop = [](void* that) { static_cast<FakeImageProvider*>(that)->stop(); },
-            .dctor = [](void* that) { static_cast<FakeImageProvider*>(that)->dctor(); },
-        };
-        return &kVtbl;
-    }
-
-    std::vector<CameraImageProviderStreamConfig> activeStreams;
-    CameraImageProviderCaptureOpts lastOpts = {};
-    std::optional<std::vector<uint8_t>> customPayload;
-    size_t shortBufferBytes = 0;
-    int startCalls = 0;
-    int captureCalls = 0;
-    int stopCalls = 0;
-    int dctorCalls = 0;
-    bool failNextStart = false;
-    bool failNextCapture = false;
-};
-
 class GasCameraClientTest : public ::testing::Test {
   protected:
     void CreateClient(std::vector<CameraImageProviderRect> supportedSizes = {
@@ -309,49 +159,49 @@ TEST_F(GasCameraClientTest, ConnectStartStopDisconnectLifecycle) {
     auto r = DecodeReply(mSocket.SendQuery("connect"));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_FALSE(r.hasPayload);
-    EXPECT_EQ(mProvider.startCalls, 0);
+    EXPECT_FALSE(r.has_payload);
+    EXPECT_EQ(mProvider.start_calls, 0);
 
     r = DecodeReply(mSocket.SendQuery("start"));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_FALSE(r.hasPayload);
-    EXPECT_EQ(mProvider.startCalls, 1);
+    EXPECT_FALSE(r.has_payload);
+    EXPECT_EQ(mProvider.start_calls, 1);
     // Bootstraps only the first supported resolution (640x480 across RGB32, I420, NV12) so
     // preview does not over-render at 1280x960.
-    EXPECT_EQ(mProvider.activeStreams.size(), 3U);
-    EXPECT_EQ(mProvider.activeStreams[0].size.width, 640U);
-    EXPECT_EQ(mProvider.activeStreams[0].size.height, 480U);
+    EXPECT_EQ(mProvider.active_streams.size(), 3U);
+    EXPECT_EQ(mProvider.active_streams[0].size.width, 640U);
+    EXPECT_EQ(mProvider.active_streams[0].size.height, 480U);
 
     // Calling start again is idempotent and does not restart the provider.
     r = DecodeReply(mSocket.SendQuery("start"));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.startCalls, 1);
+    EXPECT_EQ(mProvider.start_calls, 1);
 
     r = DecodeReply(mSocket.SendQuery("stop"));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.stopCalls, 1);
+    EXPECT_EQ(mProvider.stop_calls, 1);
 
     // Disconnect after stop does not double-stop.
     r = DecodeReply(mSocket.SendQuery("disconnect"));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.stopCalls, 1);
+    EXPECT_EQ(mProvider.stop_calls, 1);
 }
 
 TEST_F(GasCameraClientTest, DestructorStopsActiveCapture) {
     CreateClient();
     ASSERT_TRUE(DecodeReply(mSocket.SendQuery("start")).ok);
-    EXPECT_EQ(mProvider.stopCalls, 0);
+    EXPECT_EQ(mProvider.stop_calls, 0);
 
     mSocket.plug->OnUnplug();
     mSocket.plug.reset();
     mClient.reset();
 
-    EXPECT_EQ(mProvider.stopCalls, 1);
-    EXPECT_EQ(mProvider.dctorCalls, 1);
+    EXPECT_EQ(mProvider.stop_calls, 1);
+    EXPECT_EQ(mProvider.dctor_calls, 1);
 }
 
 TEST_F(GasCameraClientTest, StartFailureCases) {
@@ -378,7 +228,7 @@ TEST_F(GasCameraClientTest, StartFailureCases) {
     mClient.reset();
 
     CreateClient({{640, 480}});
-    mProvider.failNextStart = true;
+    mProvider.fail_next_start = true;
     r = DecodeReply(mSocket.SendQuery("start"));
     ASSERT_TRUE(r.valid);
     EXPECT_FALSE(r.ok);
@@ -504,7 +354,7 @@ TEST_F(GasCameraClientTest, FrameParameterValidation) {
              "Invalid 'expcomp' parameter: '1.0abc'");
 
     // None of the invalid queries should have invoked provider capture().
-    EXPECT_EQ(mProvider.captureCalls, 0);
+    EXPECT_EQ(mProvider.capture_calls, 0);
 }
 
 TEST_F(GasCameraClientTest, FrameRgb32AndPackedYuv420For176x144) {
@@ -523,14 +373,14 @@ TEST_F(GasCameraClientTest, FrameRgb32AndPackedYuv420For176x144) {
                                               GasCameraClient::kV4l2PixFmtYuv420, kYuvOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok) << r.payload;
-    EXPECT_FALSE(r.hasPayload);
+    EXPECT_FALSE(r.has_payload);
     EXPECT_EQ(mGralloc->lastTransferSize, kYuv176Size);
     // First frame differs from the 640x480 bootstrap, so it replaces the unused bootstrap config
     // to render natively at 176x144 (avoiding 48x oversampling from 1280x960).
-    EXPECT_EQ(mProvider.startCalls, 2);
-    ASSERT_EQ(mProvider.activeStreams.size(), 1U);
-    EXPECT_EQ(mProvider.activeStreams[0].size.width, 176U);
-    EXPECT_EQ(mProvider.activeStreams[0].size.height, 144U);
+    EXPECT_EQ(mProvider.start_calls, 2);
+    ASSERT_EQ(mProvider.active_streams.size(), 1U);
+    EXPECT_EQ(mProvider.active_streams[0].size.width, 176U);
+    EXPECT_EQ(mProvider.active_streams[0].size.height, 144U);
 
     // Switching to 640x480 RGB32 appends to the active cache (one restart).
     constexpr size_t kRgb640Size = 640U * 480U * 4U;
@@ -543,12 +393,12 @@ TEST_F(GasCameraClientTest, FrameRgb32AndPackedYuv420For176x144) {
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
     EXPECT_EQ(mGralloc->lastTransferSize, kRgb640Size);
-    EXPECT_EQ(mProvider.startCalls, 3);
-    EXPECT_EQ(mProvider.activeStreams.size(), 2U);
-    EXPECT_FLOAT_EQ(mProvider.lastOpts.whiteBalance.red, 1.25f);
-    EXPECT_FLOAT_EQ(mProvider.lastOpts.whiteBalance.green, 0.75f);
-    EXPECT_FLOAT_EQ(mProvider.lastOpts.whiteBalance.blue, 2.5f);
-    EXPECT_FLOAT_EQ(mProvider.lastOpts.expComp, 0.5f);
+    EXPECT_EQ(mProvider.start_calls, 3);
+    EXPECT_EQ(mProvider.active_streams.size(), 2U);
+    EXPECT_FLOAT_EQ(mProvider.last_opts.whiteBalance.red, 1.25f);
+    EXPECT_FLOAT_EQ(mProvider.last_opts.whiteBalance.green, 0.75f);
+    EXPECT_FLOAT_EQ(mProvider.last_opts.whiteBalance.blue, 2.5f);
+    EXPECT_FLOAT_EQ(mProvider.last_opts.expComp, 0.5f);
     EXPECT_EQ(mGralloc->mappings[kRgbOff].data[0], 17U);
 
     // Alternating between cached streams must NOT restart the provider.
@@ -560,13 +410,13 @@ TEST_F(GasCameraClientTest, FrameRgb32AndPackedYuv420For176x144) {
                                                       GasCameraClient::kV4l2PixFmtRgb32, kRgbOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.startCalls, 3);
+    EXPECT_EQ(mProvider.start_calls, 3);
 }
 
 TEST_F(GasCameraClientTest, BootstrapPreviewResolutionHasZeroRestarts) {
     CreateClient();
     ASSERT_TRUE(DecodeReply(mSocket.SendQuery("start")).ok);
-    EXPECT_EQ(mProvider.startCalls, 1);
+    EXPECT_EQ(mProvider.start_calls, 1);
 
     constexpr uint64_t kOff = 0x400000ULL;
     mGralloc->Map(kOff, 640U * 480U * 4U);
@@ -583,8 +433,8 @@ TEST_F(GasCameraClientTest, BootstrapPreviewResolutionHasZeroRestarts) {
         ASSERT_TRUE(r.valid);
         ASSERT_TRUE(r.ok) << "pix=" << pix << " payload=" << r.payload;
     }
-    EXPECT_EQ(mProvider.startCalls, 1);
-    EXPECT_EQ(mProvider.activeStreams.size(), 3U);
+    EXPECT_EQ(mProvider.start_calls, 1);
+    EXPECT_EQ(mProvider.active_streams.size(), 3U);
 }
 
 TEST_F(GasCameraClientTest, FrameYvu420Aligned16ConversionAndPaddingZeroed) {
@@ -609,7 +459,7 @@ TEST_F(GasCameraClientTest, FrameYvu420Aligned16ConversionAndPaddingZeroed) {
         i420[kW * kH + i] = static_cast<uint8_t>(0xA0U + i);            // U
         i420[kW * kH + uvCount + i] = static_cast<uint8_t>(0xE0U + i);  // V
     }
-    mProvider.customPayload = i420;
+    mProvider.custom_payload = i420;
 
     // Pre-fill destination with 0xFF so we verify padding bytes are actively zeroed.
     constexpr uint64_t kOff = 0x8000ULL;
@@ -668,7 +518,7 @@ TEST_F(GasCameraClientTest, FrameNv12DirectAndNv21InterleavedConversion) {
         i420[kYSize + i] = static_cast<uint8_t>(0x40U + i);            // U
         i420[kYSize + kChroma + i] = static_cast<uint8_t>(0x90U + i);  // V
     }
-    mProvider.customPayload = i420;
+    mProvider.custom_payload = i420;
 
     constexpr uint64_t kNv21Off = 0x1000ULL;
     mGralloc->Map(kNv21Off, kTotal);
@@ -700,7 +550,7 @@ TEST_F(GasCameraClientTest, FrameNv12DirectAndNv21InterleavedConversion) {
 TEST_F(GasCameraClientTest, DynamicUnlistedResolutionsCachedAndBounded) {
     CreateClient({{64, 48}});
     ASSERT_TRUE(DecodeReply(mSocket.SendQuery("start")).ok);
-    EXPECT_EQ(mProvider.startCalls, 1);
+    EXPECT_EQ(mProvider.start_calls, 1);
 
     constexpr uint64_t kOff = 0x10000ULL;
     mGralloc->Map(kOff, 1024U * 1024U * 4U);
@@ -710,14 +560,14 @@ TEST_F(GasCameraClientTest, DynamicUnlistedResolutionsCachedAndBounded) {
             "frame dim=17x13 pix=%u offset=%u", GasCameraClient::kV4l2PixFmtRgb32, kOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.startCalls, 2);
+    EXPECT_EQ(mProvider.start_calls, 2);
 
     // Repeating the same unlisted size does NOT restart.
     r = DecodeReply(mSocket.SendQuery(absl::StrFormat("frame dim=17x13 pix=%u offset=%u",
                                                       GasCameraClient::kV4l2PixFmtRgb32, kOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.startCalls, 2);
+    EXPECT_EQ(mProvider.start_calls, 2);
 
     // Sweep > 130 unique unlisted dimensions to exercise bounded cache eviction.
     bool sawEviction = false;
@@ -727,22 +577,22 @@ TEST_F(GasCameraClientTest, DynamicUnlistedResolutionsCachedAndBounded) {
                 "frame dim=%ux12 pix=%u offset=%u", w, GasCameraClient::kV4l2PixFmtRgb32, kOff)));
         ASSERT_TRUE(r.valid);
         ASSERT_TRUE(r.ok) << "w=" << w << " payload=" << r.payload;
-        EXPECT_LE(mProvider.activeStreams.size(), 128U);
-        if (mProvider.activeStreams.size() < maxSeen) {
+        EXPECT_LE(mProvider.active_streams.size(), 128U);
+        if (mProvider.active_streams.size() < maxSeen) {
             sawEviction = true;
         }
-        maxSeen = std::max(maxSeen, mProvider.activeStreams.size());
+        maxSeen = std::max(maxSeen, mProvider.active_streams.size());
     }
     EXPECT_TRUE(sawEviction);
     EXPECT_EQ(maxSeen, 128U);
 
     // Repeating the most recently requested size after eviction requires no restart.
-    const int startsBefore = mProvider.startCalls;
+    const int startsBefore = mProvider.start_calls;
     r = DecodeReply(mSocket.SendQuery(absl::StrFormat("frame dim=159x12 pix=%u offset=%u",
                                                       GasCameraClient::kV4l2PixFmtRgb32, kOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_TRUE(r.ok);
-    EXPECT_EQ(mProvider.startCalls, startsBefore);
+    EXPECT_EQ(mProvider.start_calls, startsBefore);
 }
 
 TEST_F(GasCameraClientTest, ConcurrentUnmapDuringTransferAndProviderErrors) {
@@ -762,22 +612,22 @@ TEST_F(GasCameraClientTest, ConcurrentUnmapDuringTransferAndProviderErrors) {
     mGralloc->forceTransferError = false;
 
     // Case 2: Provider capture fails directly.
-    mProvider.failNextCapture = true;
+    mProvider.fail_next_capture = true;
     r = DecodeReply(mSocket.SendQuery(absl::StrFormat("frame dim=64x48 pix=%u offset=%u",
                                                       GasCameraClient::kV4l2PixFmtRgb32, kOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_FALSE(r.ok);
     EXPECT_EQ(r.payload, "Unable to obtain video frame from the camera");
-    mProvider.failNextCapture = false;
+    mProvider.fail_next_capture = false;
 
     // Case 3: Provider returns a short buffer.
-    mProvider.shortBufferBytes = 16;
+    mProvider.short_buffer_bytes = 16;
     r = DecodeReply(mSocket.SendQuery(absl::StrFormat("frame dim=64x48 pix=%u offset=%u",
                                                       GasCameraClient::kV4l2PixFmtRgb32, kOff)));
     ASSERT_TRUE(r.valid);
     EXPECT_FALSE(r.ok);
     EXPECT_EQ(r.payload, "Unable to obtain video frame from the camera");
-    mProvider.shortBufferBytes = 0;
+    mProvider.short_buffer_bytes = 0;
 
     // Case 4: Stop then restart recovers cleanly.
     ASSERT_TRUE(DecodeReply(mSocket.SendQuery("stop")).ok);

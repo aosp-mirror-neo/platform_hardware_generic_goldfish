@@ -17,13 +17,65 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "goldfish/devices/cable/cable.h"
+#include "goldfish/parsing/from_chars.h"
 
 namespace goldfish::devices::camera {
+
+/**
+ * @brief Decoded wire reply from `CameraProtocolBase::sendResponse`.
+ */
+struct DecodedReply {
+    bool valid = false;  ///< True when framing, length prefix, status, and delimiter are valid.
+    bool ok = false;     ///< True for `"ok"`, false for `"ko"`.
+    bool has_payload = false;  ///< True when `':'` delimiter was followed by payload bytes.
+    std::string payload;  ///< Payload bytes following `':'` (empty when `has_payload` is false).
+};
+
+/**
+ * @brief Decodes a framed `<8-hex-len><ok|ko><'\0'|':'>[payload]` protocol reply.
+ * @param raw Raw bytes captured from `TestSocket::SendQuery`.
+ * @return Decoded reply (`valid == false` on malformed framing).
+ */
+inline DecodedReply DecodeReply(const std::string_view raw) {
+    using namespace std::literals;
+
+    DecodedReply reply;
+    if (raw.size() < 11U) {
+        return reply;
+    }
+    const std::optional<size_t> maybe_len = parsing::FromChars<size_t>(raw.substr(0, 8), 16);
+    if (!maybe_len || *maybe_len < 3U || raw.size() != 8U + *maybe_len) {
+        return reply;
+    }
+    const std::string_view status = raw.substr(8, 2);
+    if (status == "ok"sv) {
+        reply.ok = true;
+    } else if (status == "ko"sv) {
+        reply.ok = false;
+    } else {
+        return reply;
+    }
+    const char sep = raw[10];
+    if (sep == '\0') {
+        if (*maybe_len != 3U) {
+            return reply;
+        }
+        reply.has_payload = false;
+    } else if (sep == ':') {
+        reply.has_payload = true;
+        reply.payload = std::string(raw.substr(11));
+    } else {
+        return reply;
+    }
+    reply.valid = true;
+    return reply;
+}
 
 struct TestSocket : public cable::ISocket {
     void SendAsync(const void* str, size_t size) override {
