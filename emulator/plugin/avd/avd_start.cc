@@ -282,6 +282,10 @@ void avd_info_set_vaapi_device(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).vaapi_device = value ? value : "";
 }
 
+void avd_info_set_device_skin_overlay(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).device_skin_overlay = value ? value : "";
+}
+
 void avd_info_set_snapshot_version(Object* obj, Visitor* v, const char* name, void* opaque,
                                    Error** errp) {
     int32_t value;
@@ -493,6 +497,8 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add_str(oc, "host_timezone", nullptr, avd_info_set_host_timezone);
     object_class_property_add_bool(oc, "hw_video_decode", nullptr, avd_info_set_hw_video_decode);
     object_class_property_add_str(oc, "vaapi_device", nullptr, avd_info_set_vaapi_device);
+    object_class_property_add_str(oc, "device_skin_overlay", nullptr,
+                                  avd_info_set_device_skin_overlay);
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = avd_info_realize;

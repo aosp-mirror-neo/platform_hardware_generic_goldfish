@@ -23,6 +23,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -367,6 +368,7 @@ void AvdExtendedUniverse::RegisterBootCompletedSubscription() {
             [this](const avd_universe::grpc::GrpcNotification& notification) {
                 if (notification.has_booted()) {
                     StartGuestMultiDisplayService();
+                    EnableDeviceSkinOverlay();
                     PublishFoldableDisplayFeatures();
                 }
             });
@@ -791,6 +793,44 @@ void AvdExtendedUniverse::StartGuestMultiDisplayService() {
                          << s;
         }
     });
+}
+
+void AvdExtendedUniverse::EnableDeviceSkinOverlay() {
+    const std::string& overlay = Props().device_skin_overlay;
+    if (overlay.empty()) {
+        return;
+    }
+    const bool valid = std::all_of(overlay.begin(), overlay.end(), [](unsigned char c) {
+        return absl::ascii_isalnum(c) || c == '_';
+    });
+    if (!valid) {
+        LOG(WARNING) << "Ignoring invalid device_skin_overlay '" << overlay
+                     << "': expected only ASCII letters, digits, and underscores.";
+        return;
+    }
+    // Mirrors classic QEMU's miscPipeSetAndroidOverlay(): discover installed
+    // `com.*.<overlay>` RRO packages in the guest and enable each exclusively
+    // for both the current user and user 0.
+    const std::string cmd = absl::StrCat(
+            "cmd overlay list | while read -r line; do "
+            "pkg=${line##* }; "
+            "case \"$pkg\" in com.*.",
+            overlay,
+            ") cmd overlay enable-exclusive --user current --category \"$pkg\"; "
+            "cmd overlay enable-exclusive --user 0 --category \"$pkg\";; "
+            "esac; done");
+    adb_shell_->Run({cmd}, adb::AdbShellRunner::kBootRetry, "device_skin_overlay",
+                    [overlay](const absl::Status& s) {
+                        if (s.ok()) {
+                            LOG(INFO) << "Requested device skin overlay '" << overlay
+                                      << "' via ADB.";
+                        } else if (!absl::IsCancelled(s)) {
+                            LOG(WARNING) << "Failed to enable device skin overlay '" << overlay
+                                         << "' via ADB; device cutouts and display features from "
+                                            "RRO overlays may be unavailable in the guest: "
+                                         << s;
+                        }
+                    });
 }
 
 void AvdExtendedUniverse::PublishFoldableDisplayFeatures() {
