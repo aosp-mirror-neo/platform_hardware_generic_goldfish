@@ -23,8 +23,22 @@
 
 namespace goldfish::devices::camera {
 
-// Creates a camera protocol plug (`CameraDevice`, `GasCameraClient`, or a
-// `ko`-replying error plug) based on the active gralloc backend and AVD API level.
+/**
+ * @brief Creates a camera protocol plug based on the active gralloc backend and AVD API level.
+ *
+ * Selects `CameraDevice` when `GrallocType::kVirtioGpu` is active, `SerialCameraClient` for
+ * pre-GAS guests (`0 < avdApi < 30`), `GasCameraClient` when `GrallocType::kGoldfishAddressSpace`
+ * is active for `avdApi == 0 || avdApi >= 30`, or a `ko`-replying error plug on invalid
+ * parameters or unavailable backends.
+ *
+ * @param socket Transport socket for sending framed replies.
+ * @param params Handshake arguments (expects `name=<index>`).
+ * @param registry Registered camera image providers.
+ * @param avdApi Guest Android API level (`0` if unknown).
+ * @param grallocProvider Callback returning the active host gralloc wrapper (may be empty or
+ *     return null for serial-protocol guests).
+ * @return Non-null camera protocol plug.
+ */
 cable::PlugPtr CreateCameraDevicePlug(cable::SocketPtr socket, std::string_view params,
                                       const CameraImageProviderRegistry& registry, int avdApi,
                                       const GrallocProvider& grallocProvider);

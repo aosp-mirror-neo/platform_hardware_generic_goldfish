@@ -677,17 +677,100 @@ TEST(CreateCameraDevicePlugTest, DispatchesByGrallocTypeAndApiLevelAndAvoidsEofS
         sock.plug->OnUnplug();
     }
 
-    // 2. GAS gralloc on API 29 returns a `ko`-replying error plug instead of EOF.
+    // 2. API < 30 selects SerialCameraClient (connect + start dim=WxH pix=NV21 + inline frame).
     {
         TestSocket sock;
         auto gasGralloc = std::make_shared<FakeGasGralloc>();
         gasGralloc->type = GrallocType::kGoldfishAddressSpace;
-        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", registry, /*avdApi=*/29,
+        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", registry, /*avdApi=*/28,
                                            [gasGralloc]() { return gasGralloc; });
-        const auto r = DecodeReply(sock.SendQuery("connect"));
+        const auto connectReply = DecodeReply(sock.SendQuery("connect"));
+        ASSERT_TRUE(connectReply.valid);
+        EXPECT_TRUE(connectReply.ok);
+        const auto startReply = DecodeReply(sock.SendQuery(
+                absl::StrFormat("start dim=64x48 pix=%u", GasCameraClient::kV4l2PixFmtNv21)));
+        ASSERT_TRUE(startReply.valid);
+        EXPECT_TRUE(startReply.ok) << startReply.payload;
+        constexpr size_t kNv21Bytes = 64U * 48U * 3U / 2U;
+        const auto frameReply = DecodeReply(
+                sock.SendQuery(absl::StrFormat("frame video=%zu preview=0 time=1", kNv21Bytes)));
+        ASSERT_TRUE(frameReply.valid);
+        EXPECT_TRUE(frameReply.ok) << frameReply.payload;
+        EXPECT_EQ(frameReply.payload.size(), kNv21Bytes);
+        sock.plug->OnUnplug();
+    }
+
+    // 2b. API < 30 with GrallocType::kNone, nullptr, or empty provider still selects
+    // SerialCameraClient (no gralloc needed).
+    for (const GrallocProvider& grallocProvider : {
+             GrallocProvider([]() {
+                 auto stub = std::make_shared<FakeGasGralloc>();
+                 stub->type = GrallocType::kNone;
+                 return stub;
+             }),
+             GrallocProvider([]() -> GrallocDetailsPtr { return nullptr; }),
+             GrallocProvider{},
+         }) {
+        TestSocket sock;
+        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", registry, /*avdApi=*/29,
+                                           grallocProvider);
+        const auto connectReply = DecodeReply(sock.SendQuery("connect"));
+        ASSERT_TRUE(connectReply.valid);
+        EXPECT_TRUE(connectReply.ok);
+        const auto startReply = DecodeReply(sock.SendQuery(
+                absl::StrFormat("start dim=64x48 pix=%u", GasCameraClient::kV4l2PixFmtRgb32)));
+        ASSERT_TRUE(startReply.valid);
+        EXPECT_TRUE(startReply.ok) << startReply.payload;
+        sock.plug->OnUnplug();
+    }
+
+    // 2c. Exact API 30 boundary and unknown API 0 with GAS gralloc select GasCameraClient
+    // (parameterless `start` succeeds, whereas SerialCameraClient requires `dim=` and `pix=`).
+    for (const int apiLevel : {0, 30}) {
+        TestSocket sock;
+        auto gasGralloc = std::make_shared<FakeGasGralloc>();
+        gasGralloc->type = GrallocType::kGoldfishAddressSpace;
+        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", registry, apiLevel,
+                                           [gasGralloc]() { return gasGralloc; });
+        const auto startReply = DecodeReply(sock.SendQuery("start"));
+        ASSERT_TRUE(startReply.valid) << "apiLevel=" << apiLevel;
+        EXPECT_TRUE(startReply.ok) << "apiLevel=" << apiLevel << " payload=" << startReply.payload;
+        sock.plug->OnUnplug();
+    }
+
+    // 2d. VirtioGpu gralloc takes precedence over SerialCameraClient even on API < 30.
+    {
+        TestSocket sock;
+        auto minigbmGralloc = std::make_shared<FakeGasGralloc>();
+        minigbmGralloc->type = GrallocType::kVirtioGpu;
+        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", registry, /*avdApi=*/28,
+                                           [minigbmGralloc]() { return minigbmGralloc; });
+        const auto r = DecodeReply(sock.SendQuery("configure streams=0:64x48@1"));
         ASSERT_TRUE(r.valid);
-        EXPECT_FALSE(r.ok);
-        EXPECT_EQ(r.payload, "Unsupported camera protocol");
+        EXPECT_TRUE(r.ok);
+        sock.plug->OnUnplug();
+    }
+
+    // 2e. SerialCameraClient does not require pre-advertised supportedFrameSizes (unlike GAS).
+    {
+        CameraImageProviderRegistry emptySizesRegistry;
+        CameraImageProviderInfo emptyInfo = {
+            .vtbl = &kSafeInfoVtbl,
+            .supportedFrameSizes = nullptr,
+            .createArg = &provider,
+            .supportedFrameSizesNum = 0,
+            .isBackFacing = 1,
+            .needFreeSupportedSizes = 0,
+        };
+        emptySizesRegistry.add(emptyInfo);
+
+        TestSocket sock;
+        sock.plug = CreateCameraDevicePlug(SocketPtr(&sock), "name=0", emptySizesRegistry,
+                                           /*avdApi=*/28, GrallocProvider{});
+        const auto startReply = DecodeReply(sock.SendQuery(
+                absl::StrFormat("start dim=64x48 pix=%u", GasCameraClient::kV4l2PixFmtRgb32)));
+        ASSERT_TRUE(startReply.valid);
+        EXPECT_TRUE(startReply.ok) << startReply.payload;
         sock.plug->OnUnplug();
     }
 
