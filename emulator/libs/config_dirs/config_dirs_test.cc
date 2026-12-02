@@ -20,6 +20,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 
@@ -70,10 +72,76 @@ TEST(ConfigDirs, getUserDirectoryWithAndroidEmulatorHome) {
     EXPECT_THAT(ConfigDirs::GetSharedUserDirectory(), testing::Eq(fs::path("myhome") / ".android"));
 }
 
-TEST(ConfigDirs, getSharedUserDirectoryReturnsEmptyWithoutHome) {
+TEST(ConfigDirs, getSharedUserDirectoryReturnsEmptyAndFallbackLogsWarningWithoutHome) {
     TestSystem sys("bin", "");
+    const fs::path ascii_fallback = sys.GetTempRoot()->Path() / "fallback_tmp";
+    sys.EnvSet("ANDROID_TMP", ascii_fallback.string());
     EXPECT_TRUE(ConfigDirs::GetSharedUserDirectory().empty());
-    EXPECT_FALSE(ConfigDirs::GetUserDirectory().empty());
+
+    {
+        absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(mock_log,
+                    Log(absl::LogSeverity::kWarning, testing::_,
+                        testing::AllOf(testing::HasSubstr("falling back to temporary directory"),
+                                       testing::HasSubstr(ascii_fallback.string()))))
+                .Times(2);
+        mock_log.StartCapturingLogs();
+
+        EXPECT_EQ(ConfigDirs::GetUserDirectory(), ascii_fallback);
+        EXPECT_EQ(ConfigDirs::GetAvdRootDirectory(), ascii_fallback / "avd");
+
+        mock_log.StopCapturingLogs();
+    }
+
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    const fs::path fallback_dir = sys.GetTempRoot()->Path() / "fallback_测试_🚀_é";
+    sys.EnvSet("ANDROID_TMP", fallback_dir.string());
+
+    absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(mock_log,
+                Log(absl::LogSeverity::kWarning, testing::_,
+                    testing::AllOf(testing::HasSubstr("falling back to temporary directory"),
+                                   testing::HasSubstr(fallback_dir.string()))))
+            .Times(2);
+    mock_log.StartCapturingLogs();
+
+    EXPECT_EQ(ConfigDirs::GetUserDirectory(), fallback_dir);
+    EXPECT_EQ(ConfigDirs::GetAvdRootDirectory(), fallback_dir / "avd");
+
+    mock_log.StopCapturingLogs();
+}
+
+TEST(ConfigDirs, getNetsimDiscoveryDirectoryMatchesNetsimd) {
+    TestSystem sys("bin", "myhome");
+    // 1. TMPDIR overrides OS discovery root without appending an OS subdir.
+    sys.EnvSet("TMPDIR", "/custom/tmpdir");
+    sys.EnvSet("ANDROID_EMULATOR_DISCOVERY_DIR", "/ignored/discovery_dir");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(), fs::path("/custom/tmpdir"));
+
+    // 2. When TMPDIR is unset, matches netsimd (src/common/src/util/os_utils.rs)
+    // and ignores ANDROID_EMULATOR_DISCOVERY_DIR.
+    sys.EnvSet("TMPDIR", "");
+#if defined(_WIN32)
+    sys.EnvSet("LOCALAPPDATA", "C:/Users/Test/AppData/Local");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(),
+              fs::path("C:/Users/Test/AppData/Local") / "Temp");
+    sys.EnvSet("LOCALAPPDATA", "");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(), fs::path("/tmp") / "Temp");
+#elif defined(__APPLE__)
+    sys.EnvSet("HOME", "/Users/tester");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(),
+              fs::path("/Users/tester/Library/Caches/TemporaryItems"));
+    sys.EnvSet("HOME", "");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(),
+              fs::path("/tmp/Library/Caches/TemporaryItems"));
+#elif defined(__linux__)
+    sys.EnvSet("XDG_RUNTIME_DIR", "/run/user/1000");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(), fs::path("/run/user/1000"));
+    sys.EnvSet("XDG_RUNTIME_DIR", "");
+    EXPECT_EQ(ConfigDirs::GetNetsimDiscoveryDirectory(), fs::path("/tmp"));
+#endif
 }
 
 TEST(ConfigDirs, getTempDirectoryHonorsAndroidTmpThenTestTmpdirThenPlatformDefault) {

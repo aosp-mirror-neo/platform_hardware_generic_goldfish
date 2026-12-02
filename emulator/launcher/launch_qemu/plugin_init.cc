@@ -33,7 +33,6 @@ namespace {
 constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
     "AEMU_NO_LOG_SINK",
     android::crashreport::kEnableCrashReportingEnvVar,
-    android::crashreport::kCrashDatabaseEnvVar,
     "ANDROID_EMU_PERFETTO_TRACE",
     "ANDROID_TMP",
 };
@@ -73,6 +72,10 @@ absl::flat_hash_map<std::string, std::string> PluginInit::getQemuEnv(
         {"AEMU_LOG_DETAILED", o.verbose ? "true" : "false"},
         {std::string(android::crashreport::kCrashpadHandlerEnvVar),
          emulator.emulator_paths().crashpad_handler_binary.string()},
+        {std::string(android::crashreport::kCrashDatabaseEnvVar),
+         android::crashreport::CrashSystem::ResolveDatabaseDirectory(
+                 emulator.user_paths().tmp_directory)
+                 .string()},
         // ANDROID_EMULATOR_LIBRARY_DIR is used by QEMU's aemu_main.c to locate
         // the goldfish plugin library and by gfxstream to locate the GL and
         // Vulkan libraries.
@@ -90,6 +93,15 @@ absl::flat_hash_map<std::string, std::string> PluginInit::getQemuEnv(
     if (!emulator.metrics_config().session_id.empty()) {
         env[std::string(android::crashreport::kMetricsSessionIdEnvVar)] =
                 emulator.metrics_config().session_id;
+    }
+    if (!emulator.user_paths().tmp_directory.empty()) {
+        // Point standard temp env vars at the launcher's private temp directory
+        // so upstream QEMU, GLib, and third-party libraries do not write into
+        // shared OS temp directories.
+        const std::string tmp_dir = emulator.user_paths().tmp_directory.string();
+        env["TMPDIR"] = tmp_dir;
+        env["TEMP"] = tmp_dir;
+        env["TMP"] = tmp_dir;
     }
     for (std::string_view var : kPassthroughLoggingAndCrashVars) {
         if (std::string val = sys->EnvGet(var); !val.empty()) {

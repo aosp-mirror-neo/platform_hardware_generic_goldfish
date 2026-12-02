@@ -32,6 +32,7 @@ struct AvdProperties {
     std::string avd_api_str;
     android::goldfish::DeviceType avd_type{android::goldfish::DeviceType::kUnknown};
     std::filesystem::path avd_content_path;
+    std::filesystem::path tmp_dir;
     std::string build_sdk;
     std::string build_id;
     std::string build_flavor;

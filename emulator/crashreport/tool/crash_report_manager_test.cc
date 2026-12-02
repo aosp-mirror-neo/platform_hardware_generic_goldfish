@@ -43,18 +43,31 @@
 namespace android::crashreport {
 namespace {
 
+TEST(CrashReportManagerTest, InitializeFailsWithoutCreatingMissingDatabaseDirectory) {
+    android::base::TestSystem test_sys("");
+    android::base::TestTempDir temp_dir("crash_report_manager_missing_test");
+    const std::filesystem::path missing_db = temp_dir.Path() / "missing" / "crash.db";
+    test_sys.EnvSet(std::string(kCrashDatabaseEnvVar), missing_db.string());
+
+    CrashReportManager manager;
+    EXPECT_FALSE(manager.Initialize());
+    EXPECT_FALSE(std::filesystem::exists(missing_db));
+    EXPECT_FALSE(std::filesystem::exists(missing_db.parent_path()));
+}
+
 TEST(CrashReportManagerTest, UploadSettlesNeverAndUntaggedReportsAndListUsesDatabaseState) {
     android::base::TestSystem test_sys("");
     android::base::TestTempDir temp_dir("crash_report_manager_test");
+    ASSERT_TRUE(temp_dir.MakeSubDir("Télévision"));
     const std::filesystem::path db_path = temp_dir.Path() / "Télévision" / "crash.db";
     test_sys.EnvSet(std::string(kCrashDatabaseEnvVar), db_path.string());
-
-    CrashReportManager manager;
-    ASSERT_TRUE(manager.Initialize());
 
     auto db = crashpad::CrashReportDatabase::Initialize(::base::FilePath(db_path.native()));
     ASSERT_NE(db, nullptr);
     db->GetSettings()->SetUploadsEnabled(false);
+
+    CrashReportManager manager;
+    ASSERT_TRUE(manager.Initialize());
 
     const crashpad::UUID never_uuid = testing::AddReportBytesToDatabase(
             db.get(),

@@ -222,6 +222,7 @@ absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool ve
     paths.is_shared_user_directory =
             !shared_user_dir.empty() &&
             paths.user_directory.lexically_normal() == shared_user_dir.lexically_normal();
+
     ASSIGN_OR_RETURN(
             paths.avd_directory,
             CheckExists(android::goldfish::ConfigDirs::GetAvdRootDirectory(), "avd directory"));
@@ -241,6 +242,7 @@ absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool ve
             paths.discovery_directory,
             CheckExists(::goldfish::discovery::EmulatorAdvertisement::GetDiscoveryDirectory(),
                         "discovery directory"));
+    paths.netsim_discovery_directory = android::goldfish::ConfigDirs::GetNetsimDiscoveryDirectory();
 
     return paths;
 }

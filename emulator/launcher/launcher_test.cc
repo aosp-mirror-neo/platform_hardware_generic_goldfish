@@ -188,8 +188,10 @@ class LauncherTest : public testing::Test {
         user_paths.avd_directory = temp_dir / "avd";
         user_paths.sdk_directory = temp_dir / "sdk";
         user_paths.discovery_directory = temp_dir / "discovery";
+        user_paths.netsim_discovery_directory = temp_dir / "netsim_discovery";
         user_paths.tmp_directory = temp_dir / "tmp";
         fs::create_directories(user_paths.discovery_directory);
+        fs::create_directories(user_paths.netsim_discovery_directory);
         fs::create_directories(user_paths.tmp_directory);
 
         std::memset(&opts, 0, sizeof(opts));

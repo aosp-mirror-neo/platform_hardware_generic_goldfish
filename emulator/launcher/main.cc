@@ -56,6 +56,8 @@
 #include "goldfish/async/libuv_process_launcher.h"
 #include "goldfish/async/libuv_signal_handlers.h"
 #include "goldfish/async/libuv_socket_factory.h"
+#include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 #include "goldfish/fsimage/qcow2.h"
 #include "goldfish/metrics/configure_metrics_writer.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -458,14 +460,35 @@ MainResult RunMain(int argc, char** argv) {
     const auto crash_consent = metrics_writer_config.user_upload_consent
                                        ? android::crashreport::Consent::ALWAYS
                                        : android::crashreport::Consent::NEVER;
-    if (auto status = android::crashreport::CrashSystem::Get().Initialize({
-            .handler_path = emulator_paths->crashpad_handler_binary,
-            .process_type = android::crashreport::ProcessType::kLauncher,
-            .session_id = session_id.ToString(),
-            .upload_consent = crash_consent,
-        });
-        !status.ok()) {
-        LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
+    const fs::path crash_db_dir =
+            android::crashreport::CrashSystem::ResolveDatabaseDirectory(user_paths->tmp_directory);
+    bool crash_db_ready = true;
+    if (android::base::System::Get()->GetEnableCrashReporting()) {
+        if (const absl::Status dir_status = android::base::file::EnsurePrivateDir(crash_db_dir);
+            !dir_status.ok()) {
+            crash_db_ready = false;
+            android::base::System::Get()->EnvSet(
+                    std::string(android::crashreport::kEnableCrashReportingEnvVar), "0");
+            LOG(WARNING) << "Failed to prepare crash report database directory '"
+                         << crash_db_dir.string() << "': " << dir_status.message()
+                         << ". Disabling crash reporting; set "
+                         << android::crashreport::kCrashDatabaseEnvVar
+                         << " to a writable private directory.";
+        }
+    }
+    if (crash_db_ready) {
+        if (auto status = android::crashreport::CrashSystem::Get().Initialize({
+                .handler_path = emulator_paths->crashpad_handler_binary,
+                .database_directory = crash_db_dir,
+                .process_type = android::crashreport::ProcessType::kLauncher,
+                .session_id = session_id.ToString(),
+                .upload_consent = crash_consent,
+            });
+            !status.ok()) {
+            LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
+        }
+    } else {
+        android::crashreport::CrashSystem::Get().SetUploadConsent(crash_consent);
     }
 
     android::crashreport::SessionCrashAnnotations crash_annotations;

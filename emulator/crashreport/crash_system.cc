@@ -57,6 +57,7 @@
 #include "android/crashreport/crash_uploader.h"
 #include "android/process/process.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 #include "goldfish/tools/aemu_version.h"
 
 #ifdef _WIN32
@@ -176,7 +177,7 @@ class CrashSystemImpl : public CrashSystem {
   public:
     CrashSystemImpl() : client_(std::make_unique<crashpad::CrashpadClient>()) {}
 
-    bool Active() const override { return initialized_; }
+    bool Active() const override { return database_ != nullptr; }
 
     void SetUploadConsent(Consent consent) override {
         const std::string_view consent_str = ConsentToString(consent);
@@ -185,10 +186,9 @@ class CrashSystemImpl : public CrashSystem {
     }
 
     absl::Status Initialize(const Config& config) override {
-        if (initialized_) {
+        if (database_) {
             return absl::FailedPreconditionError("Crash reporting is already initialized.");
         }
-        configured_database_directory_ = config.database_directory;
         // Record upload_consent as an updatable module annotation and child env
         // var immediately so both this process's dumps and spawned child
         // processes carry the consent tag from startup.
@@ -206,9 +206,7 @@ class CrashSystemImpl : public CrashSystem {
                     "Crash handler not found. Pass CrashSystem::Config::handler_path or set ",
                     kCrashpadHandlerEnvVar, " to the crashpad_handler executable."));
         }
-        const fs::path raw_database_dir =
-                config.database_directory.empty() ? DatabaseDirectory() : config.database_directory;
-        auto database_path = EnsureDatabaseDirectory(raw_database_dir);
+        auto database_path = CheckDatabaseDirectory(config.database_directory);
         if (!database_path.ok()) {
             return database_path.status();
         }
@@ -249,15 +247,6 @@ class CrashSystemImpl : public CrashSystem {
                                                   annotations, std::move(args), true, false);
 
         VLOG(1) << "Status of handler: " << (active ? "active" : "inactive");
-        database_ =
-                std::shared_ptr<CrashReportDatabase>(CrashReportDatabase::Initialize(file_path));
-        initialized_ = active && database_;
-
-        if (database_ && database_->GetSettings()) {
-            database_->GetSettings()->SetUploadsEnabled(false);
-        }
-
-        VLOG(1) << "Using database: " << database_path_.string();
         // StartHandler() and CrashReportDatabase::Initialize() do not say why they failed.
         if (!active) {
             return absl::UnknownError(absl::StrCat(
@@ -266,11 +255,19 @@ class CrashSystemImpl : public CrashSystem {
                     "'. Verify that the executable exists, has execute permissions, and its "
                     "dependencies can be resolved."));
         }
+
+        database_ =
+                std::shared_ptr<CrashReportDatabase>(CrashReportDatabase::Initialize(file_path));
         if (!database_) {
             return absl::UnknownError(absl::StrCat(
                     "Cannot open crash report database '", database_path_.string(),
                     "'. Check directory permissions and remove any stale database lock files."));
         }
+        if (database_->GetSettings()) {
+            database_->GetSettings()->SetUploadsEnabled(false);
+        }
+
+        VLOG(1) << "Using database: " << database_path_.string();
         return absl::OkStatus();
     }
 
@@ -281,24 +278,8 @@ class CrashSystemImpl : public CrashSystem {
     // process, and falls back to keeping the most recent crash if there is a tie.
     // Reports without a valid session ID annotation are ignored.
     absl::flat_hash_map<std::string, CrashReportInfo> GetReportsBySession() override {
-        CrashReportDatabase* db = database_.get();
-        std::unique_ptr<CrashReportDatabase> transient_db;
-        if (db == nullptr) {
-            const fs::path target_dir = !database_path_.empty()
-                                                ? database_path_
-                                                : (!configured_database_directory_.empty()
-                                                           ? configured_database_directory_
-                                                           : DatabaseDirectory());
-            auto db_dir = android::base::file::make_absolute(target_dir);
-            if (!db_dir.ok() || !android::base::file::is_dir(*db_dir)) {
-                return {};
-            }
-            transient_db = CrashReportDatabase::InitializeWithoutCreating(
-                    ::base::FilePath(db_dir->native()));
-            db = transient_db.get();
-            if (db == nullptr) {
-                return {};
-            }
+        if (!database_) {
+            return {};
         }
 
         // Rank reports to prioritize crashes from the "qemu" process.
@@ -309,7 +290,7 @@ class CrashSystemImpl : public CrashSystem {
         };
 
         absl::flat_hash_map<std::string, CrashReportInfo> by_session;
-        for (const auto& report : GetAllReports(*db)) {
+        for (const auto& report : GetAllReports(*database_)) {
             const fs::path minidump_path(report.file_path.value());
             auto params = ReadMinidumpAnnotations(minidump_path);
             if (!params.ok()) {
@@ -342,15 +323,14 @@ class CrashSystemImpl : public CrashSystem {
 
     void UploadEntries(Consent consent,
                        const absl::flat_hash_set<std::string>& retain_session_ids) override {
-        if (!database_ || !initialized_) {
+        if (!database_) {
             LOG(INFO) << "Crash database unavailable, or not initialized, we will not report any "
                          "crashes.";
             return;
         }
 
-        LOG(INFO) << "Storing crashdata in: " << database_path_.string() << ", detection is "
-                  << (initialized_ ? "enabled" : "disabled")
-                  << " for process: " << base::Process::Me()->pid();
+        LOG(INFO) << "Storing crashdata in: " << database_path_.string()
+                  << ", detection is enabled for process: " << base::Process::Me()->pid();
         if (consent == Consent::ALWAYS) {
             LOG(INFO) << "Crash reports will be uploaded to: " << kCrashUrl;
         }
@@ -522,17 +502,20 @@ class CrashSystemImpl : public CrashSystem {
 
     std::unique_ptr<crashpad::CrashpadClient> client_;
     std::shared_ptr<CrashReportDatabase> database_;
-    fs::path configured_database_directory_;
     fs::path database_path_;
-    bool initialized_{false};
 };
 
 constexpr std::string_view kCrashpadDatabase = "emu-dev-crash-" VERSION ".db";
-// Owner-only, because minidumps contain process memory.
-constexpr unsigned kDatabaseDirectoryMode = 0700;
 
-CrashSystem::Config CrashSystem::Config::FromEnv(ProcessType process_type) {
+absl::StatusOr<CrashSystem::Config> CrashSystem::Config::FromEnv(ProcessType process_type) {
     auto* sys = System::Get();
+    const std::string database_directory = sys->EnvGet(kCrashDatabaseEnvVar);
+    if (database_directory.empty() && sys->GetEnableCrashReporting()) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                kCrashDatabaseEnvVar,
+                " is not set; cannot initialize child crash reporting. Set ",
+                kCrashDatabaseEnvVar, " to an existing crash report database directory."));
+    }
     std::optional<Consent> upload_consent;
     if (const std::string raw_consent = sys->EnvGet(kUploadConsentEnvVar); !raw_consent.empty()) {
         upload_consent = ParseConsent(raw_consent);
@@ -544,47 +527,60 @@ CrashSystem::Config CrashSystem::Config::FromEnv(ProcessType process_type) {
     }
     return Config{
         .handler_path = sys->EnvGet(kCrashpadHandlerEnvVar),
-        .database_directory = DatabaseDirectory(),
+        .database_directory = database_directory,
         .process_type = process_type,
         .session_id = sys->EnvGet(kMetricsSessionIdEnvVar),
         .upload_consent = upload_consent,
     };
 }
 
-fs::path CrashSystem::DatabaseDirectory() {
-    if (auto database_directory = System::Get()->EnvGet(kCrashDatabaseEnvVar);
+fs::path CrashSystem::ResolveDatabaseDirectory(const fs::path& temp_directory) {
+    if (std::string database_directory = System::Get()->EnvGet(kCrashDatabaseEnvVar);
         !database_directory.empty()) {
-        return database_directory;
+        return fs::path(std::move(database_directory));
     }
-    return System::Get()->GetTempDir() / kCrashpadDatabase;
+    if (temp_directory.empty()) {
+        return {};
+    }
+    return temp_directory / kCrashpadDatabase;
 }
 
-absl::StatusOr<fs::path> CrashSystem::EnsureDatabaseDirectory(const fs::path& database_path) {
+absl::StatusOr<fs::path> CrashSystem::CheckDatabaseDirectory(const fs::path& database_path) {
     namespace file = android::base::file;
-    // mkdir_recursive() does not create the first component of a relative path.
-    auto absolute_path = file::make_absolute(database_path);
+    if (database_path.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+                "Crash report database directory is empty. Pass "
+                "CrashSystem::Config::database_directory or set ",
+                kCrashDatabaseEnvVar, "."));
+    }
+    const fs::path clean_input = file::StripTrailingSeparators(database_path);
+    auto absolute_path = file::make_absolute(clean_input);
     if (!absolute_path.ok()) {
         return absl::Status(
                 absolute_path.status().code(),
                 absl::StrCat("Cannot resolve crash report database path '", database_path.string(),
                              "': ", absolute_path.status().message()));
     }
-    const absl::Status created = file::mkdir_recursive(*absolute_path, kDatabaseDirectoryMode);
-    // Checked even if mkdir_recursive() failed, in case another emulator created it first.
-    if (file::is_dir(*absolute_path)) {
-        return *std::move(absolute_path);
+    const fs::path clean_abs = file::StripTrailingSeparators(*absolute_path);
+    if (file::is_link(clean_input) || file::is_link(clean_abs)) {
+        return absl::FailedPreconditionError(
+                absl::StrCat("Refusing to use symlink '", clean_abs.string(),
+                             "' as crash report database directory. Remove the symlink or set ",
+                             kCrashDatabaseEnvVar, " to a private directory."));
     }
-    if (!created.ok()) {
-        return absl::Status(
-                created.code(),
-                absl::StrCat("Cannot create crash report database directory '",
-                             absolute_path->string(), "': ", created.message(), ". Set ",
-                             kCrashDatabaseEnvVar, " to a writable directory."));
+    if (!file::exists(clean_abs)) {
+        return absl::NotFoundError(
+                absl::StrCat("Crash report database directory '", clean_abs.string(),
+                             "' does not exist. Ensure the host entrypoint created it or set ",
+                             kCrashDatabaseEnvVar, " to an existing directory."));
     }
-    return absl::FailedPreconditionError(
-            absl::StrCat("Crash report database path '", absolute_path->string(),
-                         "' exists but is not a directory. Remove it or set ", kCrashDatabaseEnvVar,
-                         " to a directory."));
+    if (!file::is_dir(clean_abs)) {
+        return absl::FailedPreconditionError(
+                absl::StrCat("Crash report database path '", clean_abs.string(),
+                             "' exists but is not a directory. Remove it or set ",
+                             kCrashDatabaseEnvVar, " to a directory."));
+    }
+    return clean_abs;
 }
 
 absl::StatusOr<absl::flat_hash_map<std::string, std::string>> CrashSystem::ReadMinidumpAnnotations(

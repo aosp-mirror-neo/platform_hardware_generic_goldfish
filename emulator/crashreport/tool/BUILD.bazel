@@ -20,6 +20,7 @@ cc_library(
         "//emulator/crashreport:crash_system",
         "//emulator/crashreport:crash_uploader",
         "//emulator/crashreport:log_sanitizer",
+        "//emulator/libs/config_dirs",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/memory",
@@ -79,6 +80,7 @@ cc_binary_with_manifest(
     deps = [
         ":tool_lib",
         "//emulator/crashreport/tool/breadcrumbs",
+        "//emulator/libs/config_dirs",
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/flags:usage",

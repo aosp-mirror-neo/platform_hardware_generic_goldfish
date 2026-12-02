@@ -1623,4 +1623,24 @@ TEST_F(AvdTest, CreationTimeForNamedAvdAndPreservationAcrossModes) {
     }
 }
 
+TEST_F(AvdTest, ReadOnlyPrepareWritableStateUsesExplicitTmpDirectoryWithoutReadingAndroidTmp) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    CreateTestAvd("custom_tmp_ro_avd", "android-37", 37);
+
+    const fs::path resolved_tmp = tmp_->Path() / "测试_🚀_é_resolved_tmp";
+    ASSERT_OK(base::file::EnsurePrivateDir(resolved_tmp));
+    sys_->EnvSet("ANDROID_TMP", (tmp_->Path() / "ignored_env_tmp").string());
+
+    ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("custom_tmp_ro_avd"));
+    ASSERT_OK(avd->PrepareWritableState({.read_only = true, .tmp_directory = resolved_tmp}));
+    const fs::path ro_dir = avd->GetContentPath();
+    EXPECT_EQ(ro_dir.parent_path(), resolved_tmp);
+    EXPECT_FALSE(base::file::exists(tmp_->Path() / "ignored_env_tmp"));
+
+    avd.reset();
+    EXPECT_FALSE(base::file::exists(ro_dir));
+}
+
 }  // namespace android::goldfish::avd

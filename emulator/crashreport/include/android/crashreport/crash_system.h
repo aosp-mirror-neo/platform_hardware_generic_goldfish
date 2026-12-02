@@ -72,8 +72,9 @@ class CrashSystem {
         // Path to the `crashpad_handler` executable. Required when crash
         // reporting is enabled.
         std::filesystem::path handler_path;
-        // Local Crashpad database directory. When empty, defaults to
-        // `DatabaseDirectory()`.
+        // Local Crashpad database directory. Required when crash reporting is
+        // enabled; callers must create it beforehand (e.g. via
+        // `android::base::file::EnsurePrivateDir()`).
         std::filesystem::path database_directory;
         // Optional process role recorded as the `process_type` Crashpad
         // annotation (`"launcher"` or `"qemu"`).
@@ -87,8 +88,10 @@ class CrashSystem {
 
         // Builds a `Config` for child processes (such as QEMU or `:crash-me`)
         // whose `handler_path`, `database_directory`, `session_id`, and
-        // `upload_consent` are passed via environment variables.
-        static Config FromEnv(ProcessType process_type = ProcessType::kUnknown);
+        // `upload_consent` are passed via environment variables. Fails with
+        // `FailedPreconditionError` when crash reporting is enabled and
+        // `ANDROID_EMU_CRASH_REPORTING_DATABASE` is unset or empty.
+        static absl::StatusOr<Config> FromEnv(ProcessType process_type = ProcessType::kUnknown);
     };
 
     virtual ~CrashSystem() = default;
@@ -98,10 +101,10 @@ class CrashSystem {
     /**
      * @brief Initializes out-of-process Crashpad crash reporting.
      *
-     * Starts `config.handler_path`, prepares `config.database_directory` (or
-     * `DatabaseDirectory()` when unset, creating missing parent directories via
-     * `EnsureDatabaseDirectory()`), and attaches `process_type`, `session_id`,
-     * and `upload_consent` when present in `config`.
+     * Starts `config.handler_path`, validates that `config.database_directory`
+     * already exists as a directory via `CheckDatabaseDirectory()`, and
+     * attaches `process_type`, `session_id`, and `upload_consent` when present
+     * in `config`.
      *
      * Crash reporting is enabled by default unless
      * `ANDROID_EMU_ENABLE_CRASH_REPORTING` is set to `"0"` or `"false"`.
@@ -115,7 +118,8 @@ class CrashSystem {
 
     /**
      * @brief Inspects pending and completed local minidump reports and returns
-     *     metadata keyed by their `session_id` annotation.
+     *     metadata keyed by their `session_id` annotation, or an empty map if
+     *     crash reporting is not `Active()`.
      *
      * Call this before `UploadEntries()`, which deletes already-uploaded
      * reports and prunes expired local reports.
@@ -135,21 +139,15 @@ class CrashSystem {
     virtual void UploadEntries(Consent consent,
                                const absl::flat_hash_set<std::string>& retain_session_ids) = 0;
 
-    /**
-     * @brief Returns the default local Crashpad database directory
-     *     (`ANDROID_EMU_CRASH_REPORTING_DATABASE`, or `<temp>/emu-dev-crash-<ver>.db`).
-     */
-    static std::filesystem::path DatabaseDirectory();
+    // Resolves the local Crashpad database directory from
+    // `ANDROID_EMU_CRASH_REPORTING_DATABASE`, `<temp_directory>/emu-dev-crash-<ver>.db`
+    // when unset, or an empty path if both are empty.
+    static std::filesystem::path ResolveDatabaseDirectory(
+            const std::filesystem::path& temp_directory);
 
-    /**
-     * @brief Creates the crash report database directory if it is missing.
-     *
-     * Crashpad only creates the last component of the database path, so a
-     * missing parent directory (for example `C:\tmp` for `/tmp/crash-report.db`
-     * on Windows) disables crash reporting. This creates the directory and any
-     * missing parents, owner-only on POSIX.
-     */
-    static absl::StatusOr<std::filesystem::path> EnsureDatabaseDirectory(
+    // Verifies that `database_path` is a non-empty, existing non-symlink
+    // directory without creating it, returning its absolute path.
+    static absl::StatusOr<std::filesystem::path> CheckDatabaseDirectory(
             const std::filesystem::path& database_path);
 
     /**

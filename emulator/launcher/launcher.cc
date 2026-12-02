@@ -269,9 +269,10 @@ class Launcher {
                             if (const char* ep = config_.opts.packet_streamer_endpoint; ep && *ep) {
                                 endpoint_override = ep;
                             }
-                            netsim::NetsimConnector connector([this] { return launch_netsimd(); },
-                                                              shutting_down_,
-                                                              std::move(endpoint_override));
+                            netsim::NetsimConnector connector(
+                                    [this] { return launch_netsimd(); }, shutting_down_,
+                                    std::move(endpoint_override),
+                                    config_.user_paths.netsim_discovery_directory);
 
                             if (auto connection = connector.Run(); connection.ok()) {
                                 config_.event_loop

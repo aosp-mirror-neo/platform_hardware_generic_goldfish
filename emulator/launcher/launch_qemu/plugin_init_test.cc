@@ -20,6 +20,7 @@
 
 #include "gmock/gmock.h"
 
+#include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
 #include "android/crashreport/crash_annotations.h"
@@ -187,6 +188,38 @@ TEST(PluginInitTest, EmitsMetricsSessionAndSessionCrashAnnotationVarsToQemu) {
                 Pair(std::string(android::crashreport::kCrashHostGpusEnvVar),
                      annotations.host_gpus),
             }));
+}
+
+TEST(PluginInitTest, DerivesCrashDatabaseFromUserPathsTmpDirectoryUnlessOverridden) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    base::TestSystem sys("");
+    sys.EnvSet("TMPDIR", "/host/tmpdir");
+    sys.EnvSet("TEMP", "/host/temp");
+    sys.EnvSet("TMP", "/host/tmp");
+    FakeEmulator emu;
+    emu.emulator_paths().crashpad_handler_binary = "/default/bin/crashpad_handler";
+    emu.emulator_paths().library_directory = "/default/lib/qemu";
+    emu.user_paths().tmp_directory = "/resolved/测试_🚀_é/tmp";
+
+    PluginInit dev;
+    EXPECT_OK(dev.initialize(emu.config()));
+    const std::string expected_tmp = emu.user_paths().tmp_directory.string();
+    const std::string expected_db =
+            crashreport::CrashSystem::ResolveDatabaseDirectory(emu.user_paths().tmp_directory)
+                    .string();
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                IsSupersetOf({
+                    Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", expected_db),
+                    Pair("TMPDIR", expected_tmp),
+                    Pair("TEMP", expected_tmp),
+                    Pair("TMP", expected_tmp),
+                }));
+
+    sys.EnvSet("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/explicit/crash.db");
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                Contains(Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/explicit/crash.db")));
 }
 
 }  // namespace android::goldfish::test

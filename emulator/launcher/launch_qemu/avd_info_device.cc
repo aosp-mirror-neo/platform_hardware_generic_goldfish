@@ -114,6 +114,7 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
         {"avd_api_str", emulator.avd().ApiDescription()},
         {"avd_type", absl::StrCat(static_cast<int32_t>(emulator.avd().DeviceType()))},
         {"avd_dir", emulator.avd().GetContentPath().string()},
+        {"tmp_dir", emulator.user_paths().tmp_directory.string()},
         {"build_sdk", emulator.avd().BuildSdk()},
         {"build_id", emulator.avd().BuildId()},
         {"build_flavor", emulator.avd().BuildFlavor()},
