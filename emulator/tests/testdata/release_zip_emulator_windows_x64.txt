@@ -83,6 +83,9 @@ emulator/android-device-hub/resources/app/out/main/main.bundle.js
 emulator/android-device-hub/resources/app/package.json
 emulator/android-device-hub/resources/app/renderer.bundle.js
 emulator/android-device-hub/resources/app/resources/
+emulator/android-device-hub/resources/app/resources/fonts/
+emulator/android-device-hub/resources/app/resources/fonts/GoogleSansFlex.ttf
+emulator/android-device-hub/resources/app/resources/fonts/LICENSE
 emulator/android-device-hub/resources/app/resources/icons/
 emulator/android-device-hub/resources/app/resources/icons/android-device-hub-linux.png
 emulator/android-device-hub/resources/app/resources/icons/android-device-hub.icns
