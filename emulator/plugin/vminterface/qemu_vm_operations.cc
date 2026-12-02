@@ -454,10 +454,12 @@ class QemuVmOperations : public VmOperations {
 
     // Snapshot operations are split in three: validation and SnapshotStore
     // preparation on the calling thread, the QEMU call alone on the QEMU main
-    // thread (RunOnQemuLoop, BQL held), and the SnapshotStore commit or cleanup
-    // back on the calling thread. QEMU's save_snapshot()/load_snapshot() drive
-    // the migration state machine and the device save/load hooks, so they must
-    // never run anywhere else; the file system work does not need the BQL.
+    // thread (RunOnQemuLoop, BQL held), and the SnapshotStore verification or
+    // failure cleanup back on the calling thread. QEMU's save_snapshot() /
+    // load_snapshot() drive the migration state machine and the device save/load
+    // hooks, so they must never run anywhere else; only the two save-lifecycle
+    // hooks in OnSnapshotProgress() touch SnapshotStore under the BQL so they
+    // also cover exit-time -savevm and HMP savevm.
     //
     // `vmstate` is deliberately nullptr in every call below: the launcher
     // names the VM-state node once with -vmstate-node (<avd>/snapshots.qcow2,
@@ -763,6 +765,10 @@ class QemuVmOperations : public VmOperations {
                 << "Snapshot progress reported on the event loop thread";
 
         const SnapshotProgress progress = ToSnapshotProgress(*qprog);
+        if (progress.operation == SnapshotOperationType::Save &&
+            progress.phase == SnapshotPhase::Preparing) {
+            self->RemoveIncompatibleSnapshotsBeforeSave(progress.snapshot_id);
+        }
         self->RecordCompletedSave(progress);
         bool should_forward = true;
         absl::Duration flush_delay = absl::ZeroDuration();
@@ -892,11 +898,44 @@ class QemuVmOperations : public VmOperations {
         }
     }
 
+    // Removes incompatible snapshot directories (legacy QEMU-now snapshots
+    // lacking version.txt and QEMU-next snapshots whose version does not match
+    // Version()) before QEMU starts saving a new snapshot. Runs on the QEMU
+    // main thread with the BQL held from snapshot_progress_start() (before RAM
+    // transfer and before any device pre_save hook, including MIG_PRI_IOMMU
+    // goldfish_gpu_begin), so it covers runtime SaveSnapshot(), exit-time
+    // -savevm, and HMP savevm without wiping renderer files just written for
+    // the in-flight snapshot. If the target snapshot directory already existed
+    // (for example from SaveSnapshot() or SnapshotDevice::initialize()
+    // Prepare()) and was removed, recreates an empty directory for device
+    // writers.
+    void RemoveIncompatibleSnapshotsBeforeSave(std::string_view snapshot_id) {
+        const bool target_existed = !snapshot_id.empty() && snapshot_store_->Exists(snapshot_id);
+        if (const absl::Status s = snapshot_store_->RemoveIncompatibleSnapshots(); !s.ok()) {
+            const std::string_view name =
+                    snapshot_id.empty() ? std::string_view("<unnamed>") : snapshot_id;
+            LOG(WARNING) << "Failed to remove incompatible snapshot directories before saving "
+                            "snapshot '"
+                         << name << "': " << s
+                         << ". Continuing snapshot save; delete old snapshot directories manually "
+                            "to reclaim disk space.";
+        }
+        if (target_existed && !snapshot_store_->Exists(snapshot_id)) {
+            if (const absl::Status s = snapshot_store_->Prepare(snapshot_id); !s.ok()) {
+                LOG(WARNING) << "Failed to recreate snapshot directory for '" << snapshot_id
+                             << "' after cleanup: " << s
+                             << ". Continuing snapshot save; verify the AVD snapshots directory is "
+                                "writable and has free space.";
+            }
+        }
+    }
+
     // Records the snapshot version of every save QEMU completes: the runtime saves
     // of SaveSnapshot() and the exit-time save of the launcher's -savevm, which
     // does not go through VmOperations. Runs on the QEMU main thread with the BQL
     // held, the only thread still available at exit; writing version.txt is a
-    // few bytes, the one SnapshotStore operation done under the BQL. Writing it
+    // few bytes. Together with RemoveIncompatibleSnapshotsBeforeSave(), these
+    // are the only SnapshotStore operations done under the BQL. Writing it
     // only now, rather than when the launcher starts, means a crash before the
     // save cannot leave a version file next to stale or missing qcow2 state.
     void RecordCompletedSave(const SnapshotProgress& progress) {

@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -27,8 +28,10 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
@@ -1801,6 +1804,123 @@ TEST_F(QemuVmOperationsDeathTest, SnapshotProgressOnTheLoopThreadDies) {
                 loop_->RunAll();
             },
             "event loop thread");
+}
+
+TEST_F(QemuVmOperationsTest, PreparingSaveRemovesIncompatibleSnapshotsAndKeepsCompatibleOnes) {
+    const std::filesystem::path legacy_default_ram = store_->Dir("default_boot") / "ram.bin";
+    const std::filesystem::path legacy_named_ram =
+            store_->Dir("snap_2026-11-19_23-08-03") / "ram.bin";
+    ASSERT_OK(android::base::file::mkdir_recursive(legacy_default_ram.parent_path(), 0755));
+    ASSERT_OK(android::base::file::touch(legacy_default_ram));
+    ASSERT_OK(android::base::file::mkdir_recursive(legacy_named_ram.parent_path(), 0755));
+    ASSERT_OK(android::base::file::touch(legacy_named_ram));
+
+    ASSERT_OK(
+            FileSnapshotStore(temp_dir_.Path(), /*snapshot_version=*/1).WriteVersion("older_next"));
+    const std::filesystem::path older_next_version = store_->Dir("older_next") / "version.txt";
+    ASSERT_TRUE(android::base::file::is_file(older_next_version));
+
+    MakeCompatibleSnapshot("existing_next");
+    const std::filesystem::path next_renderer_bin =
+            store_->Dir("existing_next") / "renderer" / "gfxstream" / "gfxstream_renderer.bin";
+    ASSERT_OK(android::base::file::mkdir_recursive(next_renderer_bin.parent_path(), 0755));
+    ASSERT_OK(android::base::file::touch(next_renderer_bin));
+
+    auto fire = [&](QemuSnapshotOperation op, QemuSnapshotPhase phase, const char* name) {
+        QemuSnapshotProgress qprog{};
+        qprog.operation = op;
+        qprog.phase = phase;
+        qprog.name = name;
+        return qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); });
+    };
+
+    // Loads and non-preparing save phases must not delete incompatible directories.
+    ASSERT_OK(fire(QEMU_SNAPSHOT_OP_LOAD, QEMU_SNAPSHOT_PHASE_PREPARING, "existing_next"));
+    ASSERT_OK(fire(QEMU_SNAPSHOT_OP_LOAD, QEMU_SNAPSHOT_PHASE_COMPLETED, "existing_next"));
+    ASSERT_OK(fire(QEMU_SNAPSHOT_OP_SAVE, QEMU_SNAPSHOT_PHASE_TRANSFERRING, "default_boot"));
+    EXPECT_TRUE(android::base::file::is_file(legacy_default_ram));
+    EXPECT_TRUE(android::base::file::is_file(legacy_named_ram));
+    EXPECT_TRUE(android::base::file::is_file(older_next_version));
+
+    // Starting a save (PREPARING) wipes legacy QEMU-now files and older incompatible QEMU-next
+    // snapshots before GPU/RAM state is written, and recreates an empty target directory for
+    // device writers when the target directory existed beforehand.
+    ASSERT_OK(fire(QEMU_SNAPSHOT_OP_SAVE, QEMU_SNAPSHOT_PHASE_PREPARING, "default_boot"));
+    EXPECT_TRUE(store_->Exists("default_boot"));
+    EXPECT_FALSE(android::base::file::exists(legacy_default_ram));
+    EXPECT_FALSE(android::base::file::exists(store_->Dir("snap_2026-11-19_23-08-03")));
+    EXPECT_FALSE(android::base::file::exists(store_->Dir("older_next")));
+    EXPECT_TRUE(store_->IsCompatible("existing_next"));
+    EXPECT_TRUE(android::base::file::is_file(next_renderer_bin));
+
+    // Completing the save writes version.txt for the new snapshot without reviving legacy files.
+    ASSERT_OK(fire(QEMU_SNAPSHOT_OP_SAVE, QEMU_SNAPSHOT_PHASE_COMPLETED, "default_boot"));
+    EXPECT_TRUE(store_->IsCompatible("default_boot"));
+    EXPECT_FALSE(android::base::file::exists(legacy_default_ram));
+}
+
+TEST_F(QemuVmOperationsTest, SaveSnapshotRemovesIncompatibleSnapshotsDuringPreparingPhase) {
+    ::goldfish::avd::FakeAvdUniverse fake_avd;
+    const std::filesystem::path legacy_ram = store_->Dir("legacy_snap") / "ram.bin";
+    ASSERT_OK(android::base::file::mkdir_recursive(legacy_ram.parent_path(), 0755));
+    ASSERT_OK(android::base::file::touch(legacy_ram));
+    MakeCompatibleSnapshot("keep_snap");
+
+    // A rejected save must not delete existing incompatible directories.
+    mock_runstate_set(RUN_STATE_SAVE_VM);
+    EXPECT_THAT(vm_ops_->SaveSnapshot("new_snap", /*overwrite=*/true),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_TRUE(android::base::file::is_file(legacy_ram));
+
+    // Once QEMU enters save_snapshot() and reports PREPARING, incompatible directories are deleted
+    // before GPU/RAM serialization begins, while the prepared target directory stays available for
+    // device writers and files written after PREPARING survive completion.
+    mock_runstate_set(RUN_STATE_RUNNING);
+    mock_snapshot_op_ok_set(true);
+    bool legacy_removed_at_preparing = false;
+    bool keep_present_at_preparing = false;
+    bool target_dir_ready_after_preparing = false;
+    std::filesystem::path gpu_file_written_during_save;
+    SetSnapshotOpHook([&](std::string_view name) {
+        const std::string snapshot_name(name);
+        QemuSnapshotProgress qprog{};
+        qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+        qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+        qprog.name = snapshot_name.c_str();
+        mock_fire_snapshot_progress(&qprog);
+        legacy_removed_at_preparing = !android::base::file::exists(store_->Dir("legacy_snap"));
+        keep_present_at_preparing = store_->IsCompatible("keep_snap");
+        target_dir_ready_after_preparing = store_->Exists(snapshot_name);
+        gpu_file_written_during_save = store_->Dir(snapshot_name) / "gfxstream_render.bin";
+        ASSERT_OK(android::base::file::touch(gpu_file_written_during_save));
+    });
+
+    ASSERT_OK(vm_ops_->SaveSnapshot("new_snap", /*overwrite=*/true));
+    EXPECT_TRUE(legacy_removed_at_preparing);
+    EXPECT_TRUE(keep_present_at_preparing);
+    EXPECT_TRUE(target_dir_ready_after_preparing);
+    EXPECT_FALSE(android::base::file::exists(store_->Dir("legacy_snap")));
+    EXPECT_TRUE(store_->IsCompatible("keep_snap"));
+    EXPECT_TRUE(store_->IsCompatible("new_snap"));
+    EXPECT_TRUE(android::base::file::is_file(gpu_file_written_during_save));
+}
+
+TEST_F(QemuVmOperationsTest, PreparingSaveLogsWarningAndContinuesWhenCleanupFails) {
+    ASSERT_OK(android::base::file::touch(store_->Root()));
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                         HasSubstr("incompatible snapshot directories")))
+            .Times(1);
+    log.StartCapturingLogs();
+
+    QemuSnapshotProgress qprog{};
+    qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.name = "default_boot";
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+
+    EXPECT_EQ(vm_ops_->GetSnapshotProgress().phase, VmOperations::SnapshotPhase::Preparing);
 }
 
 }  // namespace goldfish

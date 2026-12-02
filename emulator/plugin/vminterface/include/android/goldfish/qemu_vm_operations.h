@@ -30,10 +30,12 @@ namespace goldfish {
 struct QemuSnapshotConfig {
     /**
      * Owns the per-snapshot metadata under <avd>/snapshots/<name>/. Snapshot
-     * operations consult it off the QEMU main thread: `SaveSnapshot` records the
-     * snapshot version after QEMU saved the VM state, `LoadSnapshot` refuses
-     * snapshots whose version does not match, `DeleteSnapshot` removes it and
-     * `ListSnapshots` reports compatibility from it.
+     * wrappers consult it off the QEMU main thread (`LoadSnapshot` refuses
+     * snapshots whose version does not match, `DeleteSnapshot` removes it, and
+     * `ListSnapshots` reports compatibility from it), while QEMU's snapshot
+     * progress callback uses it on `Save`/`Preparing` to remove incompatible
+     * snapshot directories and on `Save`/`Completed` to record the
+     * snapshot version.
      */
     std::unique_ptr<::goldfish::snapshot::SnapshotStore> store;
 
@@ -63,8 +65,11 @@ struct QemuSnapshotConfig {
  *
  * Only the QEMU calls themselves (`save_snapshot`, `load_snapshot`,
  * `delete_snapshot`, `bdrv_snapshot_list`, `vm_stop`) run on `qemu_loop`; the
- * `SnapshotStore` file system work happens on the calling thread before and
- * after, so no extra I/O is done under the BQL.
+ * `SnapshotStore` file system work for those calls happens on the calling
+ * thread before and after, except for the save-lifecycle hooks in QEMU's
+ * snapshot progress callback (removing incompatible snapshot directories
+ * on `Save`/`Preparing` and writing `version.txt` on `Save`/`Completed`), which
+ * also cover exit-time `-savevm` and HMP `savevm`.
  *
  * @param event_loop The loop that runs the `RunStateEvents()` and
  *        `SnapshotEvents()` callbacks. Must be distinct from `qemu_loop` and

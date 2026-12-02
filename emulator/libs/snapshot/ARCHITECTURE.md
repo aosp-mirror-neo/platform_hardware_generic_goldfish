@@ -8,7 +8,7 @@
 
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `SnapshotStore`, `FileSnapshotStore` | `:snapshot_store` | `include/goldfish/snapshot/snapshot_store.h` | Abstracts `<avd>/snapshots/<name>/` and `<avd>/snapshots.qcow2` (`Root`, `Dir`, `VmStateImage`, `Exists`, `ReadVersion`, `IsCompatible`, `Prepare`, `WriteVersion`, `Remove`). |
+| `SnapshotStore`, `FileSnapshotStore` | `:snapshot_store` | `include/goldfish/snapshot/snapshot_store.h` | Abstracts `<avd>/snapshots/<name>/` and `<avd>/snapshots.qcow2` (`Root`, `Dir`, `VmStateImage`, `Exists`, `ReadVersion`, `IsCompatible`, `Prepare`, `WriteVersion`, `Remove`, `RemoveIncompatibleSnapshots`). |
 | `MakeSnapshotVersion`, `SnapshotGpuDevice`, `DescribeSnapshotVersionMismatch` | `:snapshot_store` | `include/goldfish/snapshot/snapshot_store.h` | Encodes `[30..16]` gfxstream framebuffer version, `[15..14]` `SnapshotGpuDevice` (`kRutabaga` / `kGfxstream`), and `[13..0]` `kSnapshotVersionBase`. |
 | `IsValidSnapshotName`, `ValidateSnapshotName` | `:snapshot_store` | `include/goldfish/snapshot/snapshot_store.h` | Rejects empty names, `.`, `..`, path separators, and Windows-reserved filename characters. |
 
@@ -19,8 +19,8 @@
 
 ## Dependencies
 
-*   **Core:** `//emulator/libs/file`, `//emulator/libs/status_macros`, `@abseil-cpp//absl/status`, `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`.
+*   **Core:** `//emulator/libs/file`, `//emulator/libs/status_macros`, `@abseil-cpp//absl/log`, `@abseil-cpp//absl/status`, `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`.
 
 ## Threading Model
 
-*   **Thread Safe:** `SnapshotStore` implementations must be safe to call from any thread; callers serialize concurrent operations targeting the same snapshot name.
+*   **Thread Safe:** `SnapshotStore` implementations must be safe to call from any thread; callers serialize concurrent operations targeting the same snapshot name and against store-wide cleanup (`RemoveIncompatibleSnapshots`).
