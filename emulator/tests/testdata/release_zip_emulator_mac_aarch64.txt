@@ -539,6 +539,9 @@ emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/out/ma
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/package.json
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/renderer.bundle.js
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/
+emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/fonts/
+emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/fonts/GoogleSansFlex.ttf
+emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/fonts/LICENSE
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/icons/
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/icons/android-device-hub-linux.png
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/app/resources/icons/android-device-hub.icns
