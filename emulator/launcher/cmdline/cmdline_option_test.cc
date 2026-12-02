@@ -343,3 +343,39 @@ TEST(CmdLineOptions, portsSearchRangeOptionIsParsed) {
     EXPECT_NE(std::string(stralloc_cstr(help)).find("5554,5585"), std::string::npos);
     stralloc_reset(help);
 }
+
+TEST(CmdLineOptions, freeOptionsReleasesAtAvdRepeatedParamsAndLists) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-avd", "first", "@second", "-snapshot", "-feature", "Vulkan",
+                               "-feature", "GuestAngle"},
+                              &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.avd);
+    EXPECT_STREQ("second", opts.avd);
+    ASSERT_NE(nullptr, opts.snapshot);
+    EXPECT_STREQ("default_boot", opts.snapshot);
+    ASSERT_NE(nullptr, opts.feature);
+
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.snapshot);
+    EXPECT_EQ(nullptr, opts.feature);
+    // Idempotent second call.
+    android_free_options(&opts);
+
+    // Partial allocations before a missing-parameter parse failure are also released.
+    EXPECT_EQ(-1, parseOptions({"@first", "-feature", "Vulkan", "-debug"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.feature);
+    EXPECT_EQ("-debug must be followed by tags (see -help-verbose)", android_last_parse_error());
+
+    EXPECT_EQ(-1, parseOptions({"@first", "-feature", "Vulkan", "-avd"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.feature);
+    EXPECT_EQ("-avd must be followed by parameter (see -help-avd)", android_last_parse_error());
+
+    EXPECT_EQ(0, parseOptions({"-no-window"}, &opts, &remaining));
+    EXPECT_TRUE(android_last_parse_error().empty());
+}

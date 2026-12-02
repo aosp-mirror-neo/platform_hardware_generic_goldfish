@@ -1438,6 +1438,7 @@ clang_tidy_test(
         ":output_buffer",
         ":prelaunch",
         ":trampoline",
+        "//emulator/launcher/cmdline",
         "//emulator/launcher/launch_qemu:gpu_device",
     ],
     tidy_config_file = "//:clang_tidy_config",
