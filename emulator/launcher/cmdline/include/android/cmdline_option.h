@@ -26,17 +26,26 @@ ANDROID_BEGIN_HEADER
   are separated as as [v0] [v1] ... */
 // extern const char* android_cmdLine;
 
-/* Parse command-line arguments options and remove them from (argc,argv)
- * 'opt' will be set to the content of parsed options
+/* Parse command-line arguments options and remove them from (argc,argv).
+ * 'opt' is zero-initialized at entry and populated with heap-allocated strings
+ * and parameter lists. Callers must release 'opt' with android_free_options()
+ * when done, and before passing a previously populated 'opt' again.
  *
  * Parsing stops at the first argument that is not a recognized option. That
  * argument and everything after it are left in (argc,argv), so *pargc > 1 on
  * return means the command line was not fully parsed; the caller decides
  * whether that is an error (see android_describe_unparsed_option()).
  *
- * returns 0 on success, -1 on error (-debug without tags)
+ * returns 0 on success, -1 on error (missing option argument or -debug
+ * without tags; partial allocations in 'opt' are freed on error)
  */
 extern int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt);
+
+/* Frees all heap-allocated strings and parameter lists in 'opt' populated by
+ * android_parse_options() and resets them to nullptr. Safe to call multiple
+ * times.
+ */
+extern void android_free_options(AndroidOptions* opt);
 
 /* Logs the warnings found by android_parse_options() (e.g. obsolete options).
  * Call it once logging is configured, the parser runs before that.
@@ -101,4 +110,8 @@ ANDROID_END_HEADER
 // Returns a user-facing error message for |arg|, the first argument that
 // android_parse_options() left in argv.
 std::string android_describe_unparsed_option(const char* arg);
+
+// Returns the error message recorded by the most recent failing
+// android_parse_options() call, or empty if the last call succeeded.
+std::string android_last_parse_error();
 #endif

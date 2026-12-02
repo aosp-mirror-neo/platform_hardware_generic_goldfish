@@ -25,8 +25,8 @@ static const struct {
     const char* name;
     int flag;
     const char* text;
-} kDebugTags[] = {// VERBOSE_TAG_LIST
-                  {nullptr, 0, nullptr}};
+} kDebugTags[] = {  // VERBOSE_TAG_LIST
+    {nullptr, 0, nullptr}};
 
 void ParseEnvDebugTags(void);
 
@@ -65,6 +65,11 @@ static std::vector<std::string>& ParseWarnings() {
     return *warnings;
 }
 
+static std::string& LastParseError() {
+    static auto* error = new std::string();
+    return *error;
+}
+
 static bool ParseBoolFlagValue(const char* value, int* out) {
     if (!strcmp(value, "true") || !strcmp(value, "1")) {
         *out = 1;
@@ -82,6 +87,7 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
     char** aread = *pargv + 1;
     char** awrite = aread;
 
+    LastParseError().clear();
     memset(opt, 0, sizeof *opt);
 
     while (nargs > 0) {
@@ -92,7 +98,8 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
          * '-avd <name>'
          */
         if (aread[0][0] == '@') {
-            opt->avd = aread[0] + 1;
+            free(opt->avd);
+            opt->avd = strdup(aread[0] + 1);
             nargs--;
             aread++;
             continue;
@@ -178,21 +185,28 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
                         /* parameter/list option */
                         if (!strcmp(oo->name, "snapshot") &&
                             (nargs == 0 || aread[0][0] == '-' || aread[0][0] == '@')) {
-                            (static_cast<char**>(field))[0] = strdup("default_boot");
+                            char** dst = static_cast<char**>(field);
+                            free(*dst);
+                            *dst = strdup("default_boot");
                             LOG(WARNING) << "-snapshot is not followed by a parameter, "
                                             "defaulting to 'default_boot'";
                             break;
                         }
 
                         if (nargs == 0) {
-                            LOG(ERROR) << "-" << arg << " must be followed by parameter (see -help-"
-                                       << arg << ")";
-                            exit(1);
+                            LastParseError() = std::string("-") + arg +
+                                               " must be followed by parameter (see -help-" + arg +
+                                               ")";
+                            LOG(ERROR) << LastParseError();
+                            android_free_options(opt);
+                            return -1;
                         }
                         nargs--;
 
                         if (oo->var_type == OPTION_IS_PARAM) {
-                            (static_cast<char**>(field))[0] = strdup(*aread++);
+                            char** dst = static_cast<char**>(field);
+                            free(*dst);
+                            *dst = strdup(*aread++);
                         } else if (oo->var_type == OPTION_IS_LIST) {
                             ParamList** head = static_cast<ParamList**>(field);
                             ParamList* pl = new ParamList{};
@@ -216,7 +230,10 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
                 if (oo != nullptr && eq == nullptr) {
                     if (!strcmp(arg, "debug")) {
                         if (nargs == 0) {
-                            LOG(ERROR) << "-debug must be followed by tags (see -help-verbose)";
+                            LastParseError() =
+                                    "-debug must be followed by tags (see -help-verbose)";
+                            LOG(ERROR) << LastParseError();
+                            android_free_options(opt);
                             return -1;
                         }
                         nargs--;
@@ -276,6 +293,10 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
     return 0;
 }
 
+std::string android_last_parse_error() {
+    return LastParseError();
+}
+
 std::string android_describe_unparsed_option(const char* arg) {
     if (arg[0] == '-') {
         const char* name = arg + 1;
@@ -300,6 +321,31 @@ std::string android_describe_unparsed_option(const char* arg) {
     }
     return "unknown option: " + std::string(arg) +
            " (please use -help for a list of valid options)";
+}
+
+void android_free_options(AndroidOptions* opt) {
+    if (opt == nullptr) {
+        return;
+    }
+    auto free_param = [](char*& p) {
+        free(p);
+        p = nullptr;
+    };
+    auto free_list = [](ParamList*& head) {
+        while (head != nullptr) {
+            ParamList* next = head->next;
+            free(head->param);
+            delete head;
+            head = next;
+        }
+    };
+#define OPT_LIST(n, t, d) free_list(opt->n);
+#define OPT_PARAM(n, t, d) free_param(opt->n);
+#define OPT_FLAG(n, d)
+#include "android/cmdline_options.h"
+#undef OPT_LIST
+#undef OPT_PARAM
+#undef OPT_FLAG
 }
 
 void android_log_parse_warnings(void) {
