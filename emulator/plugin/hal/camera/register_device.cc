@@ -35,6 +35,7 @@
 #include "goldfish/devices/camera/create_camera_device.h"
 #include "goldfish/devices/camera/gas_camera_client.h"
 #include "goldfish/devices/camera/get_guest_emulated_camera_property.h"
+#include "goldfish/devices/camera/serial_camera_client.h"
 #include "goldfish/parsing/from_chars.h"
 #include "goldfish/parsing/get_key_value_str.h"
 #include "goldfish/parsing/split2.h"
@@ -54,6 +55,40 @@ namespace {
 // Minimum Android API level whose camera HAL uses the GAS wire protocol
 // (`GasQemuCamera` / `EmulatedQemuCamera3`) instead of `SerialCameraClient`.
 constexpr int kGasCameraMinApiLevel = 30;
+
+enum class CameraClientProtocol {
+    // Pixels are sent inline over the goldfish pipe channel.
+    kSerial,
+
+    // A guest-host shared memory (`goldfish_address_space`) offset is sent
+    // over the channel; pixels are written to shared memory directly.
+    kGas,
+
+    // A virtio-gpu buffer handle is sent over the channel; pixels are written
+    // to virtio-gpu directly.
+    kMinigbm,
+};
+
+// Selects the camera client wire protocol from the active gralloc backend and
+// guest API level, mirroring `getCameraClientProtocol` in `qemu-now`.
+// Returns `std::nullopt` when the selected protocol requires a gralloc backend
+// that is not available.
+std::optional<CameraClientProtocol> getCameraClientProtocol(const GrallocType grallocType,
+                                                            const int avdApi) {
+    if (grallocType == GrallocType::kVirtioGpu) {
+        return CameraClientProtocol::kMinigbm;
+    }
+
+    if (avdApi > 0 && avdApi < kGasCameraMinApiLevel) {
+        return CameraClientProtocol::kSerial;
+    }
+
+    if (grallocType == GrallocType::kGoldfishAddressSpace) {
+        return CameraClientProtocol::kGas;
+    }
+
+    return std::nullopt;
+}
 
 // Replies with a `ko:<message>` response to every query instead of closing the
 // pipe with EOF, preventing an infinite busy-spin in shipped API <= 36 guests'
@@ -119,18 +154,15 @@ PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
     };
 
     GrallocDetailsPtr grallocDetails = grallocProvider ? grallocProvider() : nullptr;
-    if (!grallocDetails || grallocDetails->GetType() == GrallocType::kNone) {
+    const GrallocType grallocType = grallocDetails ? grallocDetails->GetType() : GrallocType::kNone;
+
+    const std::optional<CameraClientProtocol> maybeProtocol =
+            getCameraClientProtocol(grallocType, avdApi);
+    if (!maybeProtocol) {
         LOG(WARNING) << "Can't instantiate gralloc details.";
         return makeErrorPlug("Gralloc is not available");
     }
-
-    const GrallocType grallocType = grallocDetails->GetType();
-    if (grallocType == GrallocType::kGoldfishAddressSpace && avdApi > 0 &&
-        avdApi < kGasCameraMinApiLevel) {
-        LOG(WARNING) << "Camera protocol for API " << avdApi
-                     << " (SerialCameraClient) is not implemented.";
-        return makeErrorPlug("Unsupported camera protocol");
-    }
+    const CameraClientProtocol protocol = *maybeProtocol;
 
     constexpr std::string_view kParamName = "name"sv;
 
@@ -155,7 +187,7 @@ PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
     }
 
     const CameraImageProviderInfo& info = infoCpp->getInfo();
-    if (grallocType == GrallocType::kGoldfishAddressSpace &&
+    if (protocol == CameraClientProtocol::kGas &&
         (info.supportedFrameSizes == nullptr || info.supportedFrameSizesNum == 0U)) {
         VLOG(1) << "Camera with index=" << index << " has no supported frame dimensions.";
         return makeErrorPlug("Camera has no supported frame dimensions");
@@ -168,7 +200,11 @@ PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
         return makeErrorPlug("Cannot create camera image provider");
     }
 
-    if (grallocType == GrallocType::kGoldfishAddressSpace) {
+    switch (protocol) {
+    case CameraClientProtocol::kSerial:
+        return std::make_shared<SerialCameraClient>(std::move(socket), imageProvider, vtbl);
+
+    case CameraClientProtocol::kGas: {
         std::vector<CameraImageProviderRect> supportedSizes(
                 info.supportedFrameSizes, info.supportedFrameSizes + info.supportedFrameSizesNum);
         return std::make_shared<GasCameraClient>(std::move(socket), imageProvider, vtbl,
@@ -176,8 +212,13 @@ PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
                                                  std::move(supportedSizes));
     }
 
-    return std::make_shared<CameraDevice>(std::move(socket), imageProvider, vtbl,
-                                          std::move(grallocDetails));
+    case CameraClientProtocol::kMinigbm:
+        return std::make_shared<CameraDevice>(std::move(socket), imageProvider, vtbl,
+                                              std::move(grallocDetails));
+    }
+
+    (vtbl->dctor)(imageProvider);
+    return makeErrorPlug("Unsupported camera client protocol");
 }
 
 void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegistry* registry,

@@ -8,7 +8,8 @@
 | Class / Interface      | Bazel Target          | Header Path                       | Description                                                    |
 | :--------------------- | :-------------------- | :-------------------------------- | :------------------------------------------------------------- |
 | `CameraDevice`         | `:camera`             | `.../camera_device.h`             | Minigbm/virtio-gpu camera protocol client (`configure` / `capture`). |
-| `GasCameraClient`      | `:camera`             | `.../gas_camera_client.h`         | Legacy GAS camera protocol client (`connect`/`start`/`frame`/`stop`) for API 30–36 guests. |
+| `GasCameraClient`      | `:camera`             | `.../gas_camera_client.h`         | Legacy GAS camera protocol client (`connect`/`start`/`frame`/`stop`) for API 30-36 guests. |
+| `SerialCameraClient`   | `:camera`             | `.../serial_camera_client.h`      | Legacy serial camera protocol client (`connect`/`start`/`frame`/`stop`) sending frames inline over the QEMU pipe for API < 30 guests. |
 | `CameraImageProvider`  | `:image_provider_api` | `.../camera_image_provider_api.h` | Interface for camera backends (webcam, file, etc.).            |
 | `RegisterCameraDevice` | `:camera`             | `.../register_device.h`           | Helper to register camera devices with the connector registry. |
 
@@ -16,12 +17,12 @@
 
 - **Image Provider Registry:** Allows dynamic registration of camera backends (e.g., `webcam`,
   `videofile`).
-- **Protocol:** Implements both the Minigbm (`CameraDevice`, via `virtio-gpu`) and legacy Goldfish
-  Address Space (`GasCameraClient`, via `goldfish_address_space` BAR 1) camera wire protocols.
-  Dispatch inspects `IGrallocDetails::GetType()` and the AVD API level (`avdApi >= 30` or `0` for
-  GAS). Unsupported protocols (e.g. `API < 30` `SerialCameraClient`) and creation failures return a
-  `ko:<reason>`-replying `CameraProtocolBase` plug rather than closing with EOF, preventing the
-  `qemu_pipe_read_fully` busy-spin in shipped `API <= 36` guests.
+- **Protocol:** Implements the Minigbm (`CameraDevice`, via `virtio-gpu`), legacy Goldfish Address
+  Space (`GasCameraClient`, via `goldfish_address_space` BAR 1, for `avdApi >= 30` or `0`), and
+  legacy inline serial (`SerialCameraClient`, over `goldfish_pipe`, for `0 < avdApi < 30`) camera
+  wire protocols. Dispatch inspects `IGrallocDetails::GetType()` and the AVD API level; creation
+  failures return a `ko:<reason>`-replying `CameraProtocolBase` plug rather than closing with EOF,
+  preventing the `qemu_pipe_read_fully` busy-spin in shipped `API <= 36` guests.
 - **Enumeration:** `CameraDeviceEnumerator` scans for available providers and configurations based
   on `HardwareConfig`.
 
