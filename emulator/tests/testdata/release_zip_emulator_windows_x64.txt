@@ -121,9 +121,13 @@ emulator/bin/
 emulator/bin/crashpad_handler.exe
 emulator/bin/crashreport.exe
 emulator/bin/img2simg.exe
+emulator/bin/msvcp140.dll
+emulator/bin/msvcp140_atomic_wait.dll
 emulator/bin/netsim.exe
 emulator/bin/netsimd.exe
 emulator/bin/qemu-system-x86_64.exe
+emulator/bin/vcruntime140.dll
+emulator/bin/vcruntime140_1.dll
 emulator/data/
 emulator/data/virtualscene/
 emulator/data/virtualscene/Toren1BD/

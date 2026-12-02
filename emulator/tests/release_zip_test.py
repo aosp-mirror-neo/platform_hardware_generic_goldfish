@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
+from emulator.tests import windows_pe_deps
 from python.runfiles import Runfiles
 
 ARGS = argparse.Namespace()
@@ -137,7 +138,7 @@ def find_missing_exec_bits(zf: zipfile.ZipFile) -> list[tuple[str, int]]:
         if (
             info.filename in KNOWN_EXECUTABLES
             or info.filename.startswith("emulator/bin/")
-        ) and not info.filename.endswith("/"):
+        ) and not info.filename.endswith("/") and not info.filename.lower().endswith(".dll"):
             if not (mode & 0o111):
                 missing.append((info.filename, mode))
     return missing
@@ -344,6 +345,26 @@ class ReleaseZipTest(unittest.TestCase):
             ),
         )
 
+    def test_windows_pe_dll_dependencies(self):
+        """Verifies all non-OS DLL dependencies of Windows PE binaries are packaged."""
+        self.assertNotEqual(
+            ARGS.release_zip_path, "", msg="--release_zip_path must be provided"
+        )
+        zip_path = _resolve_path(ARGS.release_zip_path)
+        with zipfile.ZipFile(zip_path) as zf:
+            if not windows_pe_deps.has_windows_pe_files(zf):
+                return
+            missing = windows_pe_deps.find_missing_windows_dll_dependencies(
+                zf, allow_debug_crt=ARGS.allow_debug_crt
+            )
+
+        if missing:
+            self.fail(
+                "Windows PE binaries in release archive have missing or "
+                "misplaced DLL dependencies:\n  "
+                + "\n  ".join(missing)
+            )
+
 
 def parse_args():
     """Parses the test arguments, removing these from sys.argv."""
@@ -357,6 +378,11 @@ def parse_args():
     parser.add_argument(
         "--expected_path",
         help="Path to the list of expected files.",
+    )
+    parser.add_argument(
+        "--allow_debug_crt",
+        action="store_true",
+        help="Allow unpackaged MSVC debug CRT DLLs (/MDd) for debug builds.",
     )
     global ARGS
     ARGS, extra_args = parser.parse_known_args()
