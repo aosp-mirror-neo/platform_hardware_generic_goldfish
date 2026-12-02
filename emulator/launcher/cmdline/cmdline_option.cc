@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/log/log.h"
 
 #include "android/base/system.h"
@@ -61,12 +62,12 @@ static const OptionInfo kOptionKeys[] = {
 
 // Warnings found while parsing, logged later by android_log_parse_warnings().
 static std::vector<std::string>& ParseWarnings() {
-    static auto* warnings = new std::vector<std::string>();
+    static absl::NoDestructor<std::vector<std::string>> warnings;
     return *warnings;
 }
 
 static std::string& LastParseError() {
-    static auto* error = new std::string();
+    static absl::NoDestructor<std::string> error;
     return *error;
 }
 
