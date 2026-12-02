@@ -17,6 +17,8 @@
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
+#include "android/goldfish/feature_flags.h"
+#include "android/goldfish/hardware_config.h"
 #include "android/status/status_matcher_macros.h"
 #include "emulator_config.h"
 #include "fake_emulator.h"
@@ -448,6 +450,101 @@ TEST(AvdInfoDeviceTest, OmitsLogcatOutputOnModernApiOrUserBuildOrEmpty) {
         EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
         EXPECT_THAT(dev.getQemuParameters(emu.config()),
                     ElementsAre(Eq("-device"), Not(HasSubstr("logcat_output="))));
+    }
+}
+
+TEST(AvdInfoDeviceTest, EmitsDeviceSkinOverlayFromSkinOrDeviceName) {
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    // Skin name takes precedence when it has an overlay.
+    {
+        FakeEmulator emu;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({S::DEVICESKINOVERLAY});
+        HardwareConfig hw{};
+        hw.hw_device_name = "pixel_9";
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(37));
+        EXPECT_CALL(emu.mock_avd(), SkinName()).WillRepeatedly(Return("pixel_9_pro_fold"));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), HasSubstr("device_skin_overlay=pixel_9_pro_fold")));
+    }
+
+    // Falls back to hw.device.name when skin.name is empty or non-overlay (e.g. _no_skin).
+    {
+        FakeEmulator emu;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({S::DEVICESKINOVERLAY});
+        HardwareConfig hw{};
+        hw.hw_device_name = "pixel_10_pro_fold";
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(37));
+        EXPECT_CALL(emu.mock_avd(), SkinName()).WillRepeatedly(Return("_no_skin"));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), HasSubstr("device_skin_overlay=pixel_10_pro_fold")));
+    }
+
+    // Exact-name match (pixel_5 on API 28) and automotive prefix match both emit overlays.
+    for (const std::string_view name : {"pixel_5", "automotive_landscape"}) {
+        SCOPED_TRACE(name);
+        FakeEmulator emu;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({S::DEVICESKINOVERLAY});
+        HardwareConfig hw{};
+        hw.hw_device_name = std::string(name);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(28));
+        EXPECT_CALL(emu.mock_avd(), SkinName()).WillRepeatedly(Return(""));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"),
+                                HasSubstr(absl::StrCat("device_skin_overlay=", name))));
+    }
+}
+
+TEST(AvdInfoDeviceTest, OmitsDeviceSkinOverlayWhenDisabledUnsupportedOrInvalid) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    struct Case {
+        const char* name;
+        bool feature_enabled;
+        int api;
+        std::string skin_name;
+        std::string device_name;
+        std::string resizable_configs;
+    };
+    const Case cases[] = {
+        {"feature_disabled", false, 37, "pixel_9_pro_fold", "pixel_9_pro_fold", ""},
+        {"api_below_28", true, 27, "pixel_9_pro_fold", "pixel_9_pro_fold", ""},
+        {"pixel_10_on_api_36", true, 36, "pixel_10_pro_fold", "pixel_10_pro_fold", ""},
+        {"pixel_10_skin_on_api_36_no_fallback", true, 36, "pixel_10_pro_fold", "pixel_9", ""},
+        {"generic_foldable", true, 37, "", "foldable_4_3", ""},
+        {"exact_name_suffix_mismatch", true, 37, "", "pixel_5_pro", ""},
+        {"resizable", true, 37, "pixel_9_pro_fold", "pixel_9_pro_fold",
+         "phone-0-1080-2400-420,foldable-1-2208-1840-420"},
+        {"unsafe_chars", true, 37, "pixel_9;id", "pixel_9;id", ""},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        FakeEmulator emu;
+        if (c.feature_enabled) {
+            emu.feature_flags() = FeatureFlags::CreateForTesting({S::DEVICESKINOVERLAY});
+        }
+        HardwareConfig hw{};
+        hw.hw_device_name = c.device_name;
+        hw.hw_resizable_configs = c.resizable_configs;
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(c.api));
+        EXPECT_CALL(emu.mock_avd(), SkinName()).WillRepeatedly(Return(c.skin_name));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), Not(HasSubstr("device_skin_overlay="))));
     }
 }
 

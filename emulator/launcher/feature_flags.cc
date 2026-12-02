@@ -137,7 +137,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::GNSS_GRPC_V1:
     case S::MIGRATABLE_SNAPSHOT_SAVE:
     case S::ANDROIDBOOT_PROPS:
-    case S::DEVICESKINOVERLAY:
     case S::ANDROIDBOOT_PROPS2:
     case S::BLUETOOTH_EMULATION:
     case S::DEVICESTATE_ON_BOOT:

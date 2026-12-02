@@ -157,6 +157,11 @@ struct AvdExtendedUniverse : public AvdUniverse {
     // boot complete (also re-fired after a snapshot load).
     void StartGuestMultiDisplayService();
 
+    // Enables `com.android.*.emulation.<device>` runtime resource overlays over
+    // ADB on boot complete (and after snapshot load) for Pixel/Automotive
+    // profiles with DeviceSkinOverlay enabled.
+    void EnableDeviceSkinOverlay();
+
     // Publishes `Settings.Global` `display_features` over ADB on boot complete
     // (and after snapshot load) for standalone hinge-based foldable AVDs so
     // Jetpack WindowManager exposes the configured FoldingFeature.

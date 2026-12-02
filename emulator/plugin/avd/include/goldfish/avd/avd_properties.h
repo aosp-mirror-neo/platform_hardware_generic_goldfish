@@ -64,6 +64,9 @@ struct AvdProperties {
     // VAAPI render node for hardware video decoding on Linux; empty = the
     // FFmpeg default (/dev/dri/renderD128).
     std::string vaapi_device;
+    /// Device skin RRO overlay suffix to enable on boot (e.g.
+    /// "pixel_9_pro_fold"), or empty when disabled.
+    std::string device_skin_overlay;
 
     android::goldfish::HardwareConfig hw_config;
 };

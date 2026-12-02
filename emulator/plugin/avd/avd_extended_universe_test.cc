@@ -471,5 +471,143 @@ TEST_F(AvdExtendedUniverseTest,
     }
 }
 
+TEST_F(AvdExtendedUniverseTest, BootCompleteAndPostLoadEnableDeviceSkinOverlay) {
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/37);
+    props->device_skin_overlay = "pixel_9_pro_fold";
+
+    absl::Mutex mu;
+    std::vector<std::string> commands;
+    absl::Notification first_ran;
+    absl::Notification second_ran;
+    std::shared_ptr<async::EventLoop> adb_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+    ASSERT_NE(adb_loop, nullptr);
+    auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+            [&](const std::string& command) {
+                const absl::MutexLock lock(&mu);
+                commands.push_back(command);
+                if (commands.size() == 1) {
+                    first_ran.Notify();
+                } else if (commands.size() == 2) {
+                    second_ran.Notify();
+                }
+                return absl::OkStatus();
+            },
+            adb_loop);
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+    universe->GetGuestStatus().SetBootComplete(absl::Now());
+    ASSERT_TRUE(first_ran.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+    ASSERT_TRUE(second_ran.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    universe.reset();
+    adb_loop.reset();
+
+    const absl::MutexLock lock(&mu);
+    ASSERT_EQ(commands.size(), 2u);
+    for (const std::string& cmd : commands) {
+        EXPECT_THAT(cmd, ::testing::HasSubstr("cmd overlay list"));
+        EXPECT_THAT(cmd, ::testing::HasSubstr("com.*.pixel_9_pro_fold)"));
+        EXPECT_THAT(cmd,
+                    ::testing::HasSubstr("cmd overlay enable-exclusive --user current --category"));
+        EXPECT_THAT(cmd, ::testing::HasSubstr("cmd overlay enable-exclusive --user 0 --category"));
+    }
+}
+
+TEST_F(AvdExtendedUniverseTest, BootCompleteSkipsInvalidDeviceSkinOverlay) {
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/37);
+    props->device_skin_overlay = "pixel_9;rm -rf /";
+
+    absl::Mutex mu;
+    std::vector<std::string> commands;
+    std::shared_ptr<async::EventLoop> adb_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+    ASSERT_NE(adb_loop, nullptr);
+    auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+            [&](const std::string& command) {
+                const absl::MutexLock lock(&mu);
+                commands.push_back(command);
+                return absl::OkStatus();
+            },
+            adb_loop);
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+    universe->GetGuestStatus().SetBootComplete(absl::Now());
+    absl::Notification flushed;
+    ASSERT_THAT(adb_loop->Post([&flushed] { flushed.Notify(); }), IsOk());
+    ASSERT_TRUE(flushed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    universe.reset();
+    adb_loop.reset();
+
+    const absl::MutexLock lock(&mu);
+    EXPECT_THAT(commands, ::testing::IsEmpty());
+}
+
+TEST_F(AvdExtendedUniverseTest, BootCompleteAndPostLoadCoalesceDeviceSkinOverlay) {
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/37);
+    props->device_skin_overlay = "pixel_9_pro_fold";
+
+    absl::Mutex mu;
+    std::vector<std::string> commands;
+    absl::Notification blocker_started;
+    absl::Notification release_blocker;
+    std::shared_ptr<async::EventLoop> adb_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop"));
+    ASSERT_NE(adb_loop, nullptr);
+    auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+            [&](const std::string& command) {
+                {
+                    const absl::MutexLock lock(&mu);
+                    commands.push_back(command);
+                }
+                if (command == "blocker") {
+                    blocker_started.Notify();
+                    release_blocker.WaitForNotificationWithTimeout(absl::Seconds(5));
+                }
+                return absl::OkStatus();
+            },
+            adb_loop);
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr, std::move(adb_shell));
+
+    // Hold the AdbShellRunner worker busy so both boot-complete jobs enqueue
+    // behind it and coalesce under the "device_skin_overlay" key.
+    universe->GetAdbShell()->Run({"blocker"}, adb::AdbShellRunner::kQuickRetry, "",
+                                 [](const absl::Status&) {});
+    ASSERT_TRUE(blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    universe->GetGuestStatus().SetBootComplete(absl::Now());
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+
+    release_blocker.Notify();
+    for (int i = 0; i < 3; ++i) {
+        absl::Notification flushed;
+        ASSERT_THAT(adb_loop->Post([&flushed] { flushed.Notify(); }), IsOk());
+        ASSERT_TRUE(flushed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    }
+
+    universe.reset();
+    adb_loop.reset();
+
+    const absl::MutexLock lock(&mu);
+    ASSERT_EQ(commands.size(), 2u);
+    EXPECT_EQ(commands[0], "blocker");
+    EXPECT_THAT(commands[1], ::testing::HasSubstr("com.*.pixel_9_pro_fold)"));
+}
+
 }  // namespace
 }  // namespace goldfish::avd
