@@ -594,6 +594,7 @@ cc_library(
     name = "logging",
     srcs = ["logging.cc"],
     hdrs = ["logging.h"],
+    tags = ["no-tidy"],
     deps = [
         "//emulator/launcher/cmdline",
         "//emulator/libs/logging:color_log_sink",
@@ -1020,6 +1021,7 @@ cc_library(
     name = "launcher_lib",
     srcs = ["launcher.cc"],
     hdrs = ["launcher.h"],
+    tags = ["no-tidy"],
     deps = [
         ":avd_session_lock",
         ":constants",
@@ -1116,16 +1118,20 @@ alias(
 )
 
 cc_library(
-    name = "emulator_main",
-    srcs = ["main.cc"],
+    name = "main_lib",
+    srcs = ["main_lib.cc"],
+    hdrs = ["main_lib.h"],
     deps = [
+        ":avd",
         ":feature_flags",
         ":feature_pattern_downloader",
         ":gpu_info",
         ":gpu_selection",
         ":host_info",
+        ":input_paths",
         ":launcher_crash_annotations",
         ":launcher_lib",
+        ":logging",
         ":prelaunch",
         ":trampoline",
         "//emulator/crashreport:crash_annotations",
@@ -1134,35 +1140,54 @@ cc_library(
         "//emulator/crashreport:log_sanitizer",
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:libuv_process_launcher",
+        "//emulator/libs/async:libuv_signal_handlers",
+        "//emulator/libs/async:libuv_sockets",
         "//emulator/libs/file",
         "//emulator/libs/file:private_dir",
         "//emulator/libs/fsimage:qcow2",
-        "//emulator/libs/logging:studio_log_sink",
         "//emulator/libs/metrics:configure_metrics_writer",
+        "//emulator/libs/metrics:metrics_reporter",
         "//emulator/libs/metrics:studio_config",
+        "//emulator/libs/storage",
         "//emulator/libs/system",
         "//emulator/libs/system:fd_util",
         "//emulator/libs/update_check",
-        "//emulator/telnet:legacy_console_controller",
         "//emulator/tools:aemu_version",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/debugging:failure_signal_handler",
-        "@abseil-cpp//absl/debugging:symbolize",
-        "@abseil-cpp//absl/flags:flag",
-        "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/log",
-        "@abseil-cpp//absl/log:initialize",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/time",
         "@qemu//:qemu-version-header",
     ],
-    alwayslink = True,
+)
+
+cc_test(
+    name = "main_test",
+    size = "small",
+    srcs = ["main_test.cc"],
+    deps = [
+        ":main_lib",
+        "//emulator/launcher/launch_qemu:snapshot_device",
+        "//emulator/libs/file",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/log:globals",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+    ],
 )
 
 cc_binary_with_manifest(
     # This is the launcher binary but we want the name of the executable created to be "emulator" to match the legacy emulator release.
     name = "emulator",
+    srcs = ["main.cc"],
     data = [
         ":advanced_features",
         ":android-device-hub",
@@ -1187,17 +1212,30 @@ cc_binary_with_manifest(
         "//conditions:default": [],
     }),
     visibility = ["//visibility:public"],
-    deps = [":emulator_main"],
+    deps = [
+        ":main_lib",
+        "//emulator/libs/logging:studio_log_sink",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/debugging:symbolize",
+        "@abseil-cpp//absl/log:initialize",
+    ],
 )
 
 cc_binary_with_manifest(
     name = "emulator_launcher_test_bin",
     testonly = True,
+    srcs = ["main.cc"],
     linkopts = select({
         "@platforms//os:macos": ["-undefined error"],
         "//conditions:default": [],
     }),
-    deps = [":emulator_main"],
+    deps = [
+        ":main_lib",
+        "//emulator/libs/logging:studio_log_sink",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/debugging:symbolize",
+        "@abseil-cpp//absl/log:initialize",
+    ],
 )
 
 py_test(
@@ -1425,6 +1463,7 @@ clang_tidy_test(
     targets = [
         ":avd",
         ":avd_session_lock",
+        ":emulator_launcher_test_bin",
         ":exit_classifier",
         ":exit_classifier_test",
         ":feature_flags",
@@ -1436,6 +1475,7 @@ clang_tidy_test(
         ":launch_device_hub",
         ":launcher_crash_annotations",
         ":launcher_crash_annotations_test",
+        ":main_lib",
         ":output_buffer",
         ":prelaunch",
         ":trampoline",
