@@ -15,21 +15,18 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string_view>
 
 #include "android/camera/camera_image_provider_api.h"
 #include "goldfish/devices/camera/camera_protocol_base.h"
-#include "goldfish/devices/camera/gralloc_details.h"
 
 namespace goldfish::devices::camera {
 
-using imaging::AndroidPixelFormat;
-using imaging::ImageFormat;
 using namespace std::string_view_literals;
 
 struct CameraDeviceBase : public CameraProtocolBase {
-    CameraDeviceBase(SocketPtr socket, void* imageProvider, const CameraImageProviderVtbl& vtbl,
-                     GrallocDetailsPtr grallocDetails);
+    CameraDeviceBase(SocketPtr socket, void* imageProvider, const CameraImageProviderVtbl& vtbl);
 
     ~CameraDeviceBase() override;
 
@@ -41,12 +38,9 @@ struct CameraDeviceBase : public CameraProtocolBase {
     bool captureImpl(const CameraImageProviderCaptureOpts& opts,
                      const CameraImageProviderStreamCaptureInfo* scis, const size_t scisSize);
     void stopCapturingImpl() const;
-    ImageFormat getImageFormatFromAndroid(AndroidPixelFormat) const;
-    bool isRangeValid(std::string_view handleStr, size_t size) const;
-    int transferImage(std::string_view handleStr, const imaging::ImageRef& img) const;
 
     virtual int imageSink(const CameraImageProviderStreamCaptureInfo& sci,
-                          const void* framebufferPtr, size_t framebufferSize);
+                          const void* framebufferPtr, size_t framebufferSize) = 0;
 
   private:
     static int imageSinkStatic(void* that, const CameraImageProviderStreamCaptureInfo* sci,
@@ -54,7 +48,6 @@ struct CameraDeviceBase : public CameraProtocolBase {
 
     void* const mImageProvider;
     const CameraImageProviderVtbl& mImageProviderVtbl;
-    const GrallocDetailsPtr mGrallocDetails;
 };
 
 }  // namespace goldfish::devices::camera

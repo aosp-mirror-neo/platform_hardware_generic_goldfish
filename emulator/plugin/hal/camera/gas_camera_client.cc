@@ -68,8 +68,11 @@ GasCameraClient::GasCameraClient(SocketPtr socket, void* const image_provider,
                                  const CameraImageProviderVtbl* const vtbl,
                                  GrallocDetailsPtr gralloc_details,
                                  std::vector<CameraImageProviderRect> supported_frame_sizes)
-        : CameraDeviceBase(std::move(socket), image_provider, *vtbl, std::move(gralloc_details))
-        , supported_frame_sizes_(std::move(supported_frame_sizes)) {}
+        : CameraDeviceBase(std::move(socket), image_provider, *vtbl)
+        , gralloc_details_(std::move(gralloc_details))
+        , supported_frame_sizes_(std::move(supported_frame_sizes)) {
+    DCHECK(gralloc_details_);
+}
 
 GasCameraClient::~GasCameraClient() {
     Stop();
@@ -252,7 +255,7 @@ void GasCameraClient::Capture(const std::string_view params) {
 
     const std::string_view offset_str = *maybe_offset_str;
 
-    if (!isRangeValid(offset_str, format_spec.guest_frame_size)) {
+    if (!gralloc_details_->IsRangeValid(offset_str, format_spec.guest_frame_size)) {
         sendResponse(/*okko=*/false, FormatInvalidParameterError(kParamOffset, offset_str));
         return;
     }
@@ -360,8 +363,8 @@ int GasCameraClient::imageSink(const CameraImageProviderStreamCaptureInfo& sci,
         return -1;
     }
 
-    return transferImage(ctx.offset_str, ImageRef(static_cast<ImageFormat>(cfg.format), size_rect,
-                                                  out_ptr, out_size));
+    return gralloc_details_->Transfer(ctx.offset_str, ImageRef(static_cast<ImageFormat>(cfg.format),
+                                                               size_rect, out_ptr, out_size));
 }
 
 void GasCameraClient::Stop() {

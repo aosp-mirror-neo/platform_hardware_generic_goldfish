@@ -59,8 +59,9 @@ class GasCameraClient : public CameraDeviceBase {
     void Stop();
 
     const CameraImageProviderStreamConfig* EnsureStreamConfig(uint16_t width, uint16_t height,
-                                                              ImageFormat format);
+                                                              imaging::ImageFormat format);
 
+    const GrallocDetailsPtr gralloc_details_;
     const std::vector<CameraImageProviderRect> supported_frame_sizes_;
     std::vector<CameraImageProviderStreamConfig> stream_cfgs_;
     std::vector<uint8_t> conversion_buffer_;
