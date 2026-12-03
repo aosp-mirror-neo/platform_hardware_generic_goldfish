@@ -51,9 +51,7 @@ constexpr std::string_view kFlagSdk = "--sdk";
 constexpr std::string_view kFlagNoMetrics = "--no-metrics";
 constexpr std::string_view kCommandDevice = "device";
 constexpr std::string_view kCommandHub = "hub";
-constexpr std::string_view kEnvExtendedControls = "AEMU_EXTENDED_CONTROLS";
 constexpr std::string_view kEnvDiscoveryDir = "ANDROID_EMULATOR_DISCOVERY_DIR";
-constexpr std::string_view kEnabledValue = "1";
 #ifdef _WIN32
 constexpr char kPathListSeparator = ';';
 #else
@@ -184,9 +182,7 @@ absl::StatusOr<::goldfish::async::LaunchConfig> BuildLaunchConfig(const LaunchOp
     LOG(INFO) << "Launching Android Device Hub via Android CLI: "
               << options.android_cli_binary.string() << " " << absl::StrJoin(args, " ");
 
-    absl::flat_hash_map<std::string, std::string> env = {
-        {std::string(kEnvExtendedControls), std::string(kEnabledValue)},
-    };
+    absl::flat_hash_map<std::string, std::string> env;
     if (!options.discovery_directory.empty()) {
         env.emplace(std::string(kEnvDiscoveryDir), options.discovery_directory.string());
     }

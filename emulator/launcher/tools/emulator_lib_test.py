@@ -411,9 +411,9 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
                 "12344",
             ],
         )
-        self.assertEqual(
-            mock_subprocess.call_args.kwargs["env"]["AEMU_EXTENDED_CONTROLS"],
-            "1",
+        self.assertNotIn(
+            "AEMU_EXTENDED_CONTROLS",
+            mock_subprocess.call_args.kwargs["env"],
         )
         self.assertIsNotNone(runner.device_hub)
 

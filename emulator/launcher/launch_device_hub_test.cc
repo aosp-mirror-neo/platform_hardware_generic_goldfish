@@ -40,6 +40,7 @@ using ::testing::_;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Key;
 using ::testing::Not;
 using ::testing::Pair;
@@ -70,7 +71,7 @@ TEST(LaunchDeviceHubTest, BuildsConfigWithSdkNoMetricsInheritedEnvAndDiscoveryDi
     EXPECT_THAT(config->args,
                 ElementsAre("--sdk", sdk_dir.string(), "--no-metrics", "device", "hub"));
     EXPECT_TRUE(config->inherit_environment);
-    EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
+    EXPECT_THAT(config->environment, Not(Contains(Key("AEMU_EXTENDED_CONTROLS"))));
     EXPECT_THAT(config->environment,
                 Contains(Pair("ANDROID_EMULATOR_DISCOVERY_DIR", discovery_dir.string())));
     EXPECT_TRUE(config->new_process_group);
@@ -85,8 +86,7 @@ TEST(LaunchDeviceHubTest, OmitsOptionalSdkNoMetricsAndDiscoveryDirWhenUnset) {
 
     EXPECT_THAT(config->args, ElementsAre("device", "hub"));
     EXPECT_TRUE(config->inherit_environment);
-    EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
-    EXPECT_THAT(config->environment, Not(Contains(Key("ANDROID_EMULATOR_DISCOVERY_DIR"))));
+    EXPECT_THAT(config->environment, IsEmpty());
     EXPECT_EQ(config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kNone);
 }
 

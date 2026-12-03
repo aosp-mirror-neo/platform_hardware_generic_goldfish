@@ -633,8 +633,8 @@ TEST_F(LauncherTest, LaunchesDeviceHubViaAndroidCliAndKeepsEmulatorRunningOnDeta
                 testing::Field(&::goldfish::async::LaunchConfig::stdio_mode,
                                ::goldfish::async::LaunchConfig::StdioMode::kPipe),
                 testing::Field(&::goldfish::async::LaunchConfig::environment,
-                               testing::AllOf(testing::Contains(
-                                                      testing::Pair("AEMU_EXTENDED_CONTROLS", "1")),
+                               testing::AllOf(testing::Not(testing::Contains(
+                                                      testing::Key("AEMU_EXTENDED_CONTROLS"))),
                                               testing::Contains(testing::Pair(
                                                       "ANDROID_EMULATOR_DISCOVERY_DIR",
                                                       user_paths.discovery_directory.string()))))),

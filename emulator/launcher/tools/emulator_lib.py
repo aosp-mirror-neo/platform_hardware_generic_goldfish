@@ -670,16 +670,13 @@ class EmulatorRunner:
         if serial_port is not None:
             device_hub_cmd.extend(["--emulator-serial-port", str(serial_port)])
 
-        device_hub_env = self.env.copy()
-        device_hub_env["AEMU_EXTENDED_CONTROLS"] = "1"
-
         logging.info("Launching: %s", " ".join(device_hub_cmd))
         try:
             self.device_hub = await asyncio.create_subprocess_exec(
                 *device_hub_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=device_hub_env,
+                env=self.env,
             )
             self.register_process(self.device_hub, "android-device-hub")
             self.start_background_task(
