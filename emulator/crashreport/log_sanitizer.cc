@@ -18,8 +18,10 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/ascii.h"
@@ -45,26 +47,33 @@ constexpr auto kSensitiveKeys = std::to_array<std::string_view>({
     "avd-name",
     "ca-root",
     "cert",
+    "data",
     "discovery-dir",
     "dump-perf-stat-path",
     "encryption-key",
     "file",
+    "filename",
     "google-maps-key",
+    "grpc-endpoint",
     "http-proxy",
     "icc-profile",
     "jwt-public-key",
     "key",
     "launcher-dir",
     "logcat-output",
+    "mac-address",
     "metrics-file-path",
     "metrics-spool-dir",
     "metrics-user-id",
+    "passwd",
     "password",
     "path",
     "phone-number",
     "proxy",
     "secret",
+    "serialno",
     "snapshot",
+    "snapshot-directory",
     "snapshot-name",
     "tls-ca",
     "tls-cer",
@@ -72,6 +81,7 @@ constexpr auto kSensitiveKeys = std::to_array<std::string_view>({
     "tmp-dir",
     "token",
     "user-id",
+    "ws-endpoint",
 });
 static_assert(std::ranges::is_sorted(kSensitiveKeys));
 
@@ -85,15 +95,21 @@ constexpr auto kSensitiveCliFlags = std::to_array<std::string_view>({
     "append-userspace-opt",
     "avd",
     "avd-id",
+    "bios",
     "cache",
+    "cdrom",
     "charmap",
     "check-snapshot-loadable",
     "code-profile",
+    "d",
     "data",
     "datadir",
     "dns-server",
+    "dtb",
     "dump-audio",
     "encryption-key",
+    "fda",
+    "fdb",
     "gnss-file-path",
     "google-maps-key",
     "gps",
@@ -101,15 +117,24 @@ constexpr auto kSensitiveCliFlags = std::to_array<std::string_view>({
     "grpc-tls-ca",
     "grpc-tls-cer",
     "grpc-tls-key",
+    "hda",
+    "hdb",
+    "hdc",
+    "hdd",
     "http-proxy",
     "icc-profile",
     "id",
     "image",
     "initdata",
+    "initrd",
     "kernel",
+    "l",
     "loadvm",
     "logcat-output",
+    "mac-address",
+    "metrics-session-id",
     "metrics-to-file",
+    "mtdblock",
     "name",
     "net-socket",
     "net-tap",
@@ -120,24 +145,30 @@ constexpr auto kSensitiveCliFlags = std::to_array<std::string_view>({
     "onion",
     "packet-streamer-endpoint",
     "perf-stat",
+    "pflash",
     "phone-number",
+    "pidfile",
     "prop",
     "qemu",
     "qemu-top-dir",
     "radio",
     "ramdisk",
     "read-only-snapshot",
+    "readconfig",
     "record-session",
     "report-console",
     "save-path",
     "savevm",
+    "sd",
     "sdcard",
+    "serialno",
     "shell-serial",
     "sim-access-rules-file",
     "skin",
     "skindir",
     "snapshot",
     "snapstorage",
+    "spice",
     "stdouterr-file",
     "studio-params",
     "sysdir",
@@ -151,12 +182,14 @@ constexpr auto kSensitiveCliFlags = std::to_array<std::string_view>({
     "vmnet-end-address",
     "vmnet-start-address",
     "vmnet-subnet-mask",
+    "vnc",
     "wifi-mac-address",
     "wifi-socket",
     "wifi-tap",
     "wifi-tap-script-down",
     "wifi-tap-script-up",
     "wifi-user-mode-options",
+    "writeconfig",
 });
 static_assert(std::ranges::is_sorted(kSensitiveCliFlags));
 
@@ -204,6 +237,7 @@ static_assert(std::ranges::is_sorted(kNonNameSnapshotWords));
 
 // QEMU options whose argument is a comma-separated `key=value` list.
 constexpr auto kQemuOptionListFlags = std::to_array<std::string_view>({
+    "audiodev",
     "blockdev",
     "chardev",
     "device",
@@ -245,13 +279,25 @@ bool IsSensitiveCliFlagToken(std::string_view token) {
     return ContainsNormalizedSorted(kSensitiveCliFlags, token, /*underscore_to_hyphen=*/true);
 }
 
+bool IsOptionalArgSensitiveCliFlag(std::string_view token) {
+    return absl::EqualsIgnoreCase(token, "-snapshot") ||
+           absl::EqualsIgnoreCase(token, "--snapshot");
+}
+
 // A bare `key=value` pair is a property, as in structured crash annotations
 // (`image=PLAY_STORE_KIND`, `vendor=0x10de`), so CLI flag names only count when
 // the key is written as a flag (`-image=...`).
 bool IsSensitiveKeyName(std::string_view key, bool written_as_flag) {
-    return ContainsNormalizedSorted(kSensitiveKeys, key, /*underscore_to_hyphen=*/true) ||
-           (written_as_flag &&
-            ContainsNormalizedSorted(kSensitiveCliFlags, key, /*underscore_to_hyphen=*/true));
+    if (ContainsNormalizedSorted(kSensitiveKeys, key, /*underscore_to_hyphen=*/true) ||
+        (written_as_flag &&
+         ContainsNormalizedSorted(kSensitiveCliFlags, key, /*underscore_to_hyphen=*/true))) {
+        return true;
+    }
+    if (const size_t dot = key.rfind('.'); dot != std::string_view::npos) {
+        return ContainsNormalizedSorted(kSensitiveKeys, key.substr(dot + 1),
+                                        /*underscore_to_hyphen=*/true);
+    }
+    return false;
 }
 
 // Fast single-pass filter returning false when `message` lacks any character
@@ -307,7 +353,7 @@ bool HasDrivePrefix(std::string_view token) {
 }
 
 bool StartsLikePath(std::string_view token) {
-    if (token.empty()) {
+    if (token.empty() || token == "/dev/null") {
         return false;
     }
     if (token[0] == '/' && token.size() > 1 && token[1] != '/') {
@@ -401,13 +447,47 @@ bool LooksLikePathContinuation(std::string_view core_token) {
 }
 
 bool HasUrlCredentials(std::string_view token) {
-    const size_t scheme_end = token.find("://");
-    if (scheme_end == std::string_view::npos) {
+    size_t pos = 0;
+    while (true) {
+        const size_t scheme_end = token.find("://", pos);
+        if (scheme_end == std::string_view::npos) {
+            return false;
+        }
+        const std::string_view rest = token.substr(scheme_end + 3);
+        const size_t delim = rest.find_first_of("/?#\t ");
+        if (rest.substr(0, delim).contains('@')) {
+            return true;
+        }
+        pos = scheme_end + 3;
+    }
+}
+
+bool HasWindowsDriveRelativePrefix(std::string_view val) {
+    return val.size() >= 2 && absl::ascii_isalpha(static_cast<unsigned char>(val[0])) &&
+           val[1] == ':';
+}
+
+bool HasUrlSchemePrefix(std::string_view val) {
+    const size_t scheme_end = val.find("://");
+    if (scheme_end == std::string_view::npos || scheme_end == 0) {
         return false;
     }
-    const std::string_view rest = token.substr(scheme_end + 3);
-    const size_t slash = rest.find('/');
-    return rest.substr(0, slash).find('@') != std::string_view::npos;
+    return std::ranges::all_of(val.substr(0, scheme_end), [](unsigned char c) {
+        return absl::ascii_isalnum(c) || c == '+' || c == '-' || c == '.';
+    });
+}
+
+bool StartsLikeArgvPathOrUrl(std::string_view val) {
+    return StartsLikePath(val) || val.starts_with("//") || HasWindowsDriveRelativePrefix(val) ||
+           HasUrlSchemePrefix(val);
+}
+
+bool IsSafeNonPathSlashKey(std::string_view key) {
+    return absl::EqualsIgnoreCase(key, "build_fingerprint") ||
+           absl::EqualsIgnoreCase(key, "build-fingerprint") ||
+           absl::EqualsIgnoreCase(key, "timezone") ||
+           absl::EqualsIgnoreCase(key, "host_timezone") ||
+           absl::EqualsIgnoreCase(key, "host-timezone");
 }
 
 bool IsLeadingWrapper(char ch) {
@@ -487,7 +567,8 @@ bool IsSensitiveValueToken(std::string_view value) {
 // Appends `segment`, redacting its value when sensitive. Returns the original
 // text of the redacted value, or nullopt when the segment was kept.
 std::optional<std::string_view> AppendSanitizedSingleKeyValue(std::string_view segment,
-                                                              std::string* out) {
+                                                              std::string* out,
+                                                              bool allow_nested_flag) {
     const size_t eq = segment.find('=');
     if (eq == std::string_view::npos || eq == 0) {
         if (!IsSensitiveValueToken(segment)) {
@@ -517,6 +598,11 @@ std::optional<std::string_view> AppendSanitizedSingleKeyValue(std::string_view s
         absl::StrAppend(out, segment.substr(0, eq + 1), kRedactedPlaceholder);
         return val;
     }
+    if (allow_nested_flag && written_as_flag && val.contains('=') &&
+        !StartsLikeArgvPathOrUrl(val)) {
+        absl::StrAppend(out, segment.substr(0, eq + 1));
+        return AppendSanitizedSingleKeyValue(val, out, /*allow_nested_flag=*/false);
+    }
     absl::StrAppend(out, segment);
     return std::nullopt;
 }
@@ -543,7 +629,8 @@ CoreTokenResult AppendSanitizedCoreToken(std::string_view core, std::string* out
             if (i > 0) {
                 out->push_back(',');
             }
-            result.redacted_value = AppendSanitizedSingleKeyValue(segments[i], out);
+            result.redacted_value =
+                    AppendSanitizedSingleKeyValue(segments[i], out, /*allow_nested_flag=*/true);
         }
         return result;
     }
@@ -915,6 +1002,7 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
     out.reserve(message.size());
 
     bool redact_next_flag_arg = false;
+    bool redact_next_flag_optional = false;
     bool snapshot_action_context = false;
 
     for (size_t i = 0; i < spans.size(); ++i) {
@@ -933,6 +1021,7 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
                 absl::StrAppend(&out, std::string_view(&quote, 1), kRedactedPlaceholder,
                                 std::string_view(&quote, 1), trailing);
                 redact_next_flag_arg = false;
+                redact_next_flag_optional = false;
                 continue;
             }
             AppendSanitizedQuotedSpan(span.text, &out);
@@ -941,8 +1030,16 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
 
         const TokenParts parts = SplitTokenPunctuation(span.text);
         if (redact_next_flag_arg) {
+            const bool optional_arg = redact_next_flag_optional;
             redact_next_flag_arg = false;
-            if (!parts.core.empty() && parts.core != kDefaultBootSnapshot) {
+            redact_next_flag_optional = false;
+            const size_t eq = parts.core.find('=');
+            const std::string_view flag_prefix = (eq != std::string_view::npos && eq > 0)
+                                                         ? parts.core.substr(0, eq)
+                                                         : parts.core;
+            const bool yield_to_flag = LooksLikeCliFlag(flag_prefix) &&
+                                       (optional_arg || IsSensitiveCliFlagToken(flag_prefix));
+            if (!parts.core.empty() && !yield_to_flag && parts.core != kDefaultBootSnapshot) {
                 const size_t extra =
                         StartsLikePath(parts.core) ? CountSpacedPathContinuation(spans, i) : 0;
                 const TokenParts end_parts = SplitTokenPunctuation(spans[i + extra].text);
@@ -969,13 +1066,15 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
         if (IsSensitiveCliFlagToken(parts.core)) {
             absl::StrAppend(&out, parts.prefix, parts.core, parts.suffix);
             redact_next_flag_arg = true;
+            redact_next_flag_optional = IsOptionalArgSensitiveCliFlag(parts.core);
             continue;
         }
 
         const std::string_view prev_word = LastWordBefore(out);
         const bool prev_had_colon =
                 i > 0 && !spans[i - 1].text.empty() && spans[i - 1].text.back() == ':';
-        if (PrecedingWordExpectsSensitiveName(prev_word, prev_had_colon || snapshot_action_context,
+        if (!LooksLikeCliFlag(parts.core) &&
+            PrecedingWordExpectsSensitiveName(prev_word, prev_had_colon || snapshot_action_context,
                                               parts.core)) {
             absl::StrAppend(&out, parts.prefix, kRedactedPlaceholder, parts.suffix);
             snapshot_action_context = false;
@@ -1006,6 +1105,194 @@ std::string SanitizeLogMessageForCrashAnnotation(std::string_view message) {
     }
 
     return out;
+}
+
+namespace {
+
+bool LooksLikeArgvFlag(std::string_view arg) {
+    return arg.size() >= 2 && arg[0] == '-' &&
+           !absl::ascii_isdigit(static_cast<unsigned char>(arg[1])) && !arg.contains(',') &&
+           std::ranges::none_of(arg, [](unsigned char c) { return absl::ascii_isspace(c); });
+}
+
+bool LooksLikeArgvFilesystemPath(std::string_view val) {
+    if (val.empty() || val == "/dev/null" || val == "stdio") {
+        return false;
+    }
+    const bool attached_short_flag_drive =
+            val.size() >= 4 && val[0] == '-' &&
+            absl::ascii_isalpha(static_cast<unsigned char>(val[1])) &&
+            HasWindowsDriveRelativePrefix(val.substr(2));
+    return HasWindowsDriveRelativePrefix(val) || attached_short_flag_drive || val.contains('/') ||
+           val.contains('\\');
+}
+
+bool LooksLikeNestedArgvOption(std::string_view key, std::string_view val) {
+    if (StartsLikeArgvPathOrUrl(val)) {
+        return false;
+    }
+    const size_t inner_eq = val.find('=');
+    if (inner_eq == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view inner_key = val.substr(0, inner_eq);
+    if (LooksLikeArgvFilesystemPath(inner_key)) {
+        return false;
+    }
+    return val.contains(',') || !LooksLikeArgvFilesystemPath(val.substr(inner_eq + 1)) ||
+           IsSensitiveKeyName(inner_key, /*written_as_flag=*/false) ||
+           ContainsNormalizedSorted(kQemuOptionListFlags, key, /*underscore_to_hyphen=*/false) ||
+           absl::EqualsIgnoreCase(key, "vmodule");
+}
+
+std::string_view ExtractArgv0Basename(std::string_view path) {
+    const size_t sep = path.find_last_of("/\\");
+    return sep == std::string_view::npos ? path : path.substr(sep + 1);
+}
+
+std::string SanitizeArgvCommaBundle(std::string_view bundle);
+
+std::string SanitizeArgvToken(std::string_view token, bool is_top_level) {
+    if (token.empty()) {
+        return "";
+    }
+    if (token.starts_with('@') && token.size() > 1) {
+        return std::string(kRedactedPlaceholder);
+    }
+
+    const size_t eq = token.find('=');
+    const std::string_view flag_prefix =
+            (eq != std::string_view::npos && eq > 0) ? token.substr(0, eq) : token;
+    const bool is_flag = is_top_level && LooksLikeArgvFlag(flag_prefix);
+    if (is_top_level && !is_flag && token.contains(',') && token.contains('=')) {
+        return SanitizeArgvCommaBundle(token);
+    }
+    if (LooksLikeArgvFilesystemPath(flag_prefix) || HasUrlCredentials(flag_prefix)) {
+        return std::string(kRedactedPlaceholder);
+    }
+
+    if (eq != std::string_view::npos && eq > 0) {
+        const std::string_view raw_key = token.substr(0, eq);
+        std::string_view key = raw_key;
+        while (key.starts_with('-')) {
+            key.remove_prefix(1);
+        }
+        const std::string_view val = token.substr(eq + 1);
+        if (absl::EqualsIgnoreCase(key, "snapshot") ||
+            absl::EqualsIgnoreCase(key, "snapshot_name") ||
+            absl::EqualsIgnoreCase(key, "snapshot-name")) {
+            if (!val.empty() && val != kDefaultBootSnapshot) {
+                return absl::StrCat(raw_key, "=", kRedactedPlaceholder);
+            }
+            return std::string(token);
+        }
+        const bool redact_key = IsSensitiveKeyName(key, /*written_as_flag=*/is_flag);
+        if (redact_key || HasUrlCredentials(val) || (val.starts_with('@') && val.size() > 1)) {
+            return absl::StrCat(raw_key, "=", kRedactedPlaceholder);
+        }
+        if (is_flag && LooksLikeNestedArgvOption(key, val)) {
+            return absl::StrCat(raw_key, "=", SanitizeArgvCommaBundle(val));
+        }
+        if (LooksLikeArgvFilesystemPath(val) &&
+            !(IsSafeNonPathSlashKey(key) && !val.contains('\\') && !StartsLikeArgvPathOrUrl(val) &&
+              !ContainsKnownHostPathMarker(val))) {
+            return absl::StrCat(raw_key, "=", kRedactedPlaceholder);
+        }
+        return std::string(token);
+    }
+
+    return std::string(token);
+}
+
+std::string SanitizeArgvCommaBundle(std::string_view bundle) {
+    const auto subtokens = SplitQemuCommaOptions(bundle);
+    std::string rebuilt;
+    rebuilt.reserve(bundle.size());
+    for (size_t i = 0; i < subtokens.size(); ++i) {
+        if (i > 0) {
+            rebuilt.push_back(',');
+        }
+        absl::StrAppend(&rebuilt, SanitizeArgvToken(subtokens[i], /*is_top_level=*/false));
+    }
+    return rebuilt;
+}
+
+}  // namespace
+
+std::string SanitizeCommandLineForCrashAnnotation(std::span<const std::string_view> args) {
+    if (args.empty()) {
+        return "";
+    }
+
+    std::string result(ExtractArgv0Basename(args[0]));
+    // True when the previous token was a space-separated sensitive flag
+    // (e.g. `-avd`, `-snapshot`, `-google-maps-key`) whose value is the next
+    // argv token and should be redacted.
+    bool redact_next = false;
+    // True when that preceding sensitive flag takes an optional argument
+    // (e.g. `-snapshot`), so a following non-sensitive flag like `-no-window`
+    // starts a new flag rather than being consumed as its value.
+    bool redact_next_optional = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string_view arg = args[i];
+        if (!result.empty()) {
+            result.push_back(' ');
+        }
+        if (redact_next) {
+            const bool optional_arg = redact_next_optional;
+            redact_next = false;
+            redact_next_optional = false;
+            const size_t eq = arg.find('=');
+            const std::string_view arg_prefix =
+                    (eq != std::string_view::npos && eq > 0) ? arg.substr(0, eq) : arg;
+            const bool yield_to_flag = LooksLikeArgvFlag(arg_prefix) &&
+                                       (optional_arg || IsSensitiveCliFlagToken(arg_prefix));
+            if (!yield_to_flag) {
+                absl::StrAppend(&result, arg == kDefaultBootSnapshot ? arg : kRedactedPlaceholder);
+                continue;
+            }
+        }
+        if (absl::EqualsIgnoreCase(arg, "-qemu") || absl::EqualsIgnoreCase(arg, "--qemu")) {
+            absl::StrAppend(&result, arg);
+            if (i + 1 < args.size()) {
+                absl::StrAppend(&result, " ", kRedactedPlaceholder);
+            }
+            break;
+        }
+        if (LooksLikeArgvFlag(arg) && !arg.contains('=') && IsSensitiveCliFlagToken(arg)) {
+            absl::StrAppend(&result, arg);
+            redact_next = true;
+            redact_next_optional = IsOptionalArgSensitiveCliFlag(arg);
+            continue;
+        }
+        absl::StrAppend(&result, SanitizeArgvToken(arg, /*is_top_level=*/true));
+    }
+    return result;
+}
+
+namespace internal {
+
+std::vector<std::string_view> ArgvToStringViews(int argc, const char* const* argv) {
+    if (argc <= 0 || argv == nullptr) {
+        return {};
+    }
+    std::vector<std::string_view> views;
+    views.reserve(static_cast<size_t>(argc));
+    // Preserve slot 0 for argv[0] even when nullptr so argv[1] is never
+    // promoted into the executable-basename slot and skipped by flag checks.
+    views.emplace_back(argv[0] != nullptr ? argv[0] : "");
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr) {
+            views.emplace_back(argv[i]);
+        }
+    }
+    return views;
+}
+
+}  // namespace internal
+
+std::string SanitizeCommandLineForCrashAnnotation(int argc, const char* const* argv) {
+    return SanitizeCommandLineForCrashAnnotation(internal::ArgvToStringViews(argc, argv));
 }
 
 }  // namespace android::crashreport

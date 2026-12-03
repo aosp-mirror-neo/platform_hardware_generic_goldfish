@@ -1131,6 +1131,7 @@ cc_library(
         "//emulator/crashreport:crash_annotations",
         "//emulator/crashreport:crash_reporter",
         "//emulator/crashreport:crash_system",
+        "//emulator/crashreport:log_sanitizer",
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:libuv_event_loop",
         "//emulator/libs/file",

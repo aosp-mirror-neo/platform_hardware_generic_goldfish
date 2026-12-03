@@ -32,6 +32,8 @@ inline constexpr std::string_view kAnnotationUpdateChannel = "update_channel";
 inline constexpr std::string_view kAnnotationHostArch = "host_arch";
 inline constexpr std::string_view kAnnotationCpuBrand = "cpu_brand";
 inline constexpr std::string_view kAnnotationHostEnv = "host_env";
+// Crashpad annotation key for the sanitized process command line (`argv`).
+inline constexpr std::string_view kAnnotationCmdlineFlags = "cmdline_flags";
 inline constexpr std::string_view kAnnotationAvdSummary = "avd_summary";
 inline constexpr std::string_view kAnnotationSystemImageBuild = "system_image_build";
 inline constexpr std::string_view kAnnotationHypervisor = "hypervisor";
