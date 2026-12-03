@@ -15,6 +15,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -476,12 +478,75 @@ TEST(Kernel, WifiHwsimParamsFollowFeatureFlagsAndApiLevel) {
                                testing::Not(testing::HasSubstr("qemu.wifi="))));
 }
 
-TEST(Kernel, LegacyApiAppendsLogcatConsolepipeToKernelCmdline) {
-    EXPECT_THAT(GetKernelAppend(/*api_level=*/30),
+TEST(Kernel, LegacyApiGatesLogcatConsolepipeOnKernelCmdline) {
+    const auto make_append = [](int api_level, AndroidOptions opts,
+                                std::string_view build_type = "userdebug") {
+        base::TestSystem sys("");
+        FakeEmulator emu(std::move(opts));
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        EXPECT_CALL(emu.mock_avd(), BuildType())
+                .WillRepeatedly(testing::Return(std::string(build_type)));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    std::string logcat_path = "/tmp/logcat.txt";
+    std::string filter = "*:S Zygote:E";
+
+    // Unrequested legacy boot omits androidboot.logcat and androidboot.consolepipe.
+    EXPECT_THAT(make_append(/*api_level=*/30, AndroidOptions{}),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe=")),
+                               testing::Not(testing::HasSubstr("qemu.logcat="))));
+
+    // -logcat-output on userdebug legacy API appends both properties.
+    EXPECT_THAT(make_append(/*api_level=*/30, AndroidOptions{.logcat_output = logcat_path.data()}),
                 testing::AllOf(testing::HasSubstr("androidboot.logcat=*:V"),
                                testing::HasSubstr("androidboot.consolepipe=qemu_pipe,pipe:logcat"),
                                testing::Not(testing::HasSubstr("qemu.logcat="))));
-    EXPECT_THAT(GetKernelAppend(/*api_level=*/31),
+
+    // -logcat alone without -logcat-output omits both properties on legacy APIs.
+    EXPECT_THAT(make_append(/*api_level=*/26, AndroidOptions{.logcat = filter.data()}),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+
+    // -logcat-output (even with -logcat) on a user legacy build omits both properties.
+    EXPECT_THAT(make_append(/*api_level=*/30,
+                            AndroidOptions{.logcat_output = logcat_path.data(),
+                                           .logcat = filter.data()},
+                            /*build_type=*/"user"),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+
+    // Explicit -logcat filter with active -logcat-output on legacy API appends normalized tags and
+    // consolepipe.
+    EXPECT_THAT(
+            make_append(/*api_level=*/26, AndroidOptions{.logcat_output = logcat_path.data(),
+                                                         .logcat = filter.data()}),
+            testing::AllOf(testing::HasSubstr("androidboot.logcat=*:S,Zygote:E"),
+                           testing::HasSubstr("androidboot.consolepipe=qemu_pipe,pipe:logcat")));
+
+    // API 31+ uses bootconfig and never appends androidboot.consolepipe.
+    EXPECT_THAT(make_append(/*api_level=*/31, AndroidOptions{.logcat_output = logcat_path.data()}),
                 testing::AllOf(testing::HasSubstr("bootconfig"),
                                testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
 }

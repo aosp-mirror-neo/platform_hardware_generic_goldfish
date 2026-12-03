@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -66,7 +67,7 @@ TEST(BootProperties, Basic) {
     const auto props = getBootProperties(emu.config(), "lavapipe");
     EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
                            std::pair{"androidboot.hardware", "ranchu"},
-                           std::pair{"androidboot.logcat", "*:V"},
+                           std::pair{"androidboot.logcat", "*:S"},
                            std::pair{"androidboot.debug.hwui.renderer", "skiavk"},
                            std::pair{"androidboot.debug.renderengine.backend", "skiavkthreaded"},
                        }));
@@ -94,20 +95,49 @@ TEST(BootProperties, NoBootAnim) {
 
 TEST(BootProperties, Logcat) {
     base::TestSystem sys("");
-
-    AndroidOptions opts{.logcat = "*:S Zygote:E"};
-    FakeEmulator emu(std::move(opts));
-
     auto hw = HardwareConfig();
-    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
-    EXPECT_CALL(emu.mock_avd(), Name()).Times(1).WillRepeatedly(testing::Return("mock_avd"));
-    EXPECT_CALL(emu.mock_avd(), Arch())
-            .Times(1)
-            .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
+    const auto make_props = [&](AndroidOptions opts, std::string_view build_type = "userdebug") {
+        FakeEmulator emu(std::move(opts));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).Times(1).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .Times(1)
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), BuildType())
+                .WillRepeatedly(testing::Return(std::string(build_type)));
+        return getBootProperties(emu.config(), "lavapipe");
+    };
+
+    std::string filter = "*:S Zygote:E\tActivityManager:I";
+    std::string logcat_path = "/tmp/logcat.txt";
+
+    // Custom -logcat with active -logcat-output replaces spaces and tabs with commas.
+    EXPECT_THAT(make_props(AndroidOptions{.logcat_output = logcat_path.data(),
+                                          .logcat = filter.data()}),
+                testing::IsSupersetOf(std::vector{
+                    std::pair{"androidboot.logcat", "*:S,Zygote:E,ActivityManager:I"}}));
+
+    // -logcat without -logcat-output stays silent because forhvc1 is attached to null.
+    EXPECT_THAT(make_props(AndroidOptions{.logcat = filter.data()}),
+                testing::IsSupersetOf(std::vector{std::pair{"androidboot.logcat", "*:S"}}));
+
+    // -logcat-output without -logcat defaults to *:V on userdebug and eng builds.
+    for (const std::string_view build_type : {"userdebug", "eng"}) {
+        EXPECT_THAT(make_props(AndroidOptions{.logcat_output = logcat_path.data()}, build_type),
+                    testing::IsSupersetOf(std::vector{std::pair{"androidboot.logcat", "*:V"}}));
+    }
+
+    // -logcat-output (even with -logcat) is disabled on user builds, keeping logcat silent.
     EXPECT_THAT(
-            getBootProperties(emu.config(), "lavapipe"),
-            testing::IsSupersetOf(std::vector{std::pair{"androidboot.logcat", "*:S,Zygote:E"}}));
+            make_props(AndroidOptions{.logcat_output = logcat_path.data(), .logcat = filter.data()},
+                       "user"),
+            testing::IsSupersetOf(std::vector{std::pair{"androidboot.logcat", "*:S"}}));
+
+    // Empty -logcat and -logcat-output stay silent.
+    std::string empty;
+    EXPECT_THAT(make_props(AndroidOptions{.logcat_output = empty.data(), .logcat = empty.data()}),
+                testing::IsSupersetOf(std::vector{std::pair{"androidboot.logcat", "*:S"}}));
 }
 
 TEST(BootProperties, VerifiedBootParams) {
@@ -1365,41 +1395,109 @@ TEST(BootProperties, WifiPropsFollowFeatureFlagsAndNoWifiOption) {
     EXPECT_THAT(suppressed, testing::Not(testing::Contains(testing::Key("androidboot.qemu.wifi"))));
 }
 
-TEST(BootProperties, LegacyApiEmitsAndroidbootLogcatAndConsolepipe) {
+TEST(BootProperties, LegacyApiGatesAndroidbootLogcatAndConsolepipe) {
     base::TestSystem sys("");
     auto hw = HardwareConfig();
 
-    for (int api_level : {24, 26, 30}) {
-        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
-        FakeEmulator emu;
+    const auto make_props = [&](int api_level, AndroidOptions opts,
+                                std::string_view build_type = "userdebug") {
+        FakeEmulator emu(std::move(opts));
         EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
         EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
         EXPECT_CALL(emu.mock_avd(), Arch())
                 .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
         EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        EXPECT_CALL(emu.mock_avd(), BuildType())
+                .WillRepeatedly(testing::Return(std::string(build_type)));
+        return getBootProperties(emu.config(), "lavapipe");
+    };
 
-        const auto props = getBootProperties(emu.config(), "lavapipe");
-        EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
-                               std::pair{std::string("androidboot.logcat"), std::string("*:V")},
-                               std::pair{std::string("androidboot.consolepipe"),
-                                         std::string("qemu_pipe,pipe:logcat")},
-                           }));
+    // Unrequested legacy boots omit both properties so `logcat -Q` exits immediately.
+    for (int api_level : {24, 26, 30}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        const auto props = make_props(api_level, AndroidOptions{});
+        EXPECT_THAT(props, testing::Not(testing::Contains(testing::Key("androidboot.logcat"))));
+        EXPECT_THAT(props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
         EXPECT_THAT(props, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
     }
 
-    // API 31+ uses virtconsole (/dev/hvc1) and must not emit androidboot.consolepipe.
-    {
-        FakeEmulator emu;
-        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
-        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
-        EXPECT_CALL(emu.mock_avd(), Arch())
-                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
-        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(31));
+    std::string logcat_path = "/tmp/logcat.txt";
+    std::string filter = "*:W\tFoo:D Bar:I";
+    std::string empty;
 
-        const auto props = getBootProperties(emu.config(), "lavapipe");
-        EXPECT_THAT(props, testing::Contains(std::pair{std::string("androidboot.logcat"),
-                                                       std::string("*:V")}));
-        EXPECT_THAT(props,
+    // Empty options, -logcat alone, and user-build -logcat-output (even with -logcat) omit both
+    // properties on legacy APIs because no host sink is active.
+    {
+        const auto empty_props = make_props(
+                /*api_level=*/26,
+                AndroidOptions{.logcat_output = empty.data(), .logcat = empty.data()});
+        EXPECT_THAT(empty_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.logcat"))));
+        EXPECT_THAT(empty_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
+
+        const auto filter_only_props =
+                make_props(/*api_level=*/26, AndroidOptions{.logcat = filter.data()});
+        EXPECT_THAT(filter_only_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.logcat"))));
+        EXPECT_THAT(filter_only_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
+
+        const auto user_props = make_props(
+                /*api_level=*/26,
+                AndroidOptions{.logcat_output = logcat_path.data(), .logcat = filter.data()},
+                /*build_type=*/"user");
+        EXPECT_THAT(user_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.logcat"))));
+        EXPECT_THAT(user_props,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
+    }
+
+    // -logcat-output on userdebug/eng legacy APIs emits *:V and consolepipe.
+    for (int api_level : {24, 26, 30}) {
+        for (const std::string_view build_type : {"userdebug", "eng"}) {
+            SCOPED_TRACE(absl::StrCat("api_level=", api_level, " build_type=", build_type));
+            const auto props = make_props(
+                    api_level, AndroidOptions{.logcat_output = logcat_path.data()}, build_type);
+            EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
+                                   std::pair{std::string("androidboot.logcat"), std::string("*:V")},
+                                   std::pair{std::string("androidboot.consolepipe"),
+                                             std::string("qemu_pipe,pipe:logcat")},
+                               }));
+            EXPECT_THAT(props, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+        }
+    }
+
+    // Explicit -logcat filter with active -logcat-output on legacy APIs emits normalized tags and
+    // consolepipe.
+    {
+        const auto props = make_props(
+                /*api_level=*/26,
+                AndroidOptions{.logcat_output = logcat_path.data(), .logcat = filter.data()});
+        EXPECT_THAT(
+                props,
+                testing::IsSupersetOf(std::vector{
+                    std::pair{std::string("androidboot.logcat"), std::string("*:W,Foo:D,Bar:I")},
+                    std::pair{std::string("androidboot.consolepipe"),
+                              std::string("qemu_pipe,pipe:logcat")},
+                }));
+    }
+
+    // API 31+ uses virtconsole (/dev/hvc1), defaults to *:S, switches to *:V with -logcat-output,
+    // and never emits androidboot.consolepipe.
+    {
+        const auto silent = make_props(/*api_level=*/31, AndroidOptions{});
+        EXPECT_THAT(silent, testing::Contains(std::pair{std::string("androidboot.logcat"),
+                                                        std::string("*:S")}));
+        EXPECT_THAT(silent,
+                    testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
+
+        const auto active =
+                make_props(/*api_level=*/31, AndroidOptions{.logcat_output = logcat_path.data()});
+        EXPECT_THAT(active, testing::Contains(std::pair{std::string("androidboot.logcat"),
+                                                        std::string("*:V")}));
+        EXPECT_THAT(active,
                     testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
     }
 }

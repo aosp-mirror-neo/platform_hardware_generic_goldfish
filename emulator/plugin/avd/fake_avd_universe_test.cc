@@ -17,8 +17,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -210,27 +213,34 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
     props.hw_config.vm_heapSize = 256_MiB;
 
     const auto map = BuildBootPropertiesMap(props, "back");
-    EXPECT_THAT(
-            map,
-            testing::UnorderedElementsAre(
-                    testing::Pair("qemu.sf.fake_camera", "back"),
-                    testing::Pair("qemu.sf.lcd_density", "420"),
-                    testing::Pair("net.wifi_mac_prefix", "5554"),
-                    testing::Pair("ro.opengles.version", "196609"),
-                    testing::Pair("dalvik.vm.heapsize", "256m"),
-                    testing::Pair("qemu.timezone", "America/Los_Angeles"),
-                    testing::Pair(
-                            "qemu.cmdline",
-                            "androidboot.logcat=*:V androidboot.consolepipe=qemu_pipe,pipe:logcat"),
-                    testing::Pair("qemu.logcat", "start")));
+    EXPECT_THAT(map, testing::UnorderedElementsAre(
+                             testing::Pair("qemu.sf.fake_camera", "back"),
+                             testing::Pair("qemu.sf.lcd_density", "420"),
+                             testing::Pair("net.wifi_mac_prefix", "5554"),
+                             testing::Pair("ro.opengles.version", "196609"),
+                             testing::Pair("dalvik.vm.heapsize", "256m"),
+                             testing::Pair("qemu.timezone", "America/Los_Angeles")));
     EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
 }
 
-TEST(BuildBootPropertiesMapTest, LegacyLogcatBootPropertiesMatchApiBoundary) {
-    for (int api : {24, 30}) {
+TEST(BuildBootPropertiesMapTest, LegacyLogcatBootPropertiesRequireOutputAndMatchApiBoundary) {
+    // Unrequested legacy boots (empty logcat_output) omit qemu.cmdline and qemu.logcat.
+    for (int api : {24, 26, 30}) {
         AvdProperties props;
         props.serial_number = 5554;
         props.avd_api = api;
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.cmdline"))));
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+    }
+
+    // Legacy APIs with logcat_output emit qemu.cmdline and qemu.logcat=start.
+    for (int api : {24, 26, 30}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        props.logcat_output =
+                std::filesystem::path(std::u8string_view(u8"/tmp/测试_🚀_é/logcat.txt"));
         const auto map = BuildBootPropertiesMap(props, "none");
         EXPECT_THAT(
                 map,
@@ -241,10 +251,13 @@ TEST(BuildBootPropertiesMapTest, LegacyLogcatBootPropertiesMatchApiBoundary) {
         EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
     }
 
+    // API 31+ (and unknown API 0) never emit legacy qemud logcat properties even with
+    // logcat_output.
     for (int api : {0, 31, 37}) {
         AvdProperties props;
         props.serial_number = 5554;
         props.avd_api = api;
+        props.logcat_output = "/tmp/logcat.txt";
         const auto map = BuildBootPropertiesMap(props, "none");
         EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.cmdline"))));
         EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
