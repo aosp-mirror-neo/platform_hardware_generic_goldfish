@@ -565,4 +565,26 @@ TEST(AvdInfoDeviceTest, ForwardsPhoneNumber) {
                 HasSubstr(",phone_number=+1 555-123-4567,"));
 }
 
+TEST(AvdInfoDeviceTest, PassesMinigbmWhenEnabledAndOmitsWhenDisabled) {
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), HasSubstr(",minigbm=true,")));
+    }
+
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    ElementsAre(Eq("-device"), Not(HasSubstr("minigbm="))));
+    }
+}
+
 }  // namespace android::goldfish::test

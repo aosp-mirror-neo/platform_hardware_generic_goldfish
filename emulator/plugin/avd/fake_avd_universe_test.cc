@@ -278,5 +278,19 @@ TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
                                                    testing::Pair("ro.opengles.version", "196610")));
 }
 
+TEST(BuildBootPropertiesMapTest, MinigbmBelowApi37UsesGles32) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.avd_api = 34;
+
+    props.minigbm = false;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("ro.opengles.version", "196609")));
+
+    props.minigbm = true;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("ro.opengles.version", "196610")));
+}
+
 }  // namespace
 }  // namespace goldfish::avd

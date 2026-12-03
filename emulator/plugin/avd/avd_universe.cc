@@ -36,7 +36,8 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
     constexpr int kOpenGlEsMajorVersion = 3;
     constexpr int kOpenGlEsMajorShift = 16;
     const int opengles_minor =
-            (avd_props.avd_api <= 0 || avd_props.avd_api >= android::goldfish::kVirtioReadyApiLevel)
+            (avd_props.avd_api <= 0 ||
+             android::goldfish::UseVirtioGpu(avd_props.avd_api, avd_props.minigbm))
                     ? 2
                     : 1;
     const int opengles_version = (kOpenGlEsMajorVersion << kOpenGlEsMajorShift) | opengles_minor;

@@ -229,6 +229,10 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
                         SnapshotDevice::are_snapshots_enabled(emulator) ? "true" : "false");
     params.emplace_back("snapshot_version", absl::StrCat(kSnapshotVersion));
 
+    if (emulator.feature_flags().IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM)) {
+        params.emplace_back("minigbm", "true");
+    }
+
     params.emplace_back("hw_video_decode", HwVideoDecodeEnabled(emulator) ? "true" : "false");
     // The VAAPI render node (Linux); empty lets FFmpeg pick /dev/dri/renderD128.
     if (const std::string device = android::base::System::Get()->EnvGet(kVaapiDeviceEnv);

@@ -102,9 +102,9 @@ constexpr bool SupportsResizableDesktopMode(int api_level) {
 constexpr int kVirtioReadyApiLevel = 37;
 
 // Whether graphics use the modern virtio-gpu (minigbm/gfxstream) path rather
-// than the legacy goldfish_pipe GPU path. Enabled by default from
-// `kVirtioReadyApiLevel`, or on earlier API levels when the `Minigbm` feature
-// flag is enabled (e.g. via `-feature Minigbm`).
+// than the legacy goldfish_pipe/goldfish_sync/goldfish_address_space GPU path.
+// Enabled by default from `kVirtioReadyApiLevel`, or on earlier API levels when
+// the `Minigbm` feature flag is enabled (e.g. via `-feature Minigbm`).
 constexpr bool UseVirtioGpu(int api_level, bool minigbm_enabled) {
     return api_level >= kVirtioReadyApiLevel || minigbm_enabled;
 }

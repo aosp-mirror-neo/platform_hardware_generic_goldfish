@@ -470,6 +470,7 @@ cc_library(
     deps = [
         ":device",
         "//emulator/launcher:constants",
+        "//emulator/launcher:feature_flags",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
@@ -777,6 +778,7 @@ cc_library(
         ":wifi_device",
         "//emulator/launcher:avd",
         "//emulator/launcher:constants",
+        "//emulator/launcher:feature_flags",
         "//emulator/launcher:input_paths",
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:launch_config",

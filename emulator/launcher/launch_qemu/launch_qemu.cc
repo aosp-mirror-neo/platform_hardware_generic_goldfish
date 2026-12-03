@@ -35,6 +35,7 @@
 #include "adb_device.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
+#include "android/goldfish/feature_flags.h"
 #include "android/process/command.h"
 #include "android/status/status_macros.h"
 #include "audio_device.h"
@@ -287,7 +288,10 @@ absl::Status LaunchQemu::addDevices() {
     // Also includes input devices for the display.
     addDevice<DisplayDevice>(gpu_name);
 
-    if (a.ApiLevel() < kVirtioReadyApiLevel) {
+    const bool use_virtio_gpu = UseVirtioGpu(
+            a.ApiLevel(),
+            config_.feature_flags().IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM));
+    if (!use_virtio_gpu) {
         addDevice<GoldfishAddressSpaceDevice>("1e.0");
     }
 

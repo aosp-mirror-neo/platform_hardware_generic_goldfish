@@ -60,6 +60,8 @@ struct AvdProperties {
     // "Europe/Paris"), or empty to keep the timezone of the guest.
     std::string timezone;
     std::string host_timezone;
+    /// True when the `Minigbm` feature flag is enabled (selects virtio-gpu on API < 37).
+    bool minigbm{false};
     // Host video decoders (//emulator/plugin/media) may use the GPU through
     // FFmpeg hwaccels; false = software only (-no-hw-video-decode).
     bool hw_video_decode{true};

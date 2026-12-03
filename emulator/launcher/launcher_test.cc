@@ -2587,6 +2587,79 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
     }
 }
 
+TEST_F(LauncherTest, LegacyGoldfishDevicesFollowMinigbmBelowApi37) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    for (const int api_level : {34, 36}) {
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        ChardevEndpoints chardev_endpoints{.modem_simulator = "localhost:5678"};
+
+        // With Minigbm enabled (e.g. API 34 XR), the modern virtio-gpu path is
+        // selected and legacy goldfish_pipe/goldfish_sync/goldfish_address_space
+        // devices are omitted.
+        {
+            FeatureFlags minigbm_flags = feature_flags;
+            minigbm_flags.SetEnabledOverride(S::MINIGBM, true);
+            minigbm_flags.SetEnabledOverride(S::GUEST_ANGLE, true);
+            LaunchQemu emulator{EmulatorConfig{ports,
+                                               chardev_endpoints,
+                                               {},
+                                               user_paths,
+                                               emulator_paths,
+                                               *avd,
+                                               opts,
+                                               minigbm_flags,
+                                               gpu_selection,
+                                               std::nullopt,
+                                               {}}};
+            auto launch_config = emulator.launch_config();
+            ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains(testing::HasSubstr("virtio-gpu-gfxstream")));
+            EXPECT_THAT(
+                    launch_config->args,
+                    testing::Not(testing::Contains(testing::HasSubstr("goldfish_address_space"))));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("goldfish-pipe=on"))));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("goldfish-sync=on"))));
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains(testing::HasSubstr(",minigbm=true,")));
+        }
+
+        // With Minigbm disabled, the legacy goldfish devices are attached.
+        {
+            FeatureFlags legacy_flags = feature_flags;
+            legacy_flags.SetEnabledOverride(S::MINIGBM, false);
+            LaunchQemu emulator{EmulatorConfig{ports,
+                                               chardev_endpoints,
+                                               {},
+                                               user_paths,
+                                               emulator_paths,
+                                               *avd,
+                                               opts,
+                                               legacy_flags,
+                                               gpu_selection,
+                                               std::nullopt,
+                                               {}}};
+            auto launch_config = emulator.launch_config();
+            ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+            EXPECT_THAT(
+                    launch_config->args,
+                    testing::Not(testing::Contains(testing::HasSubstr("virtio-gpu-gfxstream"))));
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains(testing::HasSubstr("goldfish_address_space")));
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains(testing::HasSubstr("goldfish-pipe=on")));
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains(testing::HasSubstr("goldfish-sync=on")));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("minigbm=true"))));
+        }
+    }
+}
+
 TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
     const auto initial_accel = GetCurrentCpuAccelerator();
     absl::Cleanup cleanup = [initial_accel] {

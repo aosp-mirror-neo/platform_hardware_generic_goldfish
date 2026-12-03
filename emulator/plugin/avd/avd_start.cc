@@ -274,6 +274,10 @@ void avd_info_set_snapshots_enabled(Object* obj, bool value, Error** errp) {
     toMutableAvdProperties(obj).snapshots_enabled = value;
 }
 
+void avd_info_set_minigbm(Object* obj, bool value, Error** errp) {
+    toMutableAvdProperties(obj).minigbm = value;
+}
+
 void avd_info_set_hw_video_decode(Object* obj, bool value, Error** errp) {
     toMutableAvdProperties(obj).hw_video_decode = value;
 }
@@ -500,6 +504,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add_str(oc, "phone_number", nullptr, avd_info_set_phone_number);
     object_class_property_add_str(oc, "timezone", nullptr, avd_info_set_timezone);
     object_class_property_add_str(oc, "host_timezone", nullptr, avd_info_set_host_timezone);
+    object_class_property_add_bool(oc, "minigbm", nullptr, avd_info_set_minigbm);
     object_class_property_add_bool(oc, "hw_video_decode", nullptr, avd_info_set_hw_video_decode);
     object_class_property_add_str(oc, "vaapi_device", nullptr, avd_info_set_vaapi_device);
     object_class_property_add_str(oc, "device_skin_overlay", nullptr,
