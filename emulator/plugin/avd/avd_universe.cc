@@ -59,11 +59,15 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
         // The guest copies it into persist.sys.timezone.
         boot_properties.emplace("qemu.timezone"s, avd_props.timezone);
     }
-    if (android::goldfish::UseLegacyLogcatPipe(avd_props.avd_api)) {
+    if (android::goldfish::UseLegacyLogcatPipe(avd_props.avd_api) &&
+        !avd_props.logcat_output.empty()) {
         // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which reads
         // `qemu.cmdline` (falling back to `/proc/cmdline`) for
         // `androidboot.logcat=` and `androidboot.consolepipe=`. API 24-27 also
         // start `goldfish-logcat` when `qemu.logcat=start` is set.
+        // Emit these only when `-logcat-output` is active so unrequested boots
+        // do not keep `goldfish-logcat` attached to `logd` (which triggers API
+        // 26 `logd`'s `logcat -c` busy bug; b/592478469).
         // Always emit `*:V` (matching classic emulator; b/132840817) so custom
         // `-logcat` filter strings cannot exceed `PROP_VALUE_MAX` (92 chars).
         boot_properties.emplace(

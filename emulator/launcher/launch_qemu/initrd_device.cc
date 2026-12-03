@@ -326,14 +326,30 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({qemuRenderengineGraphiteProp, "true"});
     }
 
-    params.push_back({androidbootLogcatProp,
-                      opts.logcat ? absl::StrReplaceAll(opts.logcat, {{" ", ","}}) : "*:V"});
-    if (UseLegacyLogcatPipe(apiLevel)) {
-        // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which falls
-        // back to `/proc/cmdline` when `qemu-props` has not set `qemu.cmdline`
-        // yet (notably on API 28-29 where `goldfish-logcat` starts in `on boot`
-        // before `class core`).
-        params.push_back({"androidboot.consolepipe", "qemu_pipe,pipe:logcat"});
+    const bool has_logcat_output = opts.logcat_output != nullptr && opts.logcat_output[0] != '\0' &&
+                                   SupportsLogcatOutput(avd.BuildType());
+    const bool has_logcat_filter =
+            has_logcat_output && opts.logcat != nullptr && opts.logcat[0] != '\0';
+    if (has_logcat_output) {
+        params.push_back({androidbootLogcatProp,
+                          has_logcat_filter
+                                  ? absl::StrReplaceAll(opts.logcat, {{" ", ","}, {"\t", ","}})
+                                  : "*:V"});
+        if (UseLegacyLogcatPipe(apiLevel)) {
+            // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which falls
+            // back to `/proc/cmdline` when `qemu-props` has not set `qemu.cmdline`
+            // yet (notably on API 28-29 where `goldfish-logcat` starts in `on boot`
+            // before `class core`).
+            params.push_back({"androidboot.consolepipe", "qemu_pipe,pipe:logcat"});
+        }
+    } else if (!UseLegacyLogcatPipe(apiLevel)) {
+        // Silence guest `/dev/hvc1` logcat when host `-logcat-output` is
+        // inactive (matching classic emulator; b/585979145), since `forhvc1` is
+        // attached to `-chardev null`. Legacy API 24-30 guests omit
+        // `androidboot.logcat` and `androidboot.consolepipe` instead so
+        // `/system/bin/logcat -Q` exits immediately rather than holding a
+        // `logdr` reader open (API 26 `logd` `logcat -c` busy bug; b/592478469).
+        params.push_back({androidbootLogcatProp, "*:S"});
     }
 
     // Send adb public key to device
