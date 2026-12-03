@@ -524,18 +524,6 @@ pkg_files(
 )
 
 pkg_files(
-    name = "android_device_hub_dir",
-    srcs = ["//emulator/launcher:android-device-hub"],
-    attributes = pkg_attributes(mode = "0755"),
-    target_compatible_with = select({
-        "@platforms//os:linux": [],
-        "@platforms//os:macos": [],
-        "@platforms//os:windows": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-)
-
-pkg_files(
     # The `android` launcher from the public Android CLI release. It is kept
     # out of all_binaries so that it is packaged as released, without being
     # stripped.
@@ -579,7 +567,6 @@ pkg_filegroup(
     ] + select({
         "@goldfish_build//platforms:is_linux_aarch64": [],
         "//conditions:default": [
-            ":android_device_hub_dir",
             ":egl_stripped",
             ":vulkan_stripped",
         ],
@@ -611,7 +598,6 @@ pkg_filegroup(
     ] + select({
         "@goldfish_build//platforms:is_linux_aarch64": [],
         "//conditions:default": [
-            ":android_device_hub_dir",
             ":egl",
             ":vulkan",
         ],

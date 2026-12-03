@@ -41,11 +41,7 @@ ASCII_SUBDIR = "e2e_workdir"
 WINDOWS_UTF8_MANIFEST_MIN_BUILD = 18362
 WINDOWS_CP_UTF8 = 65001
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
-ANDROID_DEVICE_HUB_BINARY = (
-    "android_device_hub.exe"
-    if sys.platform == "win32"
-    else "android-device-hub"
-)
+ANDROID_CLI_BINARY = f"android{EXE_SUFFIX}"
 VERSION_OUTPUT_RE = re.compile(
     r"\AAndroid emulator version \S+ \(build_id \S+\)\r?\n\Z"
 )
@@ -91,7 +87,6 @@ def _create_launcher_layout(launcher_dir: Path) -> None:
         "lib/qemu",
         "lib64",
         "share/qemu",
-        "android-device-hub",
     ):
         (launcher_dir / rel_dir).mkdir(parents=True, exist_ok=True)
 
@@ -105,10 +100,8 @@ def _create_launcher_layout(launcher_dir: Path) -> None:
     ):
         (launcher_dir / rel_file).write_bytes(b"")
 
-    # ResolveEmulatorPaths treats zero-byte Android Device Hub binaries as unavailable.
-    (
-        launcher_dir / "android-device-hub" / ANDROID_DEVICE_HUB_BINARY
-    ).write_bytes(b"placeholder")
+    # ResolveEmulatorPaths treats zero-byte Android CLI binaries as unavailable.
+    (launcher_dir / "bin" / ANDROID_CLI_BINARY).write_bytes(b"placeholder")
 
 
 class EmulatorCliE2eTest(unittest.TestCase):

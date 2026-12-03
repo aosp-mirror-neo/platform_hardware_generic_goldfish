@@ -15,9 +15,6 @@ from python.runfiles import Runfiles
 ARGS = argparse.Namespace()
 
 KNOWN_EXECUTABLES = {
-    "emulator/android-device-hub/Android Device Hub.app/Contents/MacOS/Android Device Hub",
-    "emulator/android-device-hub/android-device-hub",
-    "emulator/android-device-hub/android_device_hub",
     "emulator/emulator",
     "emulator/emulator-check",
     "emulator/mksdcard",

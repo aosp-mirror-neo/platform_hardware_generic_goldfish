@@ -50,59 +50,40 @@ constexpr char kPathSep[] = ";";
 constexpr char kPathSep[] = ":";
 #endif
 
-constexpr std::string_view kNonAsciiBinaryUtf8 = "/tmp/täst_中文_🚀/android-device-hub";
+constexpr std::string_view kNonAsciiBinaryUtf8 = "/tmp/täst_中文_🚀/bin/android";
+constexpr std::string_view kNonAsciiSdkUtf8 = "/tmp/测试_🚀_é/sdk";
 constexpr std::string_view kNonAsciiDiscoveryUtf8 = "/tmp/测试_🚀_é/avd/running";
 
-TEST(LaunchDeviceHubTest, BuildsWindowedConfigWithProtocolV1InheritedEnvAndDiscoveryDir) {
+TEST(LaunchDeviceHubTest, BuildsConfigWithSdkNoMetricsInheritedEnvAndDiscoveryDir) {
     const std::filesystem::path binary_path(kNonAsciiBinaryUtf8);
+    const std::filesystem::path sdk_dir(kNonAsciiSdkUtf8);
     const std::filesystem::path discovery_dir(kNonAsciiDiscoveryUtf8);
-    auto config = BuildWindowedLaunchConfig({
-        .device_hub_binary = binary_path,
-        .serial_number = 5554,
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = binary_path,
+        .sdk_directory = sdk_dir,
         .discovery_directory = discovery_dir,
+        .disable_metrics = true,
     });
     ASSERT_TRUE(config.ok()) << config.status();
 
     EXPECT_EQ(config->exe_path, binary_path);
     EXPECT_THAT(config->args,
-                ElementsAre("--emulator", "--protocol", "v1", "--emulator-serial-port", "5554"));
+                ElementsAre("--sdk", sdk_dir.string(), "--no-metrics", "device", "hub"));
     EXPECT_TRUE(config->inherit_environment);
     EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
     EXPECT_THAT(config->environment,
-                Contains(Pair("ANDROID_EMULATOR_DISCOVERY_DIR", kNonAsciiDiscoveryUtf8)));
+                Contains(Pair("ANDROID_EMULATOR_DISCOVERY_DIR", discovery_dir.string())));
     EXPECT_TRUE(config->new_process_group);
     EXPECT_EQ(config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kNone);
 }
 
-TEST(LaunchDeviceHubTest, BuildsEmbeddedConfigWithStudioEmbeddedModeInheritedEnvAndDiscoveryDir) {
-    const std::filesystem::path binary_path(kNonAsciiBinaryUtf8);
-    const std::filesystem::path discovery_dir(kNonAsciiDiscoveryUtf8);
-    auto config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = binary_path,
-        .serial_number = 5554,
-        .discovery_directory = discovery_dir,
-        .verbose = true,
+TEST(LaunchDeviceHubTest, OmitsOptionalSdkNoMetricsAndDiscoveryDirWhenUnset) {
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
     });
     ASSERT_TRUE(config.ok()) << config.status();
 
-    EXPECT_EQ(config->exe_path, binary_path);
-    EXPECT_THAT(config->args, ElementsAre("--emulator-serial-port", "5554", "--config",
-                                          "android-studio-embedded", "--protocol", "v1"));
-    EXPECT_TRUE(config->inherit_environment);
-    EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
-    EXPECT_THAT(config->environment,
-                Contains(Pair("ANDROID_EMULATOR_DISCOVERY_DIR", kNonAsciiDiscoveryUtf8)));
-    EXPECT_TRUE(config->new_process_group);
-    EXPECT_EQ(config->stdio_mode, ::goldfish::async::LaunchConfig::StdioMode::kInherit);
-}
-
-TEST(LaunchDeviceHubTest, OmitsDiscoveryDirEnvWhenEmpty) {
-    auto config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
-    });
-    ASSERT_TRUE(config.ok()) << config.status();
-
+    EXPECT_THAT(config->args, ElementsAre("device", "hub"));
     EXPECT_TRUE(config->inherit_environment);
     EXPECT_THAT(config->environment, Contains(Pair("AEMU_EXTENDED_CONTROLS", "1")));
     EXPECT_THAT(config->environment, Not(Contains(Key("ANDROID_EMULATOR_DISCOVERY_DIR"))));
@@ -123,9 +104,8 @@ TEST(LaunchDeviceHubTest, StripsExcludedLibraryDirsAndPreservesCallerEntries) {
     sys.EnvSet(lib_var, absl::StrCat(kEmuLib64Utf8, kPathSep, kEmuLibUtf8, "/", kPathSep,
                                      kCallerDirA, kPathSep, kCallerDirB));
 
-    auto config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
         .excluded_library_dirs = {emu_lib, emu_lib64},
     });
     ASSERT_TRUE(config.ok()) << config.status();
@@ -145,9 +125,8 @@ TEST(LaunchDeviceHubTest, PreservesMalformedNonUtf8LibrarySearchEntryWithoutCras
 #endif
     sys.EnvSet(lib_var, absl::StrCat(emu_lib64.string(), kPathSep, non_utf8_dir));
 
-    auto config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
         .excluded_library_dirs = {emu_lib64},
     });
     ASSERT_TRUE(config.ok()) << config.status();
@@ -162,9 +141,8 @@ TEST(LaunchDeviceHubTest, ClearsLibrarySearchPathWhenOnlyExcludedDirsPresent) {
 
     sys.EnvSet(lib_var, absl::StrCat(emu_lib64.string(), kPathSep, emu_lib.string()));
 
-    auto config = BuildWindowedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
         .excluded_library_dirs = {emu_lib, emu_lib64},
     });
     ASSERT_TRUE(config.ok()) << config.status();
@@ -176,18 +154,16 @@ TEST(LaunchDeviceHubTest, LeavesLibrarySearchPathUntouchedWhenUnsetOrNoMatch) {
     const std::string lib_var = android::base::System::k_library_search_list_env_var_name;
     const std::filesystem::path emu_lib("/opt/emulator/lib");
 
-    auto unset_config = BuildWindowedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
+    auto unset_config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
         .excluded_library_dirs = {emu_lib},
     });
     ASSERT_TRUE(unset_config.ok()) << unset_config.status();
     EXPECT_THAT(unset_config->environment, Not(Contains(Key(lib_var))));
 
     sys.EnvSet(lib_var, "/custom/lib");
-    auto unmatched_config = BuildWindowedLaunchConfig({
-        .device_hub_binary = std::filesystem::path("/bin/adh"),
-        .serial_number = 5554,
+    auto unmatched_config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path("/bin/android"),
         .excluded_library_dirs = {emu_lib},
     });
     ASSERT_TRUE(unmatched_config.ok()) << unmatched_config.status();
@@ -200,9 +176,8 @@ TEST(LaunchDeviceHubTest, StripsExcludedLibraryDirsCaseInsensitivelyOnWindows) {
     const std::string lib_var = android::base::System::k_library_search_list_env_var_name;
     sys.EnvSet(lib_var, R"("C:\Emulator\Lib64";c:/emulator/lib;C:\Windows\System32)");
 
-    auto config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = std::filesystem::path(R"(C:\Emulator\android-device-hub.exe)"),
-        .serial_number = 5554,
+    auto config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path(R"(C:\Emulator\bin\android.exe)"),
         .excluded_library_dirs = {std::filesystem::path(R"(C:\emulator\lib)"),
                                   std::filesystem::path(R"(C:\EMULATOR\LIB64)")},
     });
@@ -211,32 +186,15 @@ TEST(LaunchDeviceHubTest, StripsExcludedLibraryDirsCaseInsensitivelyOnWindows) {
 }
 #endif
 
-TEST(LaunchDeviceHubTest, RejectsInvalidBinaryPathOrSerialPort) {
-    EXPECT_THAT(
-            BuildWindowedLaunchConfig({.serial_number = 5554}),
-            StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("executable path is empty")));
-    EXPECT_THAT(BuildWindowedLaunchConfig({.device_hub_binary = std::filesystem::path("/bin/adh"),
-                                           .serial_number = 0}),
-                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 0")));
-    EXPECT_THAT(BuildWindowedLaunchConfig({.device_hub_binary = std::filesystem::path("/bin/adh"),
-                                           .serial_number = 70000}),
-                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 70000")));
-    EXPECT_THAT(
-            BuildEmbeddedLaunchConfig({.serial_number = 5554}),
-            StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("executable path is empty")));
-    EXPECT_THAT(BuildEmbeddedLaunchConfig({.device_hub_binary = std::filesystem::path("/bin/adh"),
-                                           .serial_number = 0}),
-                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 0")));
-    EXPECT_THAT(BuildEmbeddedLaunchConfig({.device_hub_binary = std::filesystem::path("/bin/adh"),
-                                           .serial_number = 70000}),
-                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("serial port 70000")));
+TEST(LaunchDeviceHubTest, RejectsEmptyBinaryPath) {
+    EXPECT_THAT(BuildLaunchConfig({}), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                HasSubstr("Android CLI executable path is empty")));
 }
 
 TEST(LaunchDeviceHubTest, ConfiguresPipeCallbackWhenNotVerboseAndIgnoresCallbackWhenVerbose) {
     std::string captured;
-    auto piped_config = BuildWindowedLaunchConfig({
-        .device_hub_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
-        .serial_number = 5554,
+    auto piped_config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
         .verbose = false,
         .output_callback = [&](std::string_view chunk) { captured.append(chunk); },
     });
@@ -245,12 +203,11 @@ TEST(LaunchDeviceHubTest, ConfiguresPipeCallbackWhenNotVerboseAndIgnoresCallback
     EXPECT_TRUE(piped_config->redirect_stderr_to_stdout);
     ASSERT_NE(piped_config->pipe_stdout_callback, nullptr);
     EXPECT_EQ(piped_config->pipe_stderr_callback, nullptr);
-    piped_config->pipe_stdout_callback("electron startup error");
-    EXPECT_EQ(captured, "electron startup error");
+    piped_config->pipe_stdout_callback("android-cli download error");
+    EXPECT_EQ(captured, "android-cli download error");
 
-    auto verbose_config = BuildEmbeddedLaunchConfig({
-        .device_hub_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
-        .serial_number = 5554,
+    auto verbose_config = BuildLaunchConfig({
+        .android_cli_binary = std::filesystem::path(kNonAsciiBinaryUtf8),
         .verbose = true,
         .output_callback = [&](std::string_view chunk) { captured.append(chunk); },
     });
@@ -260,111 +217,77 @@ TEST(LaunchDeviceHubTest, ConfiguresPipeCallbackWhenNotVerboseAndIgnoresCallback
     EXPECT_EQ(verbose_config->pipe_stderr_callback, nullptr);
 }
 
-TEST(LaunchDeviceHubTest, ClassifiesWindowedExitOutcomesAndLogsBufferedOutputOnFailure) {
+TEST(LaunchDeviceHubTest, LogsWarningAndBufferedOutputOnlyForUnexpectedExitOutsideShutdown) {
     using Contents = android::goldfish::OutputBuffer::Contents;
-
-    const ExitOutcome during_shutdown = ClassifyWindowedExit(
-            /*exit_status=*/1, /*term_signal=*/0, /*shutdown_in_progress=*/true,
-            Contents{.text = "ignored during shutdown\n"});
-    EXPECT_EQ(during_shutdown.disposition, ExitDisposition::kIgnoredDuringShutdown);
-    EXPECT_TRUE(during_shutdown.status.ok());
-
-    const ExitOutcome clean_close = ClassifyWindowedExit(
-            /*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-            Contents{.text = "ignored on clean close\n"});
-    EXPECT_EQ(clean_close.disposition, ExitDisposition::kStopEmulatorCleanly);
-    EXPECT_TRUE(clean_close.status.ok());
+    const std::filesystem::path cli_binary(kNonAsciiBinaryUtf8);
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("ignored"))).Times(0);
     EXPECT_CALL(log,
-                Log(absl::LogSeverity::kError, _,
-                    HasSubstr("Android Device Hub UI process exited unexpectedly with status 42")))
+                Log(absl::LogSeverity::kInfo, _,
+                    HasSubstr("Closing the Android Device Hub window does not stop the emulator")))
             .Times(1);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         HasSubstr("[android-device-hub] ... (earlier output truncated) ...")))
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kWarning, _,
+                    testing::AllOf(HasSubstr("Failed to start Android Device Hub via"),
+                                   HasSubstr("exited unexpectedly with status 42"),
+                                   HasSubstr("Network access is required to download Android CLI "
+                                             "and Android Device Hub"),
+                                   HasSubstr("-no-window"))))
             .Times(1);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         HasSubstr("[android-device-hub] Missing X server or $DISPLAY")))
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         HasSubstr("[android-cli] ... (earlier output truncated) ...")))
             .Times(1);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
-                         HasSubstr("terminated unexpectedly with signal 9")))
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         HasSubstr("[android-cli] Failed to download from https://")))
+            .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         testing::AllOf(HasSubstr("Failed to start Android Device Hub via"),
+                                        HasSubstr("terminated unexpectedly with signal 9"))))
             .Times(1);
     log.StartCapturingLogs();
-    const ExitOutcome non_zero = ClassifyWindowedExit(
-            /*exit_status=*/42, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-            Contents{.text = "Missing X server or $DISPLAY\r\n", .truncated = true});
-    const ExitOutcome signaled = ClassifyWindowedExit(
-            /*exit_status=*/0, /*term_signal=*/9, /*shutdown_in_progress=*/false, Contents{});
+    LogLaunchExit(/*exit_status=*/1, /*term_signal=*/0, /*shutdown_in_progress=*/true, cli_binary,
+                  Contents{.text = "ignored during shutdown\n"});
+    LogLaunchExit(/*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false, cli_binary,
+                  Contents{.text = "ignored on clean hand-off\n"});
+    LogLaunchExit(/*exit_status=*/42, /*term_signal=*/0, /*shutdown_in_progress=*/false, cli_binary,
+                  Contents{.text = "Failed to download from https://dl.google.com\r\n",
+                           .truncated = true});
+    LogLaunchExit(/*exit_status=*/0, /*term_signal=*/9, /*shutdown_in_progress=*/false, cli_binary,
+                  Contents{});
     log.StopCapturingLogs();
-
-    EXPECT_EQ(non_zero.disposition, ExitDisposition::kUnexpectedFailure);
-    EXPECT_THAT(non_zero.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("-no-window")));
-    EXPECT_EQ(signaled.disposition, ExitDisposition::kUnexpectedFailure);
-    EXPECT_THAT(signaled.status, StatusIs(absl::StatusCode::kInternal, HasSubstr("signal 9")));
 
     // When output overflows the ring buffer and the retained tail contains only
     // whitespace/newlines, do not emit a header with only a truncation banner.
     absl::ScopedMockLog blank_tail_log(absl::MockLogDefault::kIgnoreUnexpected);
     EXPECT_CALL(blank_tail_log,
-                Log(absl::LogSeverity::kError, _,
-                    HasSubstr("Android Device Hub UI process exited unexpectedly with status 7")))
+                Log(absl::LogSeverity::kWarning, _, HasSubstr("exited unexpectedly with status 7")))
             .Times(1);
     EXPECT_CALL(blank_tail_log,
-                Log(absl::LogSeverity::kError, _, HasSubstr("Android Device Hub output:")))
+                Log(absl::LogSeverity::kWarning, _, HasSubstr("Android CLI output:")))
             .Times(0);
     EXPECT_CALL(blank_tail_log,
-                Log(absl::LogSeverity::kError, _, HasSubstr("earlier output truncated")))
+                Log(absl::LogSeverity::kWarning, _, HasSubstr("earlier output truncated")))
             .Times(0);
     blank_tail_log.StartCapturingLogs();
-    const ExitOutcome blank_tail = ClassifyWindowedExit(
-            /*exit_status=*/7, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-            Contents{.text = "   \r\n\n", .truncated = true});
+    LogLaunchExit(/*exit_status=*/7, /*term_signal=*/0, /*shutdown_in_progress=*/false, cli_binary,
+                  Contents{.text = "   \r\n\n", .truncated = true});
     blank_tail_log.StopCapturingLogs();
-    EXPECT_EQ(blank_tail.disposition, ExitDisposition::kUnexpectedFailure);
-}
-
-TEST(LaunchDeviceHubTest,
-     LogsWarningAndBufferedOutputOnlyForUnexpectedEmbeddedExitOutsideShutdown) {
-    using Contents = android::goldfish::OutputBuffer::Contents;
-
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("ignored"))).Times(0);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
-                         HasSubstr("Embedded Android Device Hub helper exited unexpectedly with "
-                                   "status 17")))
-            .Times(1);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
-                         HasSubstr("[android-device-hub] helper crash line")))
-            .Times(1);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
-                         HasSubstr("Embedded Android Device Hub helper terminated unexpectedly "
-                                   "with signal 11")))
-            .Times(1);
-    log.StartCapturingLogs();
-    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/true,
-                    Contents{.text = "ignored during shutdown\n"});
-    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-                    Contents{.text = "ignored on clean exit\n"});
-    LogEmbeddedExit(/*exit_status=*/17, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-                    Contents{.text = "helper crash line\n"});
-    LogEmbeddedExit(/*exit_status=*/0, /*term_signal=*/11, /*shutdown_in_progress=*/false,
-                    Contents{});
-    log.StopCapturingLogs();
 }
 
 #ifdef _WIN32
 TEST(LaunchDeviceHubTest, FormatsWindowsNtStatusExitCodesInHexAlongsideDecimal) {
     using Contents = android::goldfish::OutputBuffer::Contents;
-    const ExitOutcome unsigned_outcome = ClassifyWindowedExit(
-            /*exit_status=*/0xC0000135LL, /*term_signal=*/0, /*shutdown_in_progress=*/false,
-            Contents{});
-    EXPECT_THAT(unsigned_outcome.status.message(), HasSubstr("(0xC0000135)"));
-
-    const ExitOutcome signed_outcome = ClassifyWindowedExit(
-            /*exit_status=*/static_cast<int32_t>(0xC0000135U), /*term_signal=*/0,
-            /*shutdown_in_progress=*/false, Contents{});
-    EXPECT_THAT(signed_outcome.status.message(), HasSubstr("(0xC0000135)"));
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("(0xC0000135)"))).Times(2);
+    log.StartCapturingLogs();
+    const std::filesystem::path cli_binary(R"(C:\Emulator\bin\android.exe)");
+    LogLaunchExit(/*exit_status=*/0xC0000135LL, /*term_signal=*/0, /*shutdown_in_progress=*/false,
+                  cli_binary, Contents{});
+    LogLaunchExit(/*exit_status=*/static_cast<int32_t>(0xC0000135U), /*term_signal=*/0,
+                  /*shutdown_in_progress=*/false, cli_binary, Contents{});
+    log.StopCapturingLogs();
 }
 #endif
 

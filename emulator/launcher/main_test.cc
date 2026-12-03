@@ -25,10 +25,13 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/globals.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -137,7 +140,6 @@ class MainTest : public ::testing::Test {
         ASSERT_OK(android::base::file::mkdir_recursive(launcher_dir_ / "lib" / "qemu", 0755));
         ASSERT_OK(android::base::file::mkdir_recursive(launcher_dir_ / "lib64", 0755));
         ASSERT_OK(android::base::file::mkdir_recursive(launcher_dir_ / "share" / "qemu", 0755));
-        ASSERT_OK(android::base::file::mkdir_recursive(launcher_dir_ / "android-device-hub", 0755));
         ASSERT_OK(android::base::file::mkdir_recursive(sdk_root_ / "platforms", 0755));
         ASSERT_OK(android::base::file::mkdir_recursive(sdk_root_ / "platform-tools", 0755));
         ASSERT_OK(android::base::file::mkdir_recursive(user_dir_, 0755));
@@ -159,12 +161,8 @@ class MainTest : public ::testing::Test {
         WriteToFile(launcher_dir_ / "bin" / ("crashpad_handler" + suffix), "");
         WriteToFile(launcher_dir_ / "lib" / "advancedFeatures.ini", "");
         WriteToFile(launcher_dir_ / "lib" / "emu-original-feature-flags.protobuf", "");
-#ifdef _WIN32
-        device_hub_binary_ = launcher_dir_ / "android-device-hub" / "android_device_hub.exe";
-#else
-        device_hub_binary_ = launcher_dir_ / "android-device-hub" / "android-device-hub";
-#endif
-        WriteToFile(device_hub_binary_, "mock_device_hub_binary");
+        android_cli_binary_ = launcher_dir_ / "bin" / ("android" + suffix);
+        WriteToFile(android_cli_binary_, "mock_android_cli_binary");
 
         android::base::System::SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR",
                                                       launcher_dir_.string());
@@ -246,7 +244,7 @@ class MainTest : public ::testing::Test {
     fs::path runtime_dir_;
     fs::path tmp_dir_;
     fs::path local_app_data_dir_;
-    fs::path device_hub_binary_;
+    fs::path android_cli_binary_;
 };
 
 TEST_F(MainTest, NonFatalHelpAndListingCommandsLeaveStudioFatalMessageEmpty) {
@@ -324,6 +322,61 @@ TEST_F(MainTest, ListSnapshotsVerboseFormatsMiB) {
             AllOf(HasSubstr("AVD: snap_list_avd"), HasSubstr("Snapshot: default_boot"),
                   HasSubstr(absl::StrCat("Size: 2 MB (", kRendererBlobBytes + version_text.size(),
                                          " bytes)"))));
+}
+
+TEST_F(MainTest, WindowedModeFailsBeforeAvdLookupWhenAndroidCliIsMissing) {
+    std::error_code ec;
+    ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                         AllOf(HasSubstr("Android CLI launcher binary is missing"),
+                               HasSubstr("-no-window"))))
+            .Times(1);
+    log.StartCapturingLogs();
+
+    const MainResult res = InvokeRunMain({"-no-metrics", "@missing_avd"});
+    log.StopCapturingLogs();
+
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
+}
+
+TEST_F(MainTest, WindowedModeFailsBeforeAvdLookupWhenNoGrpcIsSet) {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                         AllOf(HasSubstr("Cannot launch Android Device Hub with '-no-grpc'"),
+                               HasSubstr("-no-window"))))
+            .Times(1);
+    log.StartCapturingLogs();
+
+    const MainResult res = InvokeRunMain({"-no-grpc", "-no-metrics", "@missing_avd"});
+    log.StopCapturingLogs();
+
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
+}
+
+TEST_F(MainTest, QtHideWindowSkipsAndroidCliAndNoGrpcChecks) {
+    std::error_code ec;
+    ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                         HasSubstr("Android CLI launcher binary is missing")))
+            .Times(0);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                         HasSubstr("Cannot launch Android Device Hub with '-no-grpc'")))
+            .Times(0);
+    log.StartCapturingLogs();
+
+    const MainResult res =
+            InvokeRunMain({"-qt-hide-window", "-no-grpc", "-no-metrics", "@missing_avd"});
+    log.StopCapturingLogs();
+
+    // Fails later on AVD lookup after persisting userid, proving prelaunch UI checks were skipped.
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_TRUE(android::base::file::exists(user_dir_ / "userid"));
 }
 
 }  // namespace

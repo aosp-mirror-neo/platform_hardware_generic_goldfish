@@ -146,20 +146,17 @@ class EmulatorLocator:
             if platform.system() == "Windows"
             else "android-device-hub"
         )
-        if self.use_zip:
-            self.device_hub_exec = (
-                self.goldfish_exec.parent / "android-device-hub" / binary_name
+        # Release zips no longer bundle the prebuilt Android Device Hub; local
+        # dev/test runs via `--android-device-hub` always resolve it from runfiles.
+        device_hub_rlocation = (
+            f"goldfish+/emulator/launcher/android-device-hub/{binary_name}"
+        )
+        device_hub_path = self.r.Rlocation(device_hub_rlocation)
+        if not device_hub_path:
+            raise FileNotFoundError(
+                f"Couldn't find the android-device-hub binary in runfiles: {device_hub_rlocation}"
             )
-        else:
-            device_hub_rlocation = (
-                f"goldfish+/emulator/launcher/android-device-hub/{binary_name}"
-            )
-            device_hub_path = self.r.Rlocation(device_hub_rlocation)
-            if not device_hub_path:
-                raise FileNotFoundError(
-                    f"Couldn't find the android-device-hub binary in runfiles: {device_hub_rlocation}"
-                )
-            self.device_hub_exec = Path(device_hub_path)
+        self.device_hub_exec = Path(device_hub_path)
 
         if not self.device_hub_exec.exists():
             raise FileNotFoundError(

@@ -896,6 +896,7 @@ collect_plugins(
         #"@netsim//:netsimd",
     ] + select({
         ":windows_aarch64": [
+            "@android_cli_windows_x86_64//file",
             # Netsim does not yet provide native Windows ARM64 prebuilts.
             # Packaging the x86_64 binaries is intended, as netsim runs in a
             # separate process and is translated by Windows on ARM. Update to
@@ -905,19 +906,23 @@ collect_plugins(
             "@qemu//:qemu-system-aarch64",
         ],
         ":windows_x86_64": [
+            "@android_cli_windows_x86_64//file",
             "@goldfish_prebuilts_common//netsim:netsim_cli_windows_x86_64",
             "@goldfish_prebuilts_common//netsim:netsim_windows_x86_64",
             "@qemu//:qemu-system-x86_64",
         ],
         "@platforms//os:macos": [
+            "@android_cli_darwin_aarch64//file",
             "@goldfish_prebuilts_common//netsim:netsim_darwin_aarch64",
             "@goldfish_prebuilts_common//netsim:netsim_cli_darwin_aarch64",
             "@qemu//:qemu-system-aarch64_signed",
         ],
         "@goldfish_build//platforms:is_linux_aarch64": [
+            "@android_cli_linux_aarch64//file",
             "@qemu//:qemu-system-aarch64",
         ],
         "@platforms//os:linux": [
+            "@android_cli_linux_x86_64//file",
             "@goldfish_prebuilts_common//netsim:netsim_linux_x86_64",
             "@goldfish_prebuilts_common//netsim:netsim_cli_linux_x86_64",
             "@qemu//:qemu-system-x86_64",
@@ -1177,8 +1182,10 @@ cc_test(
         "//emulator/libs/system",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/log:globals",
+        "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
     ],
@@ -1190,6 +1197,9 @@ cc_binary_with_manifest(
     srcs = ["main.cc"],
     data = [
         ":advanced_features",
+        # The launcher does not use the prebuilt Android Device Hub and release
+        # zips do not package it; it stays in the runfiles for
+        # `launch_emulator --android-device-hub` and the ETS UI tests.
         ":android-device-hub",
         ":binaries",
         ":keymaps",

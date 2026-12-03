@@ -88,12 +88,7 @@ std::string AddBinarySuffix(std::string binary) {
 }
 
 constexpr std::string_view kEmulatorBinaryName = "emulator";
-constexpr std::string_view kAndroidDeviceHubDirName = "android-device-hub";
-#ifdef _WIN32
-constexpr std::string_view kAndroidDeviceHubBinaryName = "android_device_hub.exe";
-#else
-constexpr std::string_view kAndroidDeviceHubBinaryName = "android-device-hub";
-#endif
+constexpr std::string_view kAndroidCliBinaryName = "android";
 
 }  // namespace
 
@@ -184,17 +179,16 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
                      CheckExists(paths.binary_directory / AddBinarySuffix("crashpad_handler"),
                                  "crashpad handler"));
     ASSIGN_OR_RETURN(paths.crashpad_handler_binary, MaybeCanonicalize(std::move(crashpad_handler)));
-    if (auto device_hub = CheckExists(
-                paths.launcher_directory / kAndroidDeviceHubDirName / kAndroidDeviceHubBinaryName,
-                "android-device-hub");
-        device_hub.ok()) {
-        if (auto size = android::base::file::file_size(*device_hub);
+    if (auto android_cli = CheckExists(
+                paths.binary_directory / AddBinarySuffix(std::string(kAndroidCliBinaryName)),
+                "android");
+        android_cli.ok()) {
+        if (auto size = android::base::file::file_size(*android_cli);
             size.ok() && size->Bytes() > 0) {
-            ASSIGN_OR_RETURN(paths.android_device_hub_binary,
-                             MaybeCanonicalize(*std::move(device_hub)));
+            ASSIGN_OR_RETURN(paths.android_cli_binary, MaybeCanonicalize(*std::move(android_cli)));
         } else {
-            VLOG(1) << "Ignoring empty or unreadable Android Device Hub binary at '"
-                    << device_hub->string() << "'; GUI mode will be unavailable.";
+            VLOG(1) << "Ignoring empty or unreadable Android CLI binary at '"
+                    << android_cli->string() << "'; GUI mode will be unavailable.";
         }
     }
 

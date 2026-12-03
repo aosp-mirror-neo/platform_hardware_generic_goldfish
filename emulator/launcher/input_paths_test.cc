@@ -527,7 +527,7 @@ TEST_F(InputPathsTest, ResolveEmulatorPaths) {
 #endif
     EXPECT_TRUE(paths.HasNetsim());
     EXPECT_EQ(paths.netsim_binary, launcher_dir / "bin" / ("netsimd" + suffix));
-    EXPECT_FALSE(paths.HasAndroidDeviceHub());
+    EXPECT_FALSE(paths.HasAndroidCli());
 }
 
 TEST_F(InputPathsTest, ResolveEmulatorPathsWithoutNetsimd) {
@@ -741,73 +741,66 @@ TEST_F(InputPathsTest, ResolveEmulatorPathsFailsWithoutQemuSystemBinary) {
     EXPECT_EQ(ResolveEmulatorPaths(false).status().code(), absl::StatusCode::kNotFound);
 }
 
-TEST_F(InputPathsTest, ResolveEmulatorPathsWithAndroidDeviceHubInNonAsciiDir) {
+TEST_F(InputPathsTest, ResolveEmulatorPathsWithAndroidCliInNonAsciiDir) {
     tmp_->MakeSubDir("täst_中文_🚀/launcher/bin");
     tmp_->MakeSubDir("täst_中文_🚀/launcher/lib/qemu");
     tmp_->MakeSubDir("täst_中文_🚀/launcher/lib64");
     tmp_->MakeSubDir("täst_中文_🚀/launcher/share/qemu");
-    tmp_->MakeSubDir("täst_中文_🚀/launcher/android-device-hub");
 
     fs::path launcher_dir = tmp_->Path() / "täst_中文_🚀" / "launcher";
     ASSERT_OK_AND_ASSIGN(auto canon, android::base::file::make_canonical(launcher_dir));
     launcher_dir = canon;
 
     std::string suffix = "";
-    std::string device_hub_name = "android-device-hub";
 #ifdef _WIN32
     suffix = ".exe";
-    device_hub_name = "android_device_hub.exe";
 #endif
 
     WriteToFile(launcher_dir / "bin" / ("qemu-system-x86_64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("qemu-system-aarch64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("netsimd" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("crashpad_handler" + suffix), "");
+    WriteToFile(launcher_dir / "bin" / ("android" + suffix), "mock_executable_bytes");
     WriteToFile(launcher_dir / "lib" / "advancedFeatures.ini", "");
     WriteToFile(launcher_dir / "lib" / "emu-original-feature-flags.protobuf", "");
-    WriteToFile(launcher_dir / "android-device-hub" / device_hub_name, "mock_executable_bytes");
 
     sys_->SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR", launcher_dir.string());
 
     ASSERT_OK_AND_ASSIGN(auto paths, ResolveEmulatorPaths(false));
 
-    EXPECT_TRUE(paths.HasAndroidDeviceHub());
-    EXPECT_EQ(paths.android_device_hub_binary,
-              launcher_dir / "android-device-hub" / device_hub_name);
+    EXPECT_TRUE(paths.HasAndroidCli());
+    EXPECT_EQ(paths.android_cli_binary, launcher_dir / "bin" / ("android" + suffix));
 }
 
-TEST_F(InputPathsTest, ResolveEmulatorPathsWithZeroByteAndroidDeviceHub) {
+TEST_F(InputPathsTest, ResolveEmulatorPathsWithZeroByteAndroidCli) {
     tmp_->MakeSubDir("launcher/bin");
     tmp_->MakeSubDir("launcher/lib/qemu");
     tmp_->MakeSubDir("launcher/lib64");
     tmp_->MakeSubDir("launcher/share/qemu");
-    tmp_->MakeSubDir("launcher/android-device-hub");
 
     fs::path launcher_dir = tmp_->Path() / "launcher";
     ASSERT_OK_AND_ASSIGN(auto canon, android::base::file::make_canonical(launcher_dir));
     launcher_dir = canon;
 
     std::string suffix = "";
-    std::string device_hub_name = "android-device-hub";
 #ifdef _WIN32
     suffix = ".exe";
-    device_hub_name = "android_device_hub.exe";
 #endif
 
     WriteToFile(launcher_dir / "bin" / ("qemu-system-x86_64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("qemu-system-aarch64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("netsimd" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("crashpad_handler" + suffix), "");
+    WriteToFile(launcher_dir / "bin" / ("android" + suffix), "");
     WriteToFile(launcher_dir / "lib" / "advancedFeatures.ini", "");
     WriteToFile(launcher_dir / "lib" / "emu-original-feature-flags.protobuf", "");
-    WriteToFile(launcher_dir / "android-device-hub" / device_hub_name, "");
 
     sys_->SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR", launcher_dir.string());
 
     ASSERT_OK_AND_ASSIGN(auto paths, ResolveEmulatorPaths(false));
 
-    EXPECT_FALSE(paths.HasAndroidDeviceHub());
-    EXPECT_TRUE(paths.android_device_hub_binary.empty());
+    EXPECT_FALSE(paths.HasAndroidCli());
+    EXPECT_TRUE(paths.android_cli_binary.empty());
 }
 
 TEST_F(InputPathsTest, ResolveEmulatorPathsWithNonAsciiDirectory) {

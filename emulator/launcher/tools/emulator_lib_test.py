@@ -148,18 +148,21 @@ class EmulatorLocatorTest(unittest.TestCase):
     @patch.object(Path, "is_file", return_value=True)
     @patch.object(Path, "is_dir", return_value=False)
     @patch.object(Path, "exists", return_value=True)
-    def test_locate_device_hub_use_zip_uses_extracted_launcher_dir(
+    def test_locate_device_hub_use_zip_uses_runfiles(
         self, mock_exists, mock_is_dir, mock_is_file, mock_access, mock_system
     ):
+        self.mock_runfiles.Rlocation.return_value = "/mock/android-device-hub"
         zip_locator = EmulatorLocator(
             "x86_64", True, "/tmp", None, android_device_hub=True
         )
         zip_locator.goldfish_exec = Path("/tmp/goldfish/emulator/emulator")
         zip_locator._locate_device_hub()
-        self.mock_runfiles.Rlocation.assert_not_called()
+        self.mock_runfiles.Rlocation.assert_called_once_with(
+            "goldfish+/emulator/launcher/android-device-hub/android-device-hub"
+        )
         self.assertEqual(
             zip_locator.device_hub_exec,
-            Path("/tmp/goldfish/emulator/android-device-hub/android-device-hub"),
+            Path("/mock/android-device-hub"),
         )
 
     @patch("platform.system", return_value="Linux")
