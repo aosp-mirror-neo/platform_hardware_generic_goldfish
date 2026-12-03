@@ -19,11 +19,14 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/numbers.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -31,10 +34,14 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+#include "android/base/testing/needs_winsock.h"
+#include "android/base/testing/test_system.h"
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
+#include "android/sockets/scoped_socket.h"
 #include "fake_qemu_callbacks.h"
 #include "goldfish/adb/adb_shell_runner.h"
+#include "goldfish/adb/testing/adbkey_test_support.h"
 #include "goldfish/archive/deque_reader.h"
 #include "goldfish/archive/deque_writer.h"
 #include "goldfish/async/libuv_event_loop.h"
@@ -607,6 +614,94 @@ TEST_F(AvdExtendedUniverseTest, BootCompleteAndPostLoadCoalesceDeviceSkinOverlay
     ASSERT_EQ(commands.size(), 2u);
     EXPECT_EQ(commands[0], "blocker");
     EXPECT_THAT(commands[1], ::testing::HasSubstr("com.*.pixel_9_pro_fold)"));
+}
+
+TEST_F(AvdExtendedUniverseTest, ResolveAdbSerialNumberUsesAdbPortMinusOneWhenAvailable) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.adb_port = 5555;
+    EXPECT_EQ(AvdExtendedUniverse::ResolveAdbSerialNumber(props), 5554);
+
+    // Non-adjacent `-ports <console>,<adb>` ports: ADB registers `emulator-<adb_port - 1>`.
+    props.serial_number = 10003;
+    props.adb_port = 10000;
+    EXPECT_EQ(AvdExtendedUniverse::ResolveAdbSerialNumber(props), 9999);
+
+    // Fallback when `adb_port` is unset or invalid.
+    props.serial_number = 5554;
+    props.adb_port = 0;
+    EXPECT_EQ(AvdExtendedUniverse::ResolveAdbSerialNumber(props), 5554);
+    props.adb_port = 1;
+    EXPECT_EQ(AvdExtendedUniverse::ResolveAdbSerialNumber(props), 5554);
+}
+
+TEST_F(AvdExtendedUniverseTest, DefaultAdbShellRunnerUsesAdbPortMinusOneForNonAdjacentPorts) {
+    android::base::TestSystem sys("");
+
+    android::base::ScopedSocket listener(android::base::socketTcp4LoopbackServer(/*port=*/0));
+    bool use_ipv6 = false;
+    if (!listener.valid()) {
+        listener.reset(android::base::socketTcp6LoopbackServer(/*port=*/0));
+        use_ipv6 = true;
+    }
+    ASSERT_TRUE(listener.valid());
+    const int port = android::base::socketGetPort(listener.get());
+    ASSERT_GT(port, 0);
+
+    std::string received_transport;
+    std::string received_shell;
+    absl::Notification handled;
+    std::thread server_thread([&]() {
+        android::base::ScopedSocket client(android::base::socketAcceptAny(listener.get()));
+        if (!client.valid()) {
+            return;
+        }
+        auto read_msg = [&](std::string* out) -> bool {
+            char hdr[4];
+            if (!android::base::socketRecvAll(client.get(), hdr, sizeof(hdr))) {
+                return false;
+            }
+            uint32_t len = 0;
+            if (!absl::SimpleHexAtoi(std::string_view(hdr, sizeof(hdr)), &len)) {
+                return false;
+            }
+            out->assign(len, '\0');
+            return android::base::socketRecvAll(client.get(), out->data(), len);
+        };
+        if (read_msg(&received_transport)) {
+            constexpr std::string_view kOkay = "OKAY";
+            android::base::socketSendAll(client.get(), kOkay.data(), kOkay.size());
+            if (read_msg(&received_shell)) {
+                android::base::socketSendAll(client.get(), kOkay.data(), kOkay.size());
+            }
+        }
+        handled.Notify();
+    });
+
+    const adb::testing::ScopedDefaultAdbClientPort scoped_adb_port(port);
+    auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                  /*avd_api=*/33);
+    props->serial_number = 10003;
+    props->adb_port = 10000;
+    props->snapshot_update_time = true;
+
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            std::move(props), std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            /*qemu_loop=*/nullptr);
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+
+    const bool got_request = handled.WaitForNotificationWithTimeout(absl::Seconds(5));
+    if (!got_request) {
+        // Wake the blocking accept() so server_thread joins cleanly on failure.
+        android::base::ScopedSocket wake(use_ipv6 ? android::base::socketTcp6LoopbackClient(port)
+                                                  : android::base::socketTcp4LoopbackClient(port));
+    }
+    universe.reset();
+    server_thread.join();
+
+    ASSERT_TRUE(got_request);
+    EXPECT_EQ(received_transport, "host:transport:emulator-9999");
+    EXPECT_THAT(received_shell, ::testing::StartsWith("shell:cmd alarm set-time "));
 }
 
 }  // namespace

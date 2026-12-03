@@ -59,6 +59,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
   public:
     static absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> Create(
             std::unique_ptr<AvdProperties> props);
+    static int32_t ResolveAdbSerialNumber(const AvdProperties& props);
     static std::unique_ptr<AvdExtendedUniverse> CreateForTesting(
             std::unique_ptr<AvdProperties> props,
             std::unique_ptr<display::IMultiDisplay> multi_display,
