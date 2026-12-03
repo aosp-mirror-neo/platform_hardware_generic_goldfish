@@ -572,6 +572,7 @@ emulator/android-device-hub/Android Device Hub.app/Contents/Resources/screen-sha
 emulator/android-device-hub/Android Device Hub.app/Contents/Resources/screen-sharing-agent/screen-sharing-agent.jar
 emulator/android-device-hub/android-device-hub
 emulator/bin/
+emulator/bin/android
 emulator/bin/crashpad_handler
 emulator/bin/crashreport
 emulator/bin/img2simg

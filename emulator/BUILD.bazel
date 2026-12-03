@@ -535,10 +535,37 @@ pkg_files(
     }),
 )
 
+pkg_files(
+    # The `android` launcher from the public Android CLI release. It is kept
+    # out of all_binaries so that it is packaged as released, without being
+    # stripped.
+    name = "android_cli_launcher",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_aarch64": [
+            "@android_cli_linux_aarch64//file",
+        ],
+        "@platforms//os:linux": [
+            "@android_cli_linux_x86_64//file",
+        ],
+        "@platforms//os:macos": [
+            "@android_cli_darwin_aarch64//file",
+        ],
+        # The release has no Windows ARM64 launcher. Windows on ARM runs the
+        # x86_64 one under emulation, like netsim.
+        "@platforms//os:windows": [
+            "@android_cli_windows_x86_64//file",
+        ],
+        "//conditions:default": [],
+    }),
+    attributes = pkg_attributes(mode = "0755"),
+    prefix = "bin",
+)
+
 pkg_filegroup(
     name = "emulator-dir",
     srcs = [
         ":advanced_features",
+        ":android_cli_launcher",
         ":data_virtualscene",
         ":emulator-access",
         ":emulator_notice_md",
@@ -570,6 +597,7 @@ pkg_filegroup(
     name = "emulator-dir-unstripped",
     srcs = [
         ":advanced_features",
+        ":android_cli_launcher",
         ":data_virtualscene",
         ":emulator-access",
         ":emulator_notice_md",

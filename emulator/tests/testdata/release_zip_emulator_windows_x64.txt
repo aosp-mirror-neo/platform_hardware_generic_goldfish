@@ -121,6 +121,7 @@ emulator/android-device-hub/vk_swiftshader.dll
 emulator/android-device-hub/vk_swiftshader_icd.json
 emulator/android-device-hub/vulkan-1.dll
 emulator/bin/
+emulator/bin/android.exe
 emulator/bin/crashpad_handler.exe
 emulator/bin/crashreport.exe
 emulator/bin/img2simg.exe
