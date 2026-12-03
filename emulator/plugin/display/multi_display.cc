@@ -350,6 +350,7 @@ class MultiDisplayImpl : public IMultiDisplay {
         restored_displays.reserve(saved_virtual.size());
         std::vector<devices::multidisplay::MultiDisplayDevice::RestoredDisplay> device_restored;
         device_restored.reserve(saved_virtual.size());
+        const absl::MutexLock mode_lock(mode_switch_mutex_);
         {
             const absl::MutexLock lock(display_access_);
             removed_virtual = std::move(virtual_displays_);
@@ -388,10 +389,15 @@ class MultiDisplayImpl : public IMultiDisplay {
             for (const auto& [id, active] : saved_active_states) {
                 active_states_[id] = active;
             }
-            display_mode_ = res_m;
+            display_mode_ = static_cast<PhysicalModel::DisplayMode>(res_m);
         }
 
+        const auto restored_mode = static_cast<PhysicalModel::DisplayMode>(res_m);
         if (auto* avd = avd::GetNullableAvd()) {
+            // Keep PhysicalModel::SetDisplayMode outside display_access_ because
+            // SetDisplayMode acquires PhysicalModel::mutex_, while foldable posture
+            // updates can notify MultiDisplayImpl::SetFolded() -> display_access_.
+            avd->GetSensorsPhysicalModel().SetDisplayMode(restored_mode);
             if (auto device = avd->GetActiveMultiDisplayDevice()) {
                 device->SyncRestoredDisplays(device_restored);
             }
@@ -417,9 +423,13 @@ class MultiDisplayImpl : public IMultiDisplay {
             FireEvent(DisplayEvent{DisplayEvent::AddedEvent{restored}});
         }
 
-        SetFolded(res_f);
-        ApplyResizableDisplayConfig(res_m, /*update_ui_info=*/
-                                    !(res_m == IMultiDisplay::kDisplayModeFoldable && res_f));
+        bool restored_folded = res_f;
+        if (auto* avd = avd::GetNullableAvd();
+            avd != nullptr && !avd->GetSensorsPhysicalModel().IsFoldableActive()) {
+            restored_folded = false;
+        }
+        SetFolded(restored_folded);
+        ApplyResizableDisplayConfig(restored_mode, /*update_ui_info=*/!restored_folded);
 
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
@@ -428,6 +438,7 @@ class MultiDisplayImpl : public IMultiDisplay {
     }
 
     void Reset() override {
+        const absl::MutexLock mode_lock(mode_switch_mutex_);
         VirtualDisplayMap removed_virtual;
         {
             const absl::MutexLock lock(display_access_);
@@ -444,12 +455,23 @@ class MultiDisplayImpl : public IMultiDisplay {
                     ++it;
                 }
             }
-            display_mode_ = 0;
+            is_folded_ = false;
+            display_mode_ = PhysicalModel::DisplayMode::kPhone;
+        }
+
+        if (auto* avd = avd::GetNullableAvd()) {
+            auto& pm = avd->GetSensorsPhysicalModel();
+            if (pm.IsFoldableActive()) {
+                pm.SetTargetPosture(
+                        static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
+                        PhysicalInterpolation::kStep);
+            }
+            pm.SetDisplayMode(PhysicalModel::DisplayMode::kPhone);
         }
 
         // The rebooting guest re-reads the active display config from the GPU: keep it (and
         // display 0's host dimensions) in sync with the reset display_mode_.
-        ApplyResizableDisplayConfig(0, /*update_ui_info=*/true);
+        ApplyResizableDisplayConfig(PhysicalModel::DisplayMode::kPhone, /*update_ui_info=*/true);
 
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
@@ -485,53 +507,64 @@ class MultiDisplayImpl : public IMultiDisplay {
         return is_folded_;
     }
 
-    void SetDisplayMode(uint32_t mode, uint32_t width, uint32_t height, uint32_t dpi,
-                        uint32_t guest_mode_id) override {
-        if (mode != IMultiDisplay::kDisplayModeFoldable) {
-            if (IsFolded()) {
-                SharedDisplay d0;
-                if (auto s0 = GetDisplay(0); s0.ok()) {
-                    d0 = s0->lock();
-                }
+    void SetDisplayMode(PhysicalModel::DisplayMode mode, uint32_t width, uint32_t height,
+                        uint32_t dpi, uint32_t guest_mode_id) override {
+        const absl::MutexLock mode_lock(mode_switch_mutex_);
+        bool leaving_foldable = false;
+        bool should_wait_for_unfold = false;
+        SharedDisplay d0;
+        absl::Time deadline;
+        IDisplay::ScopedFrameListener unfold_listener;
+        FrameId after_id = 0;
 
-                const absl::Time deadline = absl::Now() + absl::Milliseconds(2000);
-                IDisplay::ScopedFrameListener unfold_listener;
-                FrameId after_id = 0;
-                if (d0) {
-                    unfold_listener = d0->AddFrameListener([](const FrameEvent&) {});
-                    (void)d0->WaitForFreshFrame(deadline);
-                    after_id = d0->CurrentFrameId();
-                }
-
-                PhysicalModel& pm = ::goldfish::avd::GetAvd().GetSensorsPhysicalModel();
-                if (pm.HasFoldableModel()) {
-                    pm.SetTargetPosture(
-                            static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
-                            PhysicalInterpolation::kStep);
-                }
-
-                // Wait for display 0 to receive a non-blank frame after setting target posture
-                bool received_frame = false;
-                if (d0) {
-                    while (absl::Now() < deadline) {
-                        auto frame = d0->WaitForFrame(deadline, after_id);
-                        if (!frame.ok()) {
-                            break;
-                        }
-                        after_id = (*frame)->event().frame_id;
-                        if (!(*frame)->event().blank) {
-                            received_frame = true;
-                            break;
-                        }
+        if (auto* avd = ::goldfish::avd::GetNullableAvd()) {
+            auto& pm = avd->GetSensorsPhysicalModel();
+            leaving_foldable = pm.IsFoldableActive() && !pm.IsFoldableDisplayMode(mode);
+            if (leaving_foldable) {
+                if (IsFolded()) {
+                    should_wait_for_unfold = true;
+                    if (auto s0 = GetDisplay(0); s0.ok()) {
+                        d0 = s0->lock();
+                    }
+                    deadline = absl::Now() + absl::Milliseconds(2000);
+                    if (d0) {
+                        unfold_listener = d0->AddFrameListener([](const FrameEvent&) {});
+                        (void)d0->WaitForFreshFrame(deadline);
+                        after_id = d0->CurrentFrameId();
                     }
                 }
-
-                if (!received_frame) {
-                    // TODO: maybe trigger a power down and power up to force a
-                    // update, but go ahead any way, as it is usually harmless
-                    LOG(INFO) << "Timeout while waiting for display 0 to receive a frame after "
-                                 "setting target posture to kOpened.";
+                // Atomically deactivate folding and reset posture/hinge angles to kOpened under
+                // PhysicalModel::mutex_ before waiting for display 0's unfold frame so no
+                // concurrent fold or posture RPC can land during the wait window.
+                pm.SetDisplayMode(mode);
+                if (IsFolded()) {
+                    SetFolded(false);
                 }
+            }
+        }
+
+        if (should_wait_for_unfold) {
+            // Wait for display 0 to receive a non-blank frame after unfolding.
+            bool received_frame = false;
+            if (d0) {
+                while (absl::Now() < deadline) {
+                    auto frame = d0->WaitForFrame(deadline, after_id);
+                    if (!frame.ok()) {
+                        break;
+                    }
+                    after_id = (*frame)->event().frame_id;
+                    if (!(*frame)->event().blank) {
+                        received_frame = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!received_frame) {
+                // TODO: maybe trigger a power down and power up to force a
+                // update, but go ahead any way, as it is usually harmless
+                LOG(INFO) << "Timeout while waiting for display 0 to receive a frame after "
+                             "setting target posture to kOpened.";
             }
         }
 
@@ -541,6 +574,16 @@ class MultiDisplayImpl : public IMultiDisplay {
             mode_changed = display_mode_ != mode;
             display_mode_ = mode;
         }
+        if (!leaving_foldable) {
+            if (auto* avd = ::goldfish::avd::GetNullableAvd()) {
+                auto& pm = avd->GetSensorsPhysicalModel();
+                pm.SetDisplayMode(mode);
+                if (!pm.IsFoldableActive() && IsFolded()) {
+                    SetFolded(false);
+                }
+            }
+        }
+        ::goldfish::legacy::GetGoldfishGpu().SetDisplayActiveConfig(static_cast<int>(mode));
 
         uint32_t flags = 0;
         if (auto screen = GetDisplay(0); screen.ok()) {
@@ -576,7 +619,7 @@ class MultiDisplayImpl : public IMultiDisplay {
         if (auto device = avd->GetActiveMultiDisplayDevice()) {
             device->SendSetDisplay(guest_mode_id, width, height, dpi, flags);
         } else {
-            LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << mode
+            LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << static_cast<uint32_t>(mode)
                          << ", guest_mode_id=" << guest_mode_id << ", " << width << "x" << height
                          << ", dpi=" << dpi << ") message: guest multidisplay device is not connected.";
         }
@@ -587,7 +630,7 @@ class MultiDisplayImpl : public IMultiDisplay {
         }
     }
 
-    uint32_t GetDisplayMode() const override {
+    PhysicalModel::DisplayMode GetDisplayMode() const override {
         const absl::MutexLock lock(display_access_);
         return display_mode_;
     }
@@ -607,20 +650,21 @@ class MultiDisplayImpl : public IMultiDisplay {
     // applied when switches arrive faster than ADB serves them.
     static void ApplyGuestDisplayModeOverAdb(::goldfish::adb::AdbShellRunner& adb_shell,
                                              std::optional<uint32_t> sf_mode_id, uint32_t dpi,
-                                             uint32_t mode) {
+                                             PhysicalModel::DisplayMode mode) {
         std::vector<std::string> commands;
         if (sf_mode_id) {
             commands.push_back(
                     absl::StrCat("su 0 service call SurfaceFlinger 1035 i32 ", *sf_mode_id));
         }
         commands.push_back(absl::StrCat("wm density ", dpi));
-        const bool large_display = mode != IMultiDisplay::kDisplayModePhone;
+        const bool large_display = mode != PhysicalModel::DisplayMode::kPhone;
         commands.push_back(absl::StrCat("cmd window set-ignore-orientation-request ",
                                         large_display ? "true" : "false"));
         adb_shell.Run(std::move(commands), ::goldfish::adb::AdbShellRunner::kQuickRetry,
                       std::string(kAdbDisplayModeJob), [mode](const absl::Status& status) {
                           if (!status.ok() && !absl::IsCancelled(status)) {
-                              LOG(WARNING) << "Failed to apply display mode " << mode
+                              LOG(WARNING) << "Failed to apply display mode "
+                                           << static_cast<uint32_t>(mode)
                                            << " to the guest via ADB: " << status;
                           }
                       });
@@ -631,7 +675,7 @@ class MultiDisplayImpl : public IMultiDisplay {
     // the AVD is resizable (a no-op otherwise: GoldfishGpu then knows no config for `mode`).
     // `update_ui_info` also pushes the new size to the guest console; callers skip it while the
     // device is folded, where display 0 is inactive.
-    void ApplyResizableDisplayConfig(uint32_t mode, bool update_ui_info) {
+    void ApplyResizableDisplayConfig(PhysicalModel::DisplayMode mode, bool update_ui_info) {
         int cfg_w = 0, cfg_h = 0, cfg_dpi_x = 0, cfg_dpi_y = 0;
         auto& gpu = ::goldfish::legacy::GetGoldfishGpu();
         if (!gpu.GetDisplayConfig(static_cast<int>(mode), &cfg_w, &cfg_h, &cfg_dpi_x,
@@ -721,9 +765,14 @@ class MultiDisplayImpl : public IMultiDisplay {
     QemuDisplayMap qemu_displays_ ABSL_GUARDED_BY(display_access_);
     VirtualDisplayMap virtual_displays_ ABSL_GUARDED_BY(display_access_);
     std::unordered_map<DisplayId, bool> active_states_ ABSL_GUARDED_BY(display_access_);
-    uint32_t display_mode_ ABSL_GUARDED_BY(display_access_) = 0;
+    PhysicalModel::DisplayMode display_mode_ ABSL_GUARDED_BY(display_access_) =
+            PhysicalModel::DisplayMode::kPhone;
     const bool has_hinge_;
     bool is_folded_ ABSL_GUARDED_BY(display_access_) = false;
+    // Serializes display-mode transitions (SetDisplayMode/Load/Reset) so display_mode_
+    // and PhysicalModel::foldable_active_ cannot diverge under concurrent calls.
+    // Lock order: mode_switch_mutex_ -> PhysicalModel::mutex_ / display_access_.
+    absl::Mutex mode_switch_mutex_;
     mutable absl::Mutex display_access_;
 };
 

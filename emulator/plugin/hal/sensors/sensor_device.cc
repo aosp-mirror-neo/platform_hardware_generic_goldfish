@@ -490,7 +490,8 @@ class SensorDevice : public ISensorDevice {
 
     void SetPhysicalParameterValue(PhysicalParameter parameter, const float* val,
                                    const size_t count, PhysicalInterpolation interpolation_mode) {
-        physical_model_->SetPhysicalParameterValue(parameter, val, count, interpolation_mode);
+        physical_model_->SetPhysicalParameterValue(parameter, val, count, interpolation_mode)
+                .IgnoreError();
     }
 
     bool Enabled(size_t sensor_id) const { return (enabled_mask_ & (1U << sensor_id)) != 0; }
