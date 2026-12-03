@@ -15,8 +15,10 @@
 #include "gpu_device.h"
 
 #include <cstddef>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -56,6 +58,66 @@ bool IsVulkanEnabledWithOverrides(bool default_vulkan_enabled, const char* rende
     }
     return enabled;
 }
+
+#ifdef __linux__
+constexpr std::string_view kAngleDefaultPlatformEnv = "ANGLE_DEFAULT_PLATFORM";
+constexpr std::string_view kAnglePlatformVulkan = "vulkan";
+constexpr std::string_view kLdLibraryPathEnv = "LD_LIBRARY_PATH";
+constexpr std::string_view kGlesAngleSubdir = "gles_angle";
+constexpr std::string_view kVulkanSubdir = "vulkan";
+
+// On Linux, the default host GLES drivers in lib64/ are Mesa3D while source-built
+// ANGLE libraries live alongside them in lib64/gles_angle/. When the caller opts in
+// with ANGLE_DEFAULT_PLATFORM=vulkan, prepend lib64/gles_angle/ (and lib64/vulkan/
+// so ANGLE's dlopen("libvulkan.so") resolves the bundled Vulkan loader) to QEMU's
+// LD_LIBRARY_PATH without altering the launcher or Android Device Hub environment.
+void MaybeConfigureLinuxAngleLibraryPath(const EmulatorConfig& emulator,
+                                         absl::flat_hash_map<std::string, std::string>& env) {
+    if (System::Get()->EnvGet(kAngleDefaultPlatformEnv) != kAnglePlatformVulkan) {
+        return;
+    }
+
+    const fs::path& lib64_dir = emulator.emulator_paths().lib64_directory;
+    if (lib64_dir.empty()) {
+        LOG(WARNING) << "ANGLE_DEFAULT_PLATFORM=vulkan requested, but emulator lib64 directory is "
+                        "not configured; cannot locate lib64/gles_angle and leaving "
+                        "LD_LIBRARY_PATH unchanged. Verify the emulator installation layout or "
+                        "unset ANGLE_DEFAULT_PLATFORM.";
+        return;
+    }
+
+    const fs::path gles_angle_dir = lib64_dir / kGlesAngleSubdir;
+    std::error_code ec;
+    const fs::file_status angle_status = fs::status(gles_angle_dir, ec);
+    if (ec || !fs::is_directory(angle_status)) {
+        const std::string reason =
+                angle_status.type() == fs::file_type::not_found
+                        ? (ec ? absl::StrCat("was not found (", ec.message(), ")")
+                              : "was not found")
+                        : (ec ? absl::StrCat("could not be accessed (", ec.message(), ")")
+                              : "is not a directory");
+        LOG(WARNING) << "ANGLE_DEFAULT_PLATFORM=vulkan requested, but ANGLE GLES directory '"
+                     << gles_angle_dir.string() << "' " << reason
+                     << "; falling back to default GLES libraries in '" << lib64_dir.string()
+                     << "'. Ensure lib64/gles_angle is packaged as an accessible directory or "
+                        "unset ANGLE_DEFAULT_PLATFORM.";
+        return;
+    }
+
+    std::vector<std::string> ld_entries = {gles_angle_dir.string()};
+    const fs::path vulkan_dir = lib64_dir / kVulkanSubdir;
+    if (android::base::file::is_dir(vulkan_dir)) {
+        ld_entries.push_back(vulkan_dir.string());
+    }
+    if (std::string current_ld_path = System::Get()->EnvGet(kLdLibraryPathEnv);
+        !current_ld_path.empty()) {
+        ld_entries.push_back(std::move(current_ld_path));
+    }
+    env[std::string(kLdLibraryPathEnv)] = absl::StrJoin(ld_entries, ":");
+    LOG(INFO) << "ANGLE_DEFAULT_PLATFORM=vulkan: using ANGLE GLES libraries from "
+              << gles_angle_dir.string();
+}
+#endif
 
 }  // namespace
 
@@ -118,6 +180,8 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
     }
 
 #ifdef __linux__
+    MaybeConfigureLinuxAngleLibraryPath(emulator, env);
+
     // The bundled Mesa libGLESv2.so/libEGL.so (used when the renderer needs
     // GLES, e.g. API < 37 guests) pull in lib64/libgallium_dri.so, which has a
     // ~4.4 KiB initial-exec TLS segment. glibc only reserves 512 bytes of

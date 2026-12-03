@@ -197,6 +197,16 @@ filegroup(
 )
 
 filegroup(
+    name = "gles_angle_binaries",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            "@angle//:gles_drivers",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+filegroup(
     name = "vulkan_binaries",
     srcs = select({
         "@platforms//os:macos": [
@@ -262,6 +272,11 @@ all_binaries = [
         ":egl_binaries",
         ":vulkan_binaries",
     ],
+}) + select({
+    "@goldfish_build//platforms:is_linux_x64": [
+        ":gles_angle_binaries",
+    ],
+    "//conditions:default": [],
 })
 
 generate_notice_file(
@@ -397,6 +412,15 @@ pkg_files(
 )
 
 pkg_files(
+    name = "gles_angle",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_x64": [":gles_angle_binaries"],
+        "//conditions:default": [],
+    }),
+    prefix = "lib64/gles_angle",
+)
+
+pkg_files(
     name = "vulkan",
     srcs = [":vulkan_binaries"],
     prefix = "lib64/vulkan",
@@ -425,6 +449,12 @@ pkg_filegroup(
 remapped_pkg_files(
     name = "egl_stripped",
     src = ":egl",
+    transform = ":goldfish_binaries_stripped",
+)
+
+remapped_pkg_files(
+    name = "gles_angle_stripped",
+    src = ":gles_angle",
     transform = ":goldfish_binaries_stripped",
 )
 
@@ -557,6 +587,11 @@ pkg_filegroup(
             ":vulkan_stripped",
         ],
     }) + select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            ":gles_angle_stripped",
+        ],
+        "//conditions:default": [],
+    }) + select({
         "@platforms//os:windows": [
             ":win-bin-dlls",
             ":win-dlls",
@@ -588,6 +623,11 @@ pkg_filegroup(
             ":vulkan",
         ],
     }) + select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            ":gles_angle",
+        ],
+        "//conditions:default": [],
+    }) + select({
         "@platforms//os:windows": [
             ":win-bin-dlls",
             ":win-dlls",
@@ -600,7 +640,7 @@ pkg_filegroup(
 parallel_pkg_zip(
     name = "release",
     srcs = [
-        "emulator-dir",
+        ":emulator-dir",
         ":security",
     ],
     compression_level = select({
@@ -615,7 +655,7 @@ parallel_pkg_zip(
 parallel_pkg_zip(
     name = "release_internal",
     srcs = [
-        "emulator-dir",
+        ":emulator-dir",
         ":security",
     ],
     compression_level = select({
@@ -630,7 +670,7 @@ parallel_pkg_zip(
 parallel_pkg_zip(
     name = "release_unstripped",
     srcs = [
-        "emulator-dir-unstripped",
+        ":emulator-dir-unstripped",
         ":security",
     ],
     compression_level = select({
@@ -677,6 +717,7 @@ native_symbols_pkg(
         "qemu": ":qemu",
         "plugins": ":plugins",
         "egl": ":egl",
+        "gles_angle": ":gles_angle",
         "vulkan": ":vulkan",
     },
     package_file_name = "sdk-repo-{platform}-{product_name}-native-symbols-{build_id}.zip",
