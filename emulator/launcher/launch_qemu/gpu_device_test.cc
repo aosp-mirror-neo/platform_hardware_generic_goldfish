@@ -331,6 +331,135 @@ TEST(GpuDeviceTest, LinuxStaticTlsTunablesEnv) {
     EXPECT_THAT(dev.getQemuEnv(emu.config()),
                 testing::Contains(Pair("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")));
 }
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathRequiresVulkanPlatformEnv) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    const fs::path vulkan_dir = lib64_dir / "vulkan";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+    ASSERT_OK(base::file::mkdir_recursive(vulkan_dir, 0755));
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    // Unset: keep default Mesa GLES libraries (do not override LD_LIBRARY_PATH).
+    EXPECT_THAT(dev.getQemuEnv(emu.config()), Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+
+    // Non-vulkan platform value: still keep default Mesa GLES libraries.
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "gl");
+    EXPECT_THAT(dev.getQemuEnv(emu.config()), Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+
+    // ANGLE_DEFAULT_PLATFORM=vulkan: prepend lib64/gles_angle and lib64/vulkan.
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "vulkan");
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("LD_LIBRARY_PATH", absl::StrCat(angle_dir.string(), ":",
+                                                                       vulkan_dir.string()))));
+
+    // Preserves existing LD_LIBRARY_PATH entries after the ANGLE and Vulkan directories.
+    sys.EnvSet("LD_LIBRARY_PATH", absl::StrCat(lib64_dir.string(), ":/custom/lib"));
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("LD_LIBRARY_PATH",
+                                       absl::StrCat(angle_dir.string(), ":", vulkan_dir.string(),
+                                                    ":", lib64_dir.string(), ":/custom/lib"))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathWithoutVulkanSubdirAndWithNonAsciiPath) {
+    base::TestSystem sys("");
+    const fs::path unicode_root =
+            sys.GetTempRoot()->Path() / fs::path(std::u8string_view(u8"测试_🚀_é"));
+    const fs::path lib64_dir = unicode_root / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "vulkan");
+    sys.EnvSet("LD_LIBRARY_PATH", lib64_dir.string());
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("LD_LIBRARY_PATH",
+                                       absl::StrCat(angle_dir.string(), ":", lib64_dir.string()))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathWarnsWhenGlesAngleDirMissing) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    ASSERT_OK(base::file::mkdir_recursive(lib64_dir, 0755));
+
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "vulkan");
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         AllOf(HasSubstr("gles_angle"), HasSubstr("was not found"))));
+    log.StartCapturingLogs();
+    const auto env = dev.getQemuEnv(emu.config());
+    log.StopCapturingLogs();
+
+    EXPECT_THAT(env, Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathWarnsWhenLib64DirEmptyOrNotDirectory) {
+    base::TestSystem sys("");
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "vulkan");
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory.clear();
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             HasSubstr("emulator lib64 directory is not configured")));
+        log.StartCapturingLogs();
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+        log.StopCapturingLogs();
+    }
+
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64_file_conflict";
+    ASSERT_OK(base::file::mkdir_recursive(lib64_dir, 0755));
+    const fs::path gles_angle_file = lib64_dir / "gles_angle";
+    ASSERT_OK(base::file::touch(gles_angle_file));
+    emu.emulator_paths().lib64_directory = lib64_dir;
+
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                             AllOf(HasSubstr("gles_angle"), HasSubstr("is not a directory"))));
+        log.StartCapturingLogs();
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+        log.StopCapturingLogs();
+    }
+}
 #endif
 
 TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {

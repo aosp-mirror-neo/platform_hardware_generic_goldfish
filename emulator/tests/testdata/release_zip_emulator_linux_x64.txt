@@ -31,6 +31,9 @@ emulator/lib/qemu/
 emulator/lib/qemu/libgfxstream_backend.so
 emulator/lib/qemu/libgoldfish.so
 emulator/lib64/
+emulator/lib64/gles_angle/
+emulator/lib64/gles_angle/libEGL.so
+emulator/lib64/gles_angle/libGLESv2.so
 emulator/lib64/libEGL.so
 emulator/lib64/libGLESv1_CM.so
 emulator/lib64/libGLESv2.so
