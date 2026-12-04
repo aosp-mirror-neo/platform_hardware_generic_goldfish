@@ -13,14 +13,20 @@
 // limitations under the License.
 #include "goldfish/snapshot/snapshot_store.h"
 
+#include <filesystem>
 #include <fstream>
+#include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/strip.h"
 
 #include "android/status/status_macros.h"
@@ -169,6 +175,39 @@ absl::Status FileSnapshotStore::Remove(std::string_view name) {
         return absl::OkStatus();
     }
     return android::base::file::rm_recursive(dir);
+}
+
+absl::Status FileSnapshotStore::RemoveIncompatibleSnapshots() {
+    if (avd_content_dir_.empty() || !android::base::file::exists(snapshots_dir_)) {
+        return absl::OkStatus();
+    }
+    ASSIGN_OR_RETURN(const std::vector<android::base::file::DirEntry> entries,
+                     android::base::file::scan_dir_entries(snapshots_dir_, /*check_links=*/true,
+                                                           /*strict=*/true));
+    std::vector<std::string> errors;
+    for (const android::base::file::DirEntry& entry : entries) {
+        if (entry.type != std::filesystem::file_type::directory) {
+            continue;
+        }
+        if (IsCompatible(entry.path.filename().string())) {
+            continue;
+        }
+        std::error_code empty_ec;
+        const bool is_empty = std::filesystem::is_empty(entry.path, empty_ec) && !empty_ec;
+        if (is_empty) {
+            VLOG(1) << "Removing empty incompatible snapshot directory: " << entry.path.string();
+        } else {
+            LOG(INFO) << "Removing incompatible snapshot directory: " << entry.path.string();
+        }
+        if (const absl::Status status = android::base::file::rm_recursive(entry.path);
+            !status.ok()) {
+            errors.emplace_back(status.message());
+        }
+    }
+    if (errors.empty()) {
+        return absl::OkStatus();
+    }
+    return absl::InternalError(absl::StrJoin(errors, "; "));
 }
 
 }  // namespace goldfish::snapshot

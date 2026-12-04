@@ -16,8 +16,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <fstream>
+#include <system_error>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
@@ -32,7 +35,9 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::android::base::TestTempDir;
+using ::testing::AllOf;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 
 // An arbitrary version for the store under test; the real value is composed
 // by the launcher from kSnapshotVersionBase, the gfxstream version and the
@@ -271,6 +276,137 @@ TEST_F(SnapshotStoreTest, InvalidNamesAreRejectedBeforeTouchingTheFileSystem) {
     // temp dir itself, and the root was never created.
     EXPECT_FALSE(android::base::file::exists(store_.Root()));
     EXPECT_FALSE(android::base::file::exists(temp_dir_.Path() / "escape"));
+}
+
+TEST_F(SnapshotStoreTest, RemoveIncompatibleSnapshotsDeletesIncompatibleAndKeepsCompatible) {
+    // Legacy QEMU-now style snapshot directories (no version.txt).
+    WriteFile(store_.Dir("default_boot") / "screenshot.png", "png");
+    WriteFile(store_.Dir("default_boot") / "hardware.ini", "ini");
+    WriteFile(store_.Dir("default_boot") / "ram.bin", "ram");
+    WriteFile(store_.Dir("default_boot") / "textures.bin", "tex");
+    WriteFile(store_.Dir("default_boot") / "snapshot.pb", "pb");
+    WriteFile(store_.Dir("default_boot") / "compatible.pb", "compat");
+    WriteFile(store_.Dir("snap_2026-11-19_23-08-03") / "ram.bin", "ram");
+    constexpr std::string_view kUnicodeLegacyName = "测试_🚀_é_legacy";
+    WriteFile(store_.Dir(kUnicodeLegacyName) / "ram.bin", "ram");
+    // A directory named version.txt is not a regular version file.
+    ASSERT_OK(
+            android::base::file::mkdir_recursive(store_.Dir("dir_version") / "version.txt", 0755));
+
+    // Incompatible QEMU-next snapshot directories (older version, mismatched GPU device, and
+    // unparsable version.txt).
+    WriteFile(store_.Dir("older_next") / "version.txt", "1");
+    WriteFile(store_.Dir("older_next") / "renderer" / "gfxstream" / "gfxstream_renderer.bin", "r");
+    WriteFile(store_.Dir("wrong_gpu_next") / "version.txt",
+              std::to_string(
+                      MakeSnapshotVersion(kTestGfxstreamVersion, SnapshotGpuDevice::kRutabaga)));
+    WriteFile(store_.Dir("corrupt_next") / "version.txt", "not-a-number");
+
+    // Compatible QEMU-next snapshot directories (current version, ASCII and non-ASCII).
+    ASSERT_OK(store_.WriteVersion("current_next"));
+    WriteFile(store_.Dir("current_next") / "renderer" / "gfxstream" / "gfxstream_renderer.bin",
+              "r");
+    constexpr std::string_view kUnicodeKeepName = "测试_🚀_é_keep";
+    ASSERT_OK(store_.WriteVersion(kUnicodeKeepName));
+
+    // Non-directory entry under snapshots/ must be preserved.
+    const std::filesystem::path stray_file = store_.Root() / "keep_file.txt";
+    WriteFile(stray_file, "keep");
+
+    // A symlink to an external directory without version.txt must never be followed or deleted.
+    const std::filesystem::path outside_dir = temp_dir_.Path() / "outside_dir";
+    WriteFile(outside_dir / "important.txt", "do not delete");
+    const std::filesystem::path dir_symlink = store_.Root() / "symlink_snap";
+    std::error_code symlink_ec;
+    std::filesystem::create_directory_symlink(outside_dir, dir_symlink, symlink_ec);
+
+    ASSERT_OK(store_.RemoveIncompatibleSnapshots());
+
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("default_boot")));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("snap_2026-11-19_23-08-03")));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir(kUnicodeLegacyName)));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("dir_version")));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("older_next")));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("wrong_gpu_next")));
+    EXPECT_FALSE(android::base::file::exists(store_.Dir("corrupt_next")));
+
+    EXPECT_TRUE(store_.IsCompatible("current_next"));
+    EXPECT_TRUE(android::base::file::is_file(store_.Dir("current_next") / "renderer" / "gfxstream" /
+                                             "gfxstream_renderer.bin"));
+    EXPECT_TRUE(store_.IsCompatible(kUnicodeKeepName));
+    EXPECT_TRUE(android::base::file::is_file(stray_file));
+    EXPECT_TRUE(android::base::file::is_dir(store_.Root()));
+    if (!symlink_ec) {
+        EXPECT_TRUE(android::base::file::is_link(dir_symlink));
+        EXPECT_TRUE(android::base::file::is_file(outside_dir / "important.txt"));
+    }
+}
+
+TEST_F(SnapshotStoreTest, RemoveIncompatibleSnapshotsIsNoOpWhenAvdPathEmptyOrMissing) {
+    // Missing <avd>/snapshots directory is a clean no-op.
+    ASSERT_FALSE(android::base::file::exists(store_.Root()));
+    EXPECT_OK(store_.RemoveIncompatibleSnapshots());
+    EXPECT_FALSE(android::base::file::exists(store_.Root()));
+
+    // Empty AVD content path must not scan or delete ./snapshots in the current working directory.
+    const std::filesystem::path cwd_dir = temp_dir_.Path() / "cwd_guard";
+    const std::filesystem::path cwd_legacy_ram =
+            cwd_dir / "snapshots" / "legacy_in_cwd" / "ram.bin";
+    WriteFile(cwd_legacy_ram, "ram");
+
+    std::error_code ec;
+    const std::filesystem::path original_cwd = std::filesystem::current_path(ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::current_path(cwd_dir, ec);
+    ASSERT_FALSE(ec);
+    const absl::Cleanup restore_cwd = [&original_cwd] {
+        std::error_code restore_ec;
+        std::filesystem::current_path(original_cwd, restore_ec);
+    };
+
+    FileSnapshotStore empty_store(std::filesystem::path{}, kTestVersion);
+    EXPECT_OK(empty_store.RemoveIncompatibleSnapshots());
+    EXPECT_TRUE(android::base::file::is_file(cwd_legacy_ram));
+}
+
+TEST_F(SnapshotStoreTest, RemoveIncompatibleSnapshotsReturnsErrorWhenSnapshotsRootIsFile) {
+    WriteFile(store_.Root(), "not a directory");
+    EXPECT_THAT(store_.RemoveIncompatibleSnapshots(), StatusIs(absl::StatusCode::kInternal));
+    EXPECT_TRUE(android::base::file::is_file(store_.Root()));
+}
+
+TEST_F(SnapshotStoreTest, RemoveIncompatibleSnapshotsContinuesPastRemovalError) {
+    const std::filesystem::path probe_dir = temp_dir_.Path() / "perm_probe";
+    const std::filesystem::path probe_file = probe_dir / "file.txt";
+    WriteFile(probe_file, "probe");
+    const absl::Cleanup restore_probe = [&probe_dir] {
+        android::base::file::chmod(probe_dir, 0755).IgnoreError();
+    };
+    ASSERT_OK(android::base::file::chmod(probe_dir, 0555));
+    if (android::base::file::rm(probe_file).ok()) {
+        GTEST_SKIP() << "Filesystem allows deleting files inside a read-only directory";
+    }
+
+    const std::filesystem::path locked_first = store_.Dir("a_locked");
+    const std::filesystem::path removable_middle = store_.Dir("b_removable");
+    const std::filesystem::path locked_last = store_.Dir("c_locked");
+    WriteFile(locked_first / "ram.bin", "ram");
+    WriteFile(removable_middle / "ram.bin", "ram");
+    WriteFile(locked_last / "ram.bin", "ram");
+
+    const absl::Cleanup restore_locked = [&locked_first, &locked_last] {
+        android::base::file::chmod(locked_first, 0755).IgnoreError();
+        android::base::file::chmod(locked_last, 0755).IgnoreError();
+    };
+    ASSERT_OK(android::base::file::chmod(locked_first, 0555));
+    ASSERT_OK(android::base::file::chmod(locked_last, 0555));
+
+    EXPECT_THAT(store_.RemoveIncompatibleSnapshots(),
+                StatusIs(absl::StatusCode::kInternal,
+                         AllOf(HasSubstr("a_locked"), HasSubstr("c_locked"))));
+    EXPECT_TRUE(android::base::file::exists(locked_first));
+    EXPECT_FALSE(android::base::file::exists(removable_middle));
+    EXPECT_TRUE(android::base::file::exists(locked_last));
 }
 
 }  // namespace
