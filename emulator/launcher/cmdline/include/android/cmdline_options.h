@@ -427,7 +427,7 @@ OPT_FLAG(no_ethernet,
 OPT_PARAM(android_serialno, "<android serialno>",
           "Set customized android serial number. The value of this field must "
           "be encodable as 7-bit ASCII and match the regular expression "
-          "“^[a-zA-Z0-9._-,]+$”.")
+          "\"^[a-zA-Z0-9._,-]+$\".")
 OPT_PARAM(vmodule, "<vmodules>", "per-module log verbosity level.")
 
 OPT_FLAG(qemu_telnet, "enable qemu telnet monitor")

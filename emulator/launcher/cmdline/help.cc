@@ -1604,7 +1604,7 @@ static void help_android_serialno(stralloc_t* out) {
     PRINTF(" Set the customized android serial number. The value of this field "
            "must "
            " be encodable as 7-bit ASCII and match the regular expression "
-           "\"^[a-zA-Z0-9._-,]+$\". \n\n");
+           "\"^[a-zA-Z0-9._,-]+$\". \n\n");
 }
 
 static void help_vmodule(stralloc_t* out) {

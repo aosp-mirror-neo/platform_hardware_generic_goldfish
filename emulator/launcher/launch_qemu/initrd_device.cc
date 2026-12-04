@@ -26,12 +26,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -40,6 +42,7 @@
 #include "google/protobuf/text_format.h"
 
 #include "android/base/system.h"
+#include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
 #include "android/goldfish/hardware_config.h"
@@ -58,6 +61,31 @@ namespace {
 constexpr std::string_view kSysfsAndroidDtDir =
         "/sys/bus/platform/devices/ANDR0001:00/properties/android/";
 constexpr std::string_view kSysfsAndroidDtDirDtb = "/proc/device-tree/firmware/android/";
+constexpr std::string_view kAndroidSerialNoPattern = "^[a-zA-Z0-9._,-]+$";
+
+// Resolves the `androidboot.serialno` value for guest boot properties: returns
+// `opts.android_serialno` verbatim when provided and valid per Android CDD
+// 3.2.2, otherwise logs a warning on invalid input and falls back to
+// `avd.Name()` with non-ASCII-alphanumeric characters replaced by 'X' (Play
+// Store rejects '_' and '.' in fallback AVD names; b/479529417).
+std::string ResolveAndroidSerialNo(const AndroidOptions& opts, const Avd& avd) {
+    if (opts.android_serialno != nullptr) {
+        if (IsValidAndroidSerialNo(opts.android_serialno)) {
+            return std::string(opts.android_serialno);
+        }
+        const std::string escaped_serialno =
+                absl::StrReplaceAll(absl::CEscape(opts.android_serialno), {{"\\'", "\\x27"}});
+        LOG(WARNING) << "Ignoring invalid -android-serialno '" << escaped_serialno
+                     << "': must be non-empty 7-bit ASCII matching \"" << kAndroidSerialNoPattern
+                     << "\". Pass a matching serial number or omit the flag; falling back to the "
+                        "sanitized AVD name.";
+    }
+    std::string serialno = avd.Name();
+    std::replace_if(
+            serialno.begin(), serialno.end(),
+            [](unsigned char c) { return !absl::ascii_isalnum(c); }, 'X');
+    return serialno;
+}
 
 // using android::base::splitTokens;
 // using android::base::absl::StrFormat;
@@ -177,13 +205,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
     }
 
     if (!serialno.empty()) {
-        // playstore does not like _ or . etc, replacing them with X
-        // otherwise, it does not allow playstore login
-        std::replace_if(
-                serialno.begin(), serialno.end(), [](unsigned char c) { return !std::isalnum(c); },
-                'X');
-
-        params.push_back({"androidboot.serialno", serialno});
+        params.push_back({"androidboot.serialno", std::move(serialno)});
     }
 
     // Enable Guest ANGLE when host Vulkan is enabled and the system image / feature
@@ -640,6 +662,15 @@ absl::StatusOr<FileHash> hashFile(const fs::path& path) {
 
 }  // namespace
 
+bool IsValidAndroidSerialNo(std::string_view serialno) {
+    if (serialno.empty()) {
+        return false;
+    }
+    return std::all_of(serialno.begin(), serialno.end(), [](unsigned char c) {
+        return absl::ascii_isalnum(c) || c == '.' || c == '_' || c == ',' || c == '-';
+    });
+}
+
 std::vector<std::pair<std::string, std::string>> getBootProperties(const EmulatorConfig& emulator,
                                                                    std::string_view vk_icd) {
     const Avd& avd = emulator.avd();
@@ -655,7 +686,8 @@ std::vector<std::pair<std::string, std::string>> getBootProperties(const Emulato
     int bootPropOpenglesVersion = gles_major_version << 16 | gles_minor_version;
     std::string real_console_tty_prefix = "hvc";
     auto verifiedBootParameters = getVerifiedBootparams(emulator);
-    return getUserspaceBootProperties(hw.hw_cpu_arch, avd.Name(), bootPropOpenglesVersion,
+    std::string serialno = ResolveAndroidSerialNo(emulator.opts(), avd);
+    return getUserspaceBootProperties(hw.hw_cpu_arch, std::move(serialno), bootPropOpenglesVersion,
                                       api_level, real_console_tty_prefix, verifiedBootParameters,
                                       vk_icd, avd, emulator.opts(), emulator.user_paths(),
                                       emulator.feature_flags());

@@ -38,6 +38,7 @@
 #include "goldfish/adb/adbkey.h"
 #include "goldfish/adb/testing/adbkey_test_support.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/file_atomic.h"
 #include "snapshot_device.h"
 
 namespace android::goldfish::test {
@@ -1500,6 +1501,149 @@ TEST(BootProperties, LegacyApiGatesAndroidbootLogcatAndConsolepipe) {
         EXPECT_THAT(active,
                     testing::Not(testing::Contains(testing::Key("androidboot.consolepipe"))));
     }
+}
+
+TEST(IsValidAndroidSerialNo, AcceptsValidCddSerialNumbers) {
+    EXPECT_TRUE(IsValidAndroidSerialNo("omnilabarm0"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("MUSE-US-5554"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("EMULATOR37X3X10"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("0123456789abcdefABCDEF"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("device_01.test,2-a"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("._,-"));
+    EXPECT_TRUE(IsValidAndroidSerialNo("a"));
+}
+
+TEST(IsValidAndroidSerialNo, RejectsEmptyAndDisallowedCharacters) {
+    EXPECT_FALSE(IsValidAndroidSerialNo(""));
+    EXPECT_FALSE(IsValidAndroidSerialNo("MUSE US 5554"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial\n"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial\t1"));
+
+    // Characters between ',' (0x2C) and '_' (0x5F) that are not in [a-zA-Z0-9._,-] must be
+    // rejected.
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial/1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial:5554"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial;1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial=1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial?1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial@1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial[1]"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial\\1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial^1"));
+
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial+1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial$1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial\"1"));
+    EXPECT_FALSE(IsValidAndroidSerialNo("serial\x80"));
+    EXPECT_FALSE(IsValidAndroidSerialNo(std::string_view("abc\0def", 7)));
+}
+
+TEST(BootProperties, AndroidSerialNoOverridesAvdNameAndPreservesValidChars) {
+    base::TestSystem sys("");
+    auto hw = HardwareConfig();
+
+    const auto make_props = [&](AndroidOptions opts, std::string_view avd_name) {
+        FakeEmulator emu(std::move(opts));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return(std::string(avd_name)));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        return getBootProperties(emu.config(), "lavapipe");
+    };
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                         testing::HasSubstr("-android-serialno")))
+            .Times(0);
+    log.StartCapturingLogs();
+
+    // Without -android-serialno, fall back to the AVD name with non-alphanumerics replaced by 'X'.
+    EXPECT_THAT(make_props(AndroidOptions{}, "MediumPhone_ps16k.arm_API_37"),
+                testing::Contains(std::pair{std::string("androidboot.serialno"),
+                                            std::string("MediumPhoneXps16kXarmXAPIX37")}));
+    EXPECT_THAT(make_props(AndroidOptions{}, ""),
+                testing::Not(testing::Contains(testing::Key("androidboot.serialno"))));
+
+    // Valid -android-serialno values override the AVD name and preserve allowed CDD punctuation.
+    for (std::string serialno : {std::string("omnilabarm0"), std::string("MUSE-US-5554"),
+                                 std::string("device_01.test,2-a")}) {
+        SCOPED_TRACE(serialno);
+        const auto props = make_props(AndroidOptions{.android_serialno = serialno.data()},
+                                      "MediumPhone_ps16k.arm_API_37");
+        EXPECT_THAT(props,
+                    testing::Contains(std::pair{std::string("androidboot.serialno"), serialno}));
+    }
+    log.StopCapturingLogs();
+}
+
+TEST(BootProperties, InvalidAndroidSerialNoLogsWarningAndFallsBackToSanitizedAvdName) {
+    base::TestSystem sys("");
+    auto hw = HardwareConfig();
+
+    for (std::string invalid : {std::string(""), std::string("bad serial"), std::string("serial/1"),
+                                std::string("serial:5554"), std::string("alice's_phone"),
+                                std::string("serial\nnext"), std::string("serial\x80")}) {
+        SCOPED_TRACE(invalid);
+        FakeEmulator emu(AndroidOptions{.android_serialno = invalid.data()});
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name())
+                .Times(1)
+                .WillRepeatedly(testing::Return("MediumPhone_ps16k.arm_API_37"));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .Times(1)
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                             testing::AllOf(testing::HasSubstr("-android-serialno"),
+                                            testing::HasSubstr("^[a-zA-Z0-9._,-]+$"),
+                                            testing::Not(testing::HasSubstr("\n")),
+                                            testing::Not(testing::HasSubstr("alice's")))))
+                .Times(1);
+        log.StartCapturingLogs();
+
+        const auto props = getBootProperties(emu.config(), "lavapipe");
+        log.StopCapturingLogs();
+        EXPECT_THAT(props,
+                    testing::Contains(std::pair{std::string("androidboot.serialno"),
+                                                std::string("MediumPhoneXps16kXarmXAPIX37")}));
+    }
+}
+
+TEST(Initrd, WritesAndroidSerialNoToBootconfig) {
+    base::TestSystem sys("");
+    const fs::path temp_root = sys.GetTempRoot()->Path();
+    EXPECT_OK(android::base::file::mkdir_recursive(temp_root / "content", 0755));
+    EXPECT_OK(android::base::file::mkdir_recursive(temp_root / "system", 0755));
+
+    const fs::path system_initrd = temp_root / "system/ramdisk.img";
+    EXPECT_OK(android::base::file::CreatePrivateFileExclusive(system_initrd, "ramdisk"));
+
+    std::string serialno = "device_01.test,2-a";
+    FakeEmulator emu(AndroidOptions{.android_serialno = serialno.data()});
+
+    auto hw = HardwareConfig();
+    SystemImagePaths paths;
+    paths.ramdisk_image = system_initrd;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("MediumPhone_ps16k"));
+    EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths()).WillRepeatedly(testing::ReturnRef(paths));
+    EXPECT_CALL(emu.mock_avd(), GetContentPath())
+            .WillRepeatedly(testing::Return((temp_root / "content").string()));
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+    SnapshotDevice snapshot_dev;
+    EXPECT_OK(snapshot_dev.initialize(emu.config()));
+    GpuDevice gpu_dev("gpu0", snapshot_dev);
+    EXPECT_OK(gpu_dev.initialize(emu.config()));
+    InitrdDevice dev(gpu_dev, snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    const absl::StatusOr<std::string> contents =
+            android::base::file::read_whole_file(temp_root / "content/initrd", /*binary=*/true);
+    ASSERT_OK(contents);
+    EXPECT_THAT(*contents, testing::HasSubstr("androidboot.serialno=\"device_01.test,2-a\""));
+    EXPECT_THAT(*contents, testing::Not(testing::HasSubstr("MediumPhoneXps16k")));
 }
 
 }  // namespace android::goldfish::test

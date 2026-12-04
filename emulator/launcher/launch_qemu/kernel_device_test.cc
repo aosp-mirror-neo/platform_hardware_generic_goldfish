@@ -551,4 +551,50 @@ TEST(Kernel, LegacyApiGatesLogcatConsolepipeOnKernelCmdline) {
                                testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
 }
 
+TEST(Kernel, LegacyApiPropagatesAndroidSerialNoOnKernelCmdline) {
+    const auto make_append = [](int api_level, AndroidOptions opts) {
+        base::TestSystem sys("");
+        FakeEmulator emu(std::move(opts));
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    std::string valid_serial = "MUSE-US-5554";
+    EXPECT_THAT(
+            make_append(/*api_level=*/30, AndroidOptions{.android_serialno = valid_serial.data()}),
+            testing::AllOf(testing::HasSubstr("androidboot.serialno=MUSE-US-5554"),
+                           testing::Not(testing::HasSubstr("androidboot.serialno=mockXavd"))));
+
+    std::string invalid_serial = "bad serial";
+    EXPECT_THAT(make_append(/*api_level=*/30,
+                            AndroidOptions{.android_serialno = invalid_serial.data()}),
+                testing::HasSubstr("androidboot.serialno=mockXavd"));
+
+    // API 31+ passes androidboot.serialno via bootconfig in InitrdDevice, not on -append.
+    EXPECT_THAT(
+            make_append(/*api_level=*/31, AndroidOptions{.android_serialno = valid_serial.data()}),
+            testing::AllOf(testing::HasSubstr("bootconfig"),
+                           testing::Not(testing::HasSubstr("androidboot.serialno="))));
+}
+
 }  // namespace android::goldfish::test

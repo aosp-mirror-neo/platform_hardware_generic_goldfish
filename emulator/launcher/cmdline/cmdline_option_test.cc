@@ -379,3 +379,33 @@ TEST(CmdLineOptions, freeOptionsReleasesAtAvdRepeatedParamsAndLists) {
     EXPECT_EQ(0, parseOptions({"-no-window"}, &opts, &remaining));
     EXPECT_TRUE(android_last_parse_error().empty());
 }
+
+TEST(CmdLineOptions, androidSerialNoOptionIsParsedAndHelpMatchesCddPattern) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-android-serialno", "omnilabarm0"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.android_serialno);
+    EXPECT_STREQ("omnilabarm0", opts.android_serialno);
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.android_serialno);
+
+    STRALLOC_DEFINE(help);
+    EXPECT_EQ(0, android_help_for_option("android-serialno", help));
+    const std::string help_text(stralloc_cstr(help));
+    EXPECT_NE(help_text.find("\"^[a-zA-Z0-9._,-]+$\""), std::string::npos);
+    EXPECT_EQ(help_text.find("^[a-zA-Z0-9._-,]+$"), std::string::npos);
+    stralloc_reset(help);
+
+    STRALLOC_DEFINE(list_help);
+    android_help_list_options(list_help);
+    const std::string list_text(stralloc_cstr(list_help));
+    const size_t flag_pos = list_text.find("-android-serialno");
+    ASSERT_NE(flag_pos, std::string::npos);
+    const size_t next_line = list_text.find('\n', flag_pos);
+    const std::string flag_line = list_text.substr(flag_pos, next_line - flag_pos);
+    EXPECT_NE(flag_line.find("\"^[a-zA-Z0-9._,-]+$\""), std::string::npos);
+    EXPECT_EQ(flag_line.find("^[a-zA-Z0-9._-,]+$"), std::string::npos);
+    stralloc_reset(list_help);
+}
