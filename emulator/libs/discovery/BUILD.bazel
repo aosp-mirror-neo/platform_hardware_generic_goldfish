@@ -22,13 +22,19 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        "//emulator/libs/file",
         "//emulator/libs/ini_file",
-        "//emulator/libs/sockets",
-        "//emulator/libs/system",
+        "//emulator/libs/parsing",
+        "//emulator/libs/process",
+        "//emulator/libs/status_macros",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -54,12 +60,21 @@ cc_test(
     name = "emulator_advertisement_test",
     size = "small",
     srcs = ["emulator_advertisement_test.cc"],
+    data = ["//emulator/libs/process:sleep_emu"],
     visibility = ["//visibility:public"],
     deps = [
         ":emulator_advertisement",
+        "//emulator/libs/file",
+        "//emulator/libs/process",
+        "//emulator/libs/system",
+        "//emulator/libs/system:bazel_info",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
     ],
 )
 

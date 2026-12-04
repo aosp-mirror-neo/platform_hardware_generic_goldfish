@@ -245,7 +245,7 @@ TEST(DiscoveryCmdlineTest, SanitizesNewlinesAndPreservesDiscoveryIniIntegrity) {
         {"avd.id", "Pixel_9"},
         {"cmdline", cmdline},
     };
-    ASSERT_OK(advertiser->Write(props));
+    ASSERT_OK((*advertiser)->Write(props));
 
     const std::filesystem::path discovery_file =
             temp_dir.Path() / absl::StrFormat("pid_%d.ini", android::base::Process::Me()->pid());

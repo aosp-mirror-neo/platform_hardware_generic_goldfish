@@ -56,7 +56,6 @@
 #include "goldfish/async/libuv_signal_handlers.h"
 #include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/when_all.h"
-#include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -143,15 +142,12 @@ absl::StatusOr<PortRange> ParsePortsSearchRangeOption(const char* raw_value) {
 
 absl::Status send_emulator_grpc_shutdown(int serial_number,
                                          const std::filesystem::path& discovery_directory) {
-    ASSIGN_OR_RETURN(const auto advertisement,
-                     ::goldfish::discovery::EmulatorAdvertisement::Create(discovery_directory));
     // TODO it would be good to share this grpc connection with the telnet console.
-    ASSIGN_OR_RETURN(
-            auto client,
-            android::emulation::control::EmulatorGrpcClientBuilder()
-                    .ForDiscoveredEmulator({{"port.serial", std::to_string(serial_number)}},
-                                           advertisement)
-                    .BuildBlocking());
+    ASSIGN_OR_RETURN(auto client, android::emulation::control::EmulatorGrpcClientBuilder()
+                                          .ForDiscoveredEmulator(
+                                                  {{"port.serial", std::to_string(serial_number)}},
+                                                  discovery_directory)
+                                          .BuildBlocking());
     RETURN_IF_ERROR(client->Connect(absl::Seconds(2)));
 
     ASSIGN_OR_RETURN(auto stub, client->Stub<android::emulation::control::EmulatorController>());

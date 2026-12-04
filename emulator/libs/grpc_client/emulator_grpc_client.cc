@@ -270,9 +270,11 @@ EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithDiscoveryFile(
 }
 
 EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::ForDiscoveredEmulator(
-        EmulatorProperties properties, const EmulatorAdvertisement& advertisement) {
+        EmulatorProperties properties, const std::filesystem::path& discovery_directory,
+        const LivenessChecker& liveness_checker) {
     if (!status_.ok()) return *this;
-    auto path = advertisement.DiscoverEmulatorWithProperties(properties);
+    auto path = ::goldfish::discovery::DiscoverEmulatorWithProperties(
+            properties, discovery_directory, liveness_checker);
     if (!path.ok()) {
         status_ = path.status();
         return *this;
@@ -302,13 +304,7 @@ EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithTargetOrDiscovery(
     if (!discovery_file.empty()) {
         return WithDiscoveryFile(discovery_file);
     }
-    auto advertisement = EmulatorAdvertisement::Create(
-            android::goldfish::ConfigDirs::GetDiscoveryDirectory());
-    if (!advertisement.ok()) {
-        status_ = advertisement.status();
-        return *this;
-    }
-    return ForDiscoveredEmulator({}, *advertisement);
+    return ForDiscoveredEmulator({}, android::goldfish::ConfigDirs::GetDiscoveryDirectory());
 }
 
 EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithInterceptor(

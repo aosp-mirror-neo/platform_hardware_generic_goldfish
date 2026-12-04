@@ -45,8 +45,8 @@ using ::android::emulation::remote::Endpoint;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using InterceptorFactory = std::unique_ptr<ClientInterceptorFactoryInterface>;
 using InterceptorFactories = std::vector<InterceptorFactory>;
-using ::goldfish::discovery::EmulatorAdvertisement;
 using ::goldfish::discovery::EmulatorProperties;
+using ::goldfish::discovery::LivenessChecker;
 
 /**
  * @brief Represents the current state of the gRPC connection.
@@ -275,10 +275,28 @@ class EmulatorGrpcClientBuilder {
      */
     EmulatorGrpcClientBuilder& WithDiscoveryFile(const std::filesystem::path& discovery_file);
 
-    // Configures the client to connect to the first running emulator matching
-    // `properties` using the provided `EmulatorAdvertisement` instance.
-    EmulatorGrpcClientBuilder& ForDiscoveredEmulator(EmulatorProperties properties,
-                                                     const EmulatorAdvertisement& advertisement);
+    /**
+     * @brief Configures the client to connect to an emulator matching specific properties.
+     *
+     * This method performs a read-only scan of @p discovery_directory for an active
+     * emulator that matches all key-value pairs specified in @p properties. Once a
+     * matching emulator is found, its discovery file is parsed to extract the gRPC
+     * port (`grpc.port`) and optional security token (`grpc.token`) to configure the
+     * connection endpoint.
+     *
+     * If no matching emulator is found, or if the discovery file is malformed,
+     * the builder's error status is set, and subsequent calls to `BuildBlocking()`
+     * or `BuildCallback()` will fail.
+     *
+     * @param properties The key-value pairs that the emulator must match.
+     * @param discovery_directory Directory to scan for discovery files.
+     * @param liveness_checker Optional predicate checking whether a candidate entry belongs to
+     *                         a live emulator. Uses the default OS process check when null.
+     * @return A reference to the builder for chaining.
+     */
+    EmulatorGrpcClientBuilder& ForDiscoveredEmulator(
+            EmulatorProperties properties, const std::filesystem::path& discovery_directory,
+            const LivenessChecker& liveness_checker = nullptr);
 
     /**
      * @brief Configures the client using a pre-constructed `Endpoint` object.

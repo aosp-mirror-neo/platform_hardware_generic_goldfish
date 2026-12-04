@@ -33,7 +33,6 @@
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
-#include "goldfish/discovery/emulator_advertisement.h"
 #include "hypervisor_service.grpc.pb.h"
 #include "line_command_handler.h"
 #include "screen_recording_service.grpc.pb.h"
@@ -60,7 +59,7 @@ struct ConsoleContext : public LineCommandHandler::Context {
             , discovery_directory_(std::move(discovery_directory)) {}
 
     static absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
-    CreateClient(int port, const discovery::EmulatorAdvertisement& advertisement);
+    CreateClient(int port, const std::filesystem::path& discovery_directory);
 
     absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
     Client();
