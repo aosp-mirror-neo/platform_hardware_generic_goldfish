@@ -2796,12 +2796,15 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
     EXPECT_THAT(arm_launch_config->args,
                 testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("iothread,id=disk-iothread"));
+    EXPECT_THAT(
+            arm_launch_config->args,
+            testing::Contains(
+                    "virtio-blk-device,bus=virtio-mmio-bus.29,drive=system,iothread=disk-iothread"));
     EXPECT_THAT(arm_launch_config->args,
-                testing::Contains("virtio-blk-device,drive=system,iothread=disk-iothread"));
+                testing::Contains("virtio-blk-device,bus=virtio-mmio-bus.28,drive=userdata,"
+                                  "write-cache=on,iothread=disk-iothread"));
     EXPECT_THAT(arm_launch_config->args,
-                testing::Contains("virtio-blk-device,drive=userdata,write-cache=on,"
-                                  "iothread=disk-iothread"));
-    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-device,drive=cache"));
+                testing::Contains("virtio-blk-device,bus=virtio-mmio-bus.26,drive=cache"));
 }
 
 TEST_F(LauncherTest, FiltersLegacyAndroidCpuModelsFromQemuPassthroughArgs) {

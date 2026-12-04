@@ -94,6 +94,23 @@ TEST(NullDrive, Basic_arm64) {
                         testing::Eq("driver=null-co,node-name=cache,read-only=on,read-zeroes=on")));
 }
 
+TEST(NullDrive, ExplicitVirtioMmioBus_arm64) {
+    FakeEmulator emu;
+    EXPECT_CALL(emu.mock_avd(), Arch())
+            .Times(1)
+            .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));
+
+    NullDrive dev("cache", "virtio-mmio-bus.26");
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_THAT(
+            dev.getQemuParameters(emu.config()),
+            testing::ElementsAre(
+                    testing::Eq("-device"),
+                    testing::Eq("virtio-blk-device,bus=virtio-mmio-bus.26,drive=cache"),
+                    testing::Eq("-blockdev"),
+                    testing::Eq("driver=null-co,node-name=cache,read-only=on,read-zeroes=on")));
+}
+
 TEST(RoDrive, Basic_x86) {
     base::TestSystem sys("");
     auto launcher_path = sys.GetTempRoot()->Path();

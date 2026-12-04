@@ -36,6 +36,9 @@ std::string getDeviceParam(const Avd& avd, std::string_view diskId, std::string_
     switch (avd.Arch()) {
     case Avd::CpuArchitecture::kArm:
         // Note that this isn't actually a pci device, oh well.
+        if (addr.starts_with("virtio-mmio-bus.")) {
+            return absl::StrCat("virtio-blk-device,bus=", addr, ",drive=", diskId);
+        }
         return absl::StrCat("virtio-blk-device,drive=", diskId);
     case Avd::CpuArchitecture::kX86:
         return absl::StrCat("virtio-blk-pci,addr=", addr, ",drive=", diskId);

@@ -196,7 +196,9 @@ TEST_F(ConfigureDrivesTest, AddDrives) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
+    // x86 with the SD card disabled must not get a placeholder sdcard drive: the guest would see
+    // it as a broken SD card (b/593248618).
+    EXPECT_CALL(mock_container, addNullDrive("sdcard", _)).Times(0);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -212,6 +214,69 @@ TEST_F(ConfigureDrivesTest, AddDrives) {
     ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
 }
 
+TEST_F(ConfigureDrivesTest, AddDrivesArmOmitsNullSdcardAndPinsVirtioMmioBusesWhenDisabled) {
+    FakeEmulator emu;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(36));
+
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("sdcard", _)).Times(0);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "virtio-mmio-bus.30",
+                                    system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addRoDrive("system", "virtio-mmio-bus.29", system_dir_ / "system.img"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addBlankWritableDrive("userdata", "virtio-mmio-bus.28", user_dir_ / "userdata.img",
+                                      user_dir_ / "userdata.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addRoDrive("vendor", "virtio-mmio-bus.27", system_dir_ / "vendor.img"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "virtio-mmio-bus.26")).Times(1);
+    EXPECT_FALSE(hw_.hw_sdCard);
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
+}
+
+TEST_F(ConfigureDrivesTest, AddDrivesArmWithSdcardPinsVirtioMmioBuses) {
+    FakeEmulator emu;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(36));
+    hw_.hw_sdCard = true;
+    hw_.sdcard_size = 64_MiB;
+
+    const fs::path sdcard_emu_path = user_dir_ / "sdcard.emu.img";
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("sdcard", "virtio-mmio-bus.31", sdcard_emu_path,
+                                    user_dir_ / "sdcard.emu.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "virtio-mmio-bus.30",
+                                    system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addRoDrive("system", "virtio-mmio-bus.29", system_dir_ / "system.img"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addBlankWritableDrive("userdata", "virtio-mmio-bus.28", user_dir_ / "userdata.img",
+                                      user_dir_ / "userdata.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addRoDrive("vendor", "virtio-mmio-bus.27", system_dir_ / "vendor.img"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "virtio-mmio-bus.26")).Times(1);
+    ASSERT_THAT(addDrives(emu.config(), *cpu_device_, mock_container), IsOk());
+}
+
 TEST_F(ConfigureDrivesTest, AddDrivesWritableSystem) {
     AndroidOptions opts{.writable_system = true};
     FakeEmulator emu(std::move(opts));
@@ -219,7 +284,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesWritableSystem) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -248,7 +312,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingUserdataWithMatchingSize) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -273,7 +336,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesExistingOldUserdataWithMatchingSize) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -300,7 +362,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromDirectory) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -336,7 +397,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -859,7 +919,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesZeroFilledUserdataPlaceholderAndPopu
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -897,7 +956,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesSparseUserdataWithStaleQcow2InUnicod
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -925,7 +983,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesTruncatedUserdataImg) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -956,7 +1013,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesInvalidOldUserdataImgWithStaleQcow2)
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -989,7 +1045,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsValidOldUserdataAndDeletesInvalidUserd
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1044,7 +1099,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsQcow2OldUserdataAndOverlayInUnicodeDir
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1110,7 +1164,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesDanglingQcow2OldUserdataImg) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1152,7 +1205,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesDeletesSmallExt4UserdataImgWhenQcow2Missing
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1189,7 +1241,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsSmallExt4UserdataImgWhenQcow2Exists) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1219,7 +1270,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsExt4UserdataImgAtOneGiBWhenQcow2Missin
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1248,7 +1298,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsSmallOldUserdataImgWhenQcow2Missing) {
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))
@@ -1276,7 +1325,6 @@ TEST_F(ConfigureDrivesTest, AddDrivesKeepsSmallQcow2UserdataImgWhenOverlayMissin
 
     MockDeviceContainer mock_container;
     EXPECT_CALL(mock_container, addDiskIothread()).Times(1);
-    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
     EXPECT_CALL(mock_container,
                 addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
                                     user_dir_ / "encryptionkey.img.qcow2"))

@@ -77,7 +77,11 @@ namespace goldfish::snapshot {
 //           Vulkan ColorBuffer, RenderThreadInfo::m_puid, and
 //           VkDecoderGlobalState sections to the gfxstream snapshot stream
 //           (b/583831442).
-inline constexpr int kSnapshotVersionBase = 8;
+//   8 -> 9: guests with hw.sdCard=no no longer get the null-co "sdcard"
+//           virtio-blk drive (x86 00:08.0 / ARM virtio-mmio-bus.31,
+//           b/593248618); QEMU rejects older snapshots that contain that
+//           device's section.
+inline constexpr int kSnapshotVersionBase = 9;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 
