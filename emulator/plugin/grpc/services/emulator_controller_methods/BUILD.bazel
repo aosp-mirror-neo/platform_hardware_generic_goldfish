@@ -38,6 +38,7 @@ cc_library(
         "//emulator/libs/cpu",
         "//emulator/libs/display_pipeline:core",
         "//emulator/libs/display_pipeline:cpu_pipeline",
+        "//emulator/libs/eventing",
         "//emulator/libs/fps_calculator",
         "//emulator/libs/grpc_utils:absl_translate",
         "//emulator/libs/grpc_utils:async",
