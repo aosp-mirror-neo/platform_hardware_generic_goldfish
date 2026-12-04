@@ -164,15 +164,23 @@ std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
     return universe;
 }
 
+// static
+int32_t AvdExtendedUniverse::ResolveAdbSerialNumber(const AvdProperties& props) {
+    // The host ADB server registers `host:emulator:<adb_port>` under
+    // `emulator-<adb_port - 1>`, even when `-ports <console>,<adb>` sets a
+    // console port (`serial_number`) that is not `adb_port - 1`.
+    return props.adb_port > 1 ? props.adb_port - 1 : props.serial_number;
+}
+
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props)
         : AvdExtendedUniverse(Private(), std::move(props), nullptr) {}
 
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props,
                                          std::unique_ptr<adb::AdbShellRunner> adb_shell)
         : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock())
-        , adb_shell_(adb_shell
-                             ? std::move(adb_shell)
-                             : std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
+        , adb_shell_(adb_shell ? std::move(adb_shell)
+                               : std::make_unique<adb::AdbShellRunner>(
+                                         ResolveAdbSerialNumber(*props_))) {}
 
 template <>
 void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState /*state*/) {
@@ -761,7 +769,8 @@ void AvdExtendedUniverse::SyncGuestTimeToHost() {
             std::vector<adb::AdbShellRunner::CommandFn>{[]() {
                 return absl::StrCat("cmd alarm set-time ", absl::ToUnixMillis(absl::Now()));
             }},
-            adb::AdbShellRunner::kBootRetry, "", [serial = props_->serial_number](const absl::Status& s) {
+            adb::AdbShellRunner::kBootRetry, "",
+            [serial = ResolveAdbSerialNumber(*props_)](const absl::Status& s) {
                 if (s.ok()) {
                     LOG(INFO) << "Updated guest system time via ADB after snapshot restore.";
                 } else if (absl::IsUnauthenticated(s)) {
