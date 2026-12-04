@@ -26,6 +26,7 @@
 
 #include "android/base/system.h"
 #include "android/goldfish/constants.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace goldfish::avd {
 
@@ -35,7 +36,8 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
     constexpr int kOpenGlEsMajorVersion = 3;
     constexpr int kOpenGlEsMajorShift = 16;
     const int opengles_minor =
-            (avd_props.avd_api <= 0 || avd_props.avd_api >= android::goldfish::kVirtioReadyApiLevel)
+            (avd_props.avd_api <= 0 ||
+             android::goldfish::UseVirtioGpu(avd_props.avd_api, avd_props.minigbm))
                     ? 2
                     : 1;
     const int opengles_version = (kOpenGlEsMajorVersion << kOpenGlEsMajorShift) | opengles_minor;
@@ -48,23 +50,38 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
         // boot-properties rather than kernel cmdline; modern qemu-props ignores it.
         {"ro.opengles.version"s, absl::StrCat(opengles_version)},
     };
-    if (avd_props.hw_config.vm_heapSize > 0) {
+    if (avd_props.hw_config.vm_heapSize.MiB() > 0) {
         // Legacy guests (API <= 27) read dalvik.vm.heapsize from qemud
         // boot-properties; modern qemu-props ignores it in favor of bootconfig.
         boot_properties.emplace("dalvik.vm.heapsize"s,
-                                absl::StrCat(avd_props.hw_config.vm_heapSize, "m"));
+                                absl::StrCat(avd_props.hw_config.vm_heapSize.MiB(), "m"));
     }
     if (!avd_props.timezone.empty()) {
         // The guest copies it into persist.sys.timezone.
         boot_properties.emplace("qemu.timezone"s, avd_props.timezone);
+    }
+    if (android::goldfish::UseLegacyLogcatPipe(avd_props.avd_api) &&
+        !avd_props.logcat_output.empty()) {
+        // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which reads
+        // `qemu.cmdline` (falling back to `/proc/cmdline`) for
+        // `androidboot.logcat=` and `androidboot.consolepipe=`. API 24-27 also
+        // start `goldfish-logcat` when `qemu.logcat=start` is set.
+        // Emit these only when `-logcat-output` is active so unrequested boots
+        // do not keep `goldfish-logcat` attached to `logd` (which triggers API
+        // 26 `logd`'s `logcat -c` busy bug; b/592478469).
+        // Always emit `*:V` (matching classic emulator; b/132840817) so custom
+        // `-logcat` filter strings cannot exceed `PROP_VALUE_MAX` (92 chars).
+        boot_properties.emplace(
+                "qemu.cmdline"s,
+                "androidboot.logcat=*:V androidboot.consolepipe=qemu_pipe,pipe:logcat"s);
+        boot_properties.emplace("qemu.logcat"s, "start"s);
     }
     return boot_properties;
 }
 
 AvdUniverse::AvdUniverse(std::unique_ptr<AvdProperties> props,
                          const ::goldfish::system::VirtualClock& virtual_clock)
-        : props_(std::move(props))
-        , sensors_physical_model_(props_->hw_config, virtual_clock) {
+        : props_(std::move(props)), sensors_physical_model_(props_->hw_config, virtual_clock) {
     guest_status_.Reset(
             absl::UnixEpoch() +
             absl::Milliseconds(android::base::System::Get()->GetProcessTimes().wall_clock_ms));

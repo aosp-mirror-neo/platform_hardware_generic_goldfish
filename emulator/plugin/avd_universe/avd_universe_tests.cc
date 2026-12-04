@@ -21,6 +21,8 @@
 #include "absl/status/status_matchers.h"
 #include "absl/time/time.h"
 
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/avd_universe/battery/battery_state.h"
 #include "goldfish/avd_universe/gps/location.h"
@@ -110,6 +112,29 @@ TEST(GuestStatusSnapshotTest, ValidRoundTripAndCorruptedTimestampsRejected) {
         guest_status::GuestStatus dst;
         EXPECT_THAT(ReadValue(bad_archive, dst), Not(IsOk()));
     }
+
+    // Loading a pre-boot snapshot after guest_boot_completed was set to "true"
+    // must reset the Crashpad annotation back to "false" in OnPostLoad().
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationGuestBootCompleted),
+              "true");
+
+    guest_status::GuestStatus pre_boot_gs;
+    pre_boot_gs.Reset(t0);
+    archive::DequeArchive pre_boot_archive;
+    pre_boot_archive << pre_boot_gs;
+
+    // Set annotation back to "true" to simulate booting before restoring pre_boot_archive.
+    loaded.OnPostLoad();
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationGuestBootCompleted),
+              "true");
+
+    guest_status::GuestStatus restored_pre_boot;
+    ASSERT_THAT(ReadValue(pre_boot_archive, restored_pre_boot), IsOk());
+    restored_pre_boot.OnPostLoad();
+    EXPECT_FALSE(restored_pre_boot.IsBootCompleted());
+    EXPECT_EQ(crash_reporter.GetAttachedData(android::crashreport::kAnnotationGuestBootCompleted),
+              "false");
 }
 
 TEST(LocationSnapshotTest, DefaultsToGoogleplex) {
@@ -121,6 +146,22 @@ TEST(LocationSnapshotTest, DefaultsToGoogleplex) {
     EXPECT_DOUBLE_EQ(defaults.altitude, gps::Location::kDefaultAltitudeMeters);
     EXPECT_DOUBLE_EQ(defaults.accuracy, 0.0);
     EXPECT_EQ(defaults.satellites, gps::Location::kDefaultSatellites);
+    EXPECT_TRUE(defaults.signal_enabled);
+}
+
+TEST(LocationSnapshotTest, LoadKeepsCurrentSignalSwitch) {
+    archive::DequeArchive archive;
+    gps::Location saved_without_signal;
+    saved_without_signal.signal_enabled = false;
+    archive << saved_without_signal << gps::Location{};
+
+    gps::Location current;
+    ASSERT_THAT(ReadValue(archive, current), IsOk());
+    EXPECT_TRUE(current.signal_enabled);
+
+    current.signal_enabled = false;
+    ASSERT_THAT(ReadValue(archive, current), IsOk());
+    EXPECT_FALSE(current.signal_enabled);
 }
 
 TEST(LocationSnapshotTest, ValidRoundTripAndCorruptedInputsRejected) {

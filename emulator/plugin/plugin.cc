@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cstring>
+#include <string>
 
 #include "absl/base/log_severity.h"
 #include "absl/debugging/failure_signal_handler.h"
@@ -29,9 +30,11 @@
 #include "android/base/color_log_sink.h"
 #include "android/base/system.h"
 #include "android/crashreport/breadcrumb.h"
+#include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
 #include "android/crashreport/crash_system.h"
 #include "android/crashreport/debug.h"
+#include "android/crashreport/log_sanitizer.h"
 #include "emulator/plugin/webrtc/webrtc_device.h"
 #include "goldfish/adb_device/adb_device.h"
 #include "goldfish/audio/goldfish_audio_mux.h"
@@ -59,6 +62,7 @@
 #if defined(_WIN32)
 #include "goldfish/wasapi/audio_wasapi.h"
 #endif
+#include "qemu-version.h"
 
 // library and initialize the crashpad crash engine upon launch.
 #include "google/system/aemu_func_defs.h"
@@ -266,6 +270,8 @@ static void stop_tracing() {}
 
 extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
     absl::InitializeSymbolizer(argv[0]);
+    const std::string sanitized_cmdline =
+            android::crashreport::SanitizeCommandLineForCrashAnnotation(argc, argv);
 
     setup_logging();
     android::base::System::DisableAppNap();
@@ -274,10 +280,33 @@ extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
     VLOG(1) << "Goldfish plugin version: " << goldfish::version::GetEmulatorFullVersion();
     // The plugin crash system should never try to upload - that should only be
     // done by the launcher.
-    if (auto status = android::crashreport::CrashSystem::Get().Initialize(
-                android::crashreport::CrashSystem::Config::FromEnv());
-        !status.ok()) {
+    if (auto crash_config = android::crashreport::CrashSystem::Config::FromEnv(
+                android::crashreport::ProcessType::kQemu);
+        !crash_config.ok()) {
+        LOG(WARNING) << "Failed to resolve crashreporting config: "
+                     << crash_config.status().message();
+    } else if (auto status = android::crashreport::CrashSystem::Get().Initialize(*crash_config);
+               !status.ok()) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
+    }
+
+    {
+        auto& crash_reporter = android::crashreport::CrashReporter::Get();
+        auto annotations = android::crashreport::SessionCrashAnnotations::FromEnv();
+        if (annotations.core_version.empty()) {
+            annotations.core_version = QEMU_FULL_VERSION;
+        }
+        if (annotations.vulkan_icd.empty()) {
+            annotations.vulkan_icd = android::crashreport::FormatVulkanIcdForCrashAnnotation("");
+        }
+        annotations.AttachToCrashReporter(crash_reporter);
+        crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "INIT_GENERAL");
+        crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "false");
+        crash_reporter.SetAnnotation(android::crashreport::kAnnotationGuestBootCompleted, "false");
+        if (!sanitized_cmdline.empty()) {
+            crash_reporter.SetAnnotation(android::crashreport::kAnnotationCmdlineFlags,
+                                         sanitized_cmdline);
+        }
     }
 
     absl::FailureSignalHandlerOptions options;
@@ -303,6 +332,10 @@ extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
 }
 
 extern "C" void GF_SHUTDOWN_FUNC(void) {
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "EXIT_GENERAL");
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "true");
+
     stop_tracing();
 
     auto* client_loop = goldfish::avd::globalEventLoop();

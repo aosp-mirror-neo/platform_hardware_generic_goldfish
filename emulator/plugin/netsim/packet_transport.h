@@ -35,6 +35,14 @@ struct DeviceInfo {
     std::string timezone;
 };
 
+// CELLULAR only: startup properties (Chip.cellular_properties over gRPC).
+struct CellularProperties {
+    // ICC profile XML contents.
+    std::optional<std::string> sim_profile;
+    // Explicit SIM MSISDN phone number override, or unset for netsimd default.
+    std::optional<std::string> phone_number;
+};
+
 // Describes the chip (ChipInfo.chip over gRPC). Only `kind` is required.
 struct ChipConfig {
     ChipKind kind = ChipKind::kBluetooth;
@@ -42,8 +50,8 @@ struct ChipConfig {
     std::string manufacturer;
     std::string product_name;
     std::string address;
-    // CELLULAR only: ICC profile XML contents.
-    std::optional<std::string> sim_profile;
+    // CELLULAR only: cellular startup properties.
+    std::optional<CellularProperties> cellular_properties;
     // netsimd echoes every packet back instead of attaching a chip. For
     // transport tests and benchmarks.
     bool loopback = false;
@@ -52,7 +60,6 @@ struct ChipConfig {
 struct TransportOptions {
     DeviceInfo device;
     std::string server_address;
-    uint16_t instance = 1;
 };
 
 // One packet. BLUETOOTH: H4 (packet type byte followed by the HCI packet).

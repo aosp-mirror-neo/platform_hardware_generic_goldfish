@@ -14,6 +14,7 @@
 #include "emulator/crashreport/tool/formatter.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -26,6 +27,8 @@
 #include "absl/strings/str_split.h"
 #include "absl/time/time.h"
 
+#include "android/crashreport/crash_system.h"
+#include "android/crashreport/crash_uploader.h"
 #include "android/crashreport/log_sanitizer.h"
 #include "processor/stackwalk_common.h"
 
@@ -140,7 +143,8 @@ std::string HighlightFilteredLogText(std::string_view raw, bool use_color, bool*
 
 std::string FormatKeyValueValue(std::string_view key, std::string_view value, bool use_color,
                                 bool* had_filtered) {
-    if (key == "upload_consent" && absl::EqualsIgnoreCase(value, "never")) {
+    if (key == kUploadConsentAnnotation && !absl::EqualsIgnoreCase(value, "always") &&
+        !absl::EqualsIgnoreCase(value, "ask")) {
         *had_filtered = true;
         return absl::StrCat(value, " ", WrapNotice("[never uploaded]", use_color));
     }
@@ -164,16 +168,24 @@ void AppendIndentedMultiline(std::string_view key, std::string_view formatted_va
 
 }  // namespace
 
-void Formatter::PrintReportList(const std::vector<crashpad::CrashReportDatabase::Report>& reports) {
-    for (const auto& report : reports) {
+void Formatter::PrintReportList(const std::vector<ListedCrashReport>& reports) {
+    for (const auto& entry : reports) {
+        const auto& report = entry.report;
         absl::Time now_absl = absl::FromTimeT(report.creation_time);
         std::string formatted_time =
                 absl::FormatTime("%Y-%m-%d %H:%M:%S %Z", now_absl, absl::LocalTimeZone());
         std::cout << formatted_time << " | " << report.file_path;
         if (report.uploaded) {
             std::cout << " (Uploaded: " << report.id << ")";
+        } else if (entry.completed) {
+            // Settled via SkipReportUpload() without uploading: derive state
+            // directly from the database without parsing every local minidump.
+            std::cout << " (Local - never uploaded)";
         } else {
-            std::cout << " (Local)";
+            const auto params = CrashSystem::ReadMinidumpAnnotations(
+                    std::filesystem::path(report.file_path.value()));
+            const bool eligible = params.ok() && IsUploadEligible(*params);
+            std::cout << (eligible ? " (Local)" : " (Local - never uploaded)");
         }
         std::cout << std::endl;
     }

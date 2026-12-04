@@ -22,7 +22,6 @@
 #include "android/goldfish/device_type.h"
 #include "emulator/launcher/check/checks_internal.h"
 #include "emulator/launcher/gpu_selection.h"
-#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish::internal {
 
@@ -30,7 +29,7 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
     auto* sys = android::base::System::Get();
     const std::string avd_name = ctx.avd.Name();
 
-    if (sys->EnvGet("ANDROID_EMU_SKIP_GPU_CHECKS") == "1") {
+    if (::goldfish::gpu::ShouldSkipGpuChecks()) {
         return {{
             .severity = CompatibilitySeverity::kWarning,
             .check = android_studio::EmulatorCompatibilityInfo::
@@ -40,13 +39,13 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
         }};
     }
 
-    const bool is_xr = (ctx.avd.GetDeviceType() == DeviceType::kXr);
-    const bool hw_gpu_requested = is_xr || (ctx.selected_renderer == "host");
-    if (!hw_gpu_requested) {
+    const bool is_xr = (ctx.avd.DeviceType() == DeviceType::kXr);
+    const bool uses_host_gpu = ctx.gpu_selection.UsesHostGpu();
+    if (!is_xr && !uses_host_gpu) {
         return {};
     }
 
-    if (is_xr && ctx.selected_renderer != "host") {
+    if (is_xr && !uses_host_gpu) {
         return {{
             .severity = CompatibilitySeverity::kError,
             .check = android_studio::EmulatorCompatibilityInfo::
@@ -54,7 +53,7 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
             .user_message = absl::StrFormat(
                     "Hardware GPU acceleration (-gpu host) is required to run XR avd: `%s`",
                     avd_name),
-            .metrics_details = absl::StrFormat("Renderer: %s", ctx.selected_renderer),
+            .metrics_details = absl::StrFormat("Renderer: %s", ctx.gpu_selection.emu_renderer),
         }};
     }
 
@@ -73,13 +72,15 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
         return {};
     }
 
-    const ::goldfish::gpu::HostVulkanDriverEvalOptions eval_opts =
-            ::goldfish::gpu::MakeHostVulkanDriverEvalOptions(ctx.opts, ctx.feature_flags);
-    if (!eval_opts.guest_angle_enabled) {
+    const ::goldfish::gpu::HostGpuRequirements requirements =
+            ::goldfish::gpu::HostGpuRequirements::ForExplicitHostMode(
+                    ctx.feature_flags, !ctx.opts.no_vulkan_composition);
+    if (!requirements.guest_angle_enabled) {
         return {};
     }
 
-    if (!ctx.active_host_gpu.has_value()) {
+    const auto& selected_host_gpu = ctx.gpu_selection.selected_host_gpu;
+    if (!selected_host_gpu.has_value()) {
         return {{
             .severity = CompatibilitySeverity::kError,
             .check = android_studio::EmulatorCompatibilityInfo::
@@ -92,7 +93,7 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
     }
 
     const ::goldfish::gpu::HostGpuDriverEvaluation eval = ::goldfish::gpu::EvaluateHostVulkanDriver(
-            *ctx.active_host_gpu, avd_name, os_type, eval_opts);
+            *selected_host_gpu, avd_name, os_type, requirements);
     if (eval.status != ::goldfish::gpu::HostGpuDriverStatus::kSupported) {
         return {{
             .severity = CompatibilitySeverity::kError,
@@ -104,16 +105,15 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
     }
 
     std::vector<CompatibilityIssue> issues;
-    using ::android::base::operator""_MiB;
-    const uint64_t bytes_per_mib = (1_MiB).Bytes();
+    const bool is_amd = (eval.vendor == ::goldfish::gpu::GpuVendor::kAmd);
+    const bool is_nvidia = (eval.vendor == ::goldfish::gpu::GpuVendor::kNvidia);
 
     if (is_xr) {
         // Note: 2000/4000/8000 MiB thresholds and "MB" wording intentionally match legacy
         // emu-main-dev XR GPU checks.
-        const uint64_t device_mem_mib =
-                ctx.active_host_gpu->device_local_memory_bytes / bytes_per_mib;
-        const uint64_t min_gpu_mem_mib = eval.is_amd ? 4000ULL : 2000ULL;
-        const uint64_t suggested_gpu_mem_mib = eval.is_amd ? 8000ULL : 4000ULL;
+        const uint64_t device_mem_mib = selected_host_gpu->DeviceLocalMemoryMiB();
+        const uint64_t min_gpu_mem_mib = is_amd ? 4000ULL : 2000ULL;
+        const uint64_t suggested_gpu_mem_mib = is_amd ? 8000ULL : 4000ULL;
 
         if (device_mem_mib < min_gpu_mem_mib) {
             return {{
@@ -143,7 +143,7 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
             });
         }
 
-        if (!(eval.is_amd || eval.is_nvidia)) {
+        if (!(is_amd || is_nvidia)) {
             issues.push_back({
                 .severity = CompatibilitySeverity::kWarning,
                 .check = android_studio::EmulatorCompatibilityInfo::
@@ -159,8 +159,8 @@ std::vector<CompatibilityIssue> CheckHardwareGpu(const CompatibilityContext& ctx
         }
     }
 
-    const uint32_t max_allocs = ctx.active_host_gpu->properties.limits.maxMemoryAllocationCount;
-    const uint32_t suggested_allocs = is_xr ? (eval.is_amd ? 8192U : 4096U) : 4096U;
+    const uint32_t max_allocs = selected_host_gpu->properties.limits.maxMemoryAllocationCount;
+    const uint32_t suggested_allocs = is_xr ? (is_amd ? 8192U : 4096U) : 4096U;
     if (max_allocs < suggested_allocs) {
         issues.push_back({
             .severity = CompatibilitySeverity::kWarning,

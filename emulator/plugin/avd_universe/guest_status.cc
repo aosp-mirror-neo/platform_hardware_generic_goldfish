@@ -20,6 +20,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
 
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
 #include "android/status/status_macros.h"
 #include "goldfish/metrics/metrics_reporter.h"
 
@@ -74,6 +76,8 @@ void GuestStatus::Reset(const absl::Time t) {
     resetT_ = t;
     bootcompleteT_ = absl::UnixEpoch();
     heartbeatCounter_ = 0;
+    android::crashreport::CrashReporter::Get().SetAnnotation(
+            android::crashreport::kAnnotationGuestBootCompleted, "false");
 }
 
 void GuestStatus::SetBootComplete(const absl::Time t) {
@@ -91,6 +95,9 @@ void GuestStatus::SetBootComplete(const absl::Time t) {
 void GuestStatus::OnPostLoad() const {
     if (IsBootCompleted() && bootcompleteT_ >= resetT_) {
         NotifyBootcomplete(bootcompleteT_ - resetT_);
+    } else {
+        android::crashreport::CrashReporter::Get().SetAnnotation(
+                android::crashreport::kAnnotationGuestBootCompleted, "false");
     }
 }
 
@@ -98,6 +105,8 @@ void GuestStatus::NotifyBootcomplete(const absl::Duration duration) const {
     const int64_t duration_ms = absl::ToInt64Milliseconds(duration);
     DCHECK(duration_ms >= 0);
 
+    android::crashreport::CrashReporter::Get().SetAnnotation(
+            android::crashreport::kAnnotationGuestBootCompleted, "true");
     NotifyToolsBootcomplete(duration_ms);
     if (grpcNotificationSource_) {
         goldfish::avd_universe::grpc::GrpcNotification notification;

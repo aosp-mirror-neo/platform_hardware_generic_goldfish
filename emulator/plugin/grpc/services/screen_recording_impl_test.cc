@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -99,6 +100,10 @@ class TestRgbSlot final : public ::goldfish::display::Slot {
 
 class ScreenRecordingServiceImplTest : public ::testing::Test {
   protected:
+    ::goldfish::display::Dimensions NativeDimensions() const {
+        return fake_display->GetDisplay(0).value().lock()->GetDimensions();
+    }
+
     void SetUp() override {
         // The display posts demand changes and captures to its loop, so the
         // loop must run for the recorder to receive frames.
@@ -142,6 +147,93 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingAppliesDefaults) {
 
     service->StopRecording(&context, &request, &response);
     std::remove(test_file.c_str());
+}
+
+TEST_F(ScreenRecordingServiceImplTest, StartRecordingDefaultsToNativeDisplaySize) {
+    const std::string test_file = (temp_dir_ / "test_native_size.webm").string();
+
+    RecordingInfo request;
+    request.set_file_name(test_file);
+
+    RecordingInfo response;
+    grpc::ServerContext context;
+
+    auto status = service->StartRecording(&context, &request, &response);
+
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    const auto native = NativeDimensions();
+    EXPECT_EQ(response.width(), native.width);
+    EXPECT_EQ(response.height(), native.height);
+
+    service->StopRecording(&context, &request, &response);
+    std::remove(test_file.c_str());
+}
+
+TEST_F(ScreenRecordingServiceImplTest, StartRecordingHonorsRequestedSize) {
+    const std::string test_file = (temp_dir_ / "test_requested_size.webm").string();
+
+    RecordingInfo request;
+    request.set_file_name(test_file);
+    request.set_width(480);
+    request.set_height(800);
+
+    RecordingInfo response;
+    grpc::ServerContext context;
+
+    auto status = service->StartRecording(&context, &request, &response);
+
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(response.width(), 480U);
+    EXPECT_EQ(response.height(), 800U);
+
+    service->StopRecording(&context, &request, &response);
+    std::remove(test_file.c_str());
+}
+
+TEST_F(ScreenRecordingServiceImplTest, StartRecordingUsesNativeSizeWhenOneDimensionIsUnset) {
+    const std::string test_file = (temp_dir_ / "test_partial_size.webm").string();
+
+    RecordingInfo request;
+    request.set_file_name(test_file);
+    request.set_width(480);
+
+    RecordingInfo response;
+    grpc::ServerContext context;
+
+    auto status = service->StartRecording(&context, &request, &response);
+
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    const auto native = NativeDimensions();
+    EXPECT_EQ(response.width(), native.width);
+    EXPECT_EQ(response.height(), native.height);
+
+    service->StopRecording(&context, &request, &response);
+    std::remove(test_file.c_str());
+}
+
+TEST_F(ScreenRecordingServiceImplTest, StartRecordingRejectsOversizedRequest) {
+    const std::string test_file = (temp_dir_ / "vidéo_中文_oversized.webm").string();
+
+    for (const auto [width, height] :
+         {std::pair{kMaxRecordingDimension + 1, 800}, std::pair{480, kMaxRecordingDimension + 1}}) {
+        RecordingInfo request;
+        request.set_file_name(test_file);
+        request.set_width(width);
+        request.set_height(height);
+
+        RecordingInfo response;
+        grpc::ServerContext context;
+
+        auto status = service->StartRecording(&context, &request, &response);
+
+        EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+        EXPECT_THAT(
+                status.error_message(),
+                AllOf(HasSubstr("vidéo_中文_oversized.webm"),
+                      HasSubstr(absl::StrCat("exceeds the maximum of ", kMaxRecordingDimension)),
+                      HasSubstr("native size")));
+        EXPECT_FALSE(std::filesystem::exists(test_file));
+    }
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingWithFoldableResolution) {
@@ -397,7 +489,8 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingParentDirWit
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenEncoderInitFails) {
-    ASSERT_TRUE(fake_display->CreateDisplay(2, 1, 1, 440, 0).ok());
+    // VP9 supports at most 65536 pixels per side.
+    ASSERT_TRUE(fake_display->CreateDisplay(2, 65537, 2, 440, 0).ok());
     const std::string test_file = (temp_dir_ / "test_encoder_fail.webm").string();
 
     RecordingInfo request;
@@ -410,7 +503,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenEncoderInitFails) 
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("test_encoder_fail.webm"), HasSubstr("on display 2"),
-                      HasSubstr("unable to initialize WebM video encoder for 1x1"),
+                      HasSubstr("unable to initialize WebM video encoder for 65537x2"),
                       HasSubstr("check emulator logs")));
 
     android::base::file::rm(test_file).IgnoreError();

@@ -1,14 +1,12 @@
-load("@bazel_lib//lib:copy_file.bzl", "copy_file")
-load("@bazel_lib//lib:directory_path.bzl", "make_directory_path")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@bazel_skylib//rules:select_file.bzl", "select_file")
 load("@goldfish_build//rules:zip.bzl", "parallel_pkg_zip")
 load("@goldfish_build//rules/native:native_binaries.bzl", "stripped_binaries")
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:license_kind.bzl", "license_kind")
-load("@rules_pkg//pkg:mappings.bzl", "filter_directory", "pkg_attributes", "pkg_filegroup", "pkg_files")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_filegroup", "pkg_files")
 load(
     "//emulator/tools:notice.bzl",
     "generate_notice_file",
@@ -27,52 +25,12 @@ load(
 )
 load(
     "//emulator/tools:transitions.bzl",
-    "internal_release",
     "no_windows_export_all_symbols_binary",
 )
 
 package(
     default_applicable_licenses = [":license"],
     default_visibility = ["//visibility:public"],
-)
-
-bool_flag(
-    name = "internal_fishtank",
-    build_setting_default = False,
-)
-
-# Optional override path for the fishtank directory.
-# When specified, bypasses downloading and unzipping the prebuilt fishtank release.
-# Usage: --@goldfish//emulator:fishtank_path=/path/to/fishtank
-string_flag(
-    name = "fishtank_path",
-    build_setting_default = "",
-)
-
-config_setting(
-    name = "internal_fishtank_enabled",
-    flag_values = {":internal_fishtank": "True"},
-)
-
-config_setting(
-    name = "internal_fishtank_disabled",
-    flag_values = {":internal_fishtank": "False"},
-)
-
-selects.config_setting_group(
-    name = "use_linux_internal_fishtank",
-    match_all = [
-        ":internal_fishtank_enabled",
-        "@platforms//os:linux",
-    ],
-)
-
-selects.config_setting_group(
-    name = "use_linux_fishtank",
-    match_all = [
-        ":internal_fishtank_disabled",
-        "@platforms//os:linux",
-    ],
 )
 
 selects.config_setting_group(
@@ -239,6 +197,16 @@ filegroup(
 )
 
 filegroup(
+    name = "gles_angle_binaries",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            "@angle//:gles_drivers",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+filegroup(
     name = "vulkan_binaries",
     srcs = select({
         "@platforms//os:macos": [
@@ -304,6 +272,11 @@ all_binaries = [
         ":egl_binaries",
         ":vulkan_binaries",
     ],
+}) + select({
+    "@goldfish_build//platforms:is_linux_x64": [
+        ":gles_angle_binaries",
+    ],
+    "//conditions:default": [],
 })
 
 generate_notice_file(
@@ -439,6 +412,15 @@ pkg_files(
 )
 
 pkg_files(
+    name = "gles_angle",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_x64": [":gles_angle_binaries"],
+        "//conditions:default": [],
+    }),
+    prefix = "lib64/gles_angle",
+)
+
+pkg_files(
     name = "vulkan",
     srcs = [":vulkan_binaries"],
     prefix = "lib64/vulkan",
@@ -467,6 +449,12 @@ pkg_filegroup(
 remapped_pkg_files(
     name = "egl_stripped",
     src = ":egl",
+    transform = ":goldfish_binaries_stripped",
+)
+
+remapped_pkg_files(
+    name = "gles_angle_stripped",
+    src = ":gles_angle",
     transform = ":goldfish_binaries_stripped",
 )
 
@@ -526,17 +514,30 @@ select_file(
     ],
 )
 
+_win_dlls_srcs = [
+    ":msvc_msvcp140.dll",
+    ":msvc_msvcp140_atomic_wait.dll",
+    ":msvc_vcruntime140.dll",
+] + select({
+    ":windows_aarch64": [],
+    "//conditions:default": [":msvc_vcruntime140_1.dll"],
+})
+
 pkg_files(
-    # Note no prefix. These must go in the same dir as emulator.exe.
+    # Note no prefix. These must go in the same dir as emulator.exe so Windows
+    # loads the bundled MSVC runtimes before C:\Windows\System32.
     name = "win-dlls",
-    srcs = [
-        ":msvc_msvcp140.dll",
-        ":msvc_msvcp140_atomic_wait.dll",
-        ":msvc_vcruntime140.dll",
-    ] + select({
-        ":windows_aarch64": [],
-        "//conditions:default": [":msvc_vcruntime140_1.dll"],
-    }),
+    srcs = _win_dlls_srcs,
+    target_compatible_with = ["@platforms//os:windows"],
+)
+
+pkg_files(
+    # Executables under bin/ (qemu-system-*, crashpad_handler, crashreport,
+    # img2simg) and plugins loaded by qemu also need the bundled MSVC runtimes
+    # co-located in bin/ so older System32 copies cannot shadow them.
+    name = "win-bin-dlls",
+    srcs = _win_dlls_srcs,
+    prefix = "bin",
     target_compatible_with = ["@platforms//os:windows"],
 )
 
@@ -552,112 +553,37 @@ pkg_files(
     prefix = "share/qemu",
 )
 
-# We have to exclude the fishtank and QtWebEngineProcess binaries as they have to be marked executable in a separate inclusion.
-filter_directory(
-    name = "fishtank_filtered_dir",
-    src = "//emulator/launcher:fishtank_unzip",
-    excludes = select({
+pkg_files(
+    # The `android` launcher from the public Android CLI release. It is kept
+    # out of all_binaries so that it is packaged as released, without being
+    # stripped.
+    name = "android_cli_launcher",
+    srcs = select({
+        "@goldfish_build//platforms:is_linux_aarch64": [
+            "@android_cli_linux_aarch64//file",
+        ],
+        "@platforms//os:linux": [
+            "@android_cli_linux_x86_64//file",
+        ],
+        "@platforms//os:macos": [
+            "@android_cli_darwin_aarch64//file",
+        ],
+        # The release has no Windows ARM64 launcher. Windows on ARM runs the
+        # x86_64 one under emulation, like netsim.
         "@platforms//os:windows": [
-            "fishtank/fishtank.exe",
-            "fishtank/lib64/qt/bin/QtWebEngineProcess.exe",
+            "@android_cli_windows_x86_64//file",
         ],
-        ":use_linux_internal_fishtank": [
-            "fishtank/fishtank",
-        ],
-        "//conditions:default": [
-            "fishtank/fishtank",
-            "fishtank/lib64/qt/libexec/QtWebEngineProcess",
-        ],
+        "//conditions:default": [],
     }),
-    outdir_name = "fishtank",
-    strip_prefix = "fishtank",
-)
-
-pkg_files(
-    name = "fishtank_dir",
-    srcs = [":fishtank_filtered_dir"],
-)
-
-# We have to copy the fishtank binary first as the pkg_zip implementation doesn't like a symlink.
-make_directory_path(
-    name = "fishtank_binary_path",
-    directory = "//emulator/launcher:fishtank_unzip",
-    path = select({
-        "@platforms//os:windows": "fishtank/fishtank.exe",
-        "//conditions:default": "fishtank/fishtank",
-    }),
-)
-
-copy_file(
-    name = "fishtank_binary_copy",
-    src = ":fishtank_binary_path",
-    out = "fishtank_binary_copy_file",
-)
-
-pkg_files(
-    name = "fishtank_binary",
-    srcs = [":fishtank_binary_copy"],
     attributes = pkg_attributes(mode = "0755"),
-    prefix = "fishtank",
-    renames = select({
-        "@platforms//os:windows": {
-            ":fishtank_binary_copy": "fishtank.exe",
-        },
-        "//conditions:default": {
-            ":fishtank_binary_copy": "fishtank",
-        },
-    }),
-)
-
-# We have to copy the QtWebEngineProcess binary first as the pkg_zip implementation doesn't like a symlink.
-make_directory_path(
-    name = "qtwebengine_binary_path",
-    directory = "//emulator/launcher:fishtank_unzip",
-    path = select({
-        "@platforms//os:windows": "fishtank/lib64/qt/bin/QtWebEngineProcess.exe",
-        "//conditions:default": "fishtank/lib64/qt/libexec/QtWebEngineProcess",
-    }),
-)
-
-copy_file(
-    name = "qtwebengine_binary_copy",
-    src = ":qtwebengine_binary_path",
-    out = "qtwebengine_binary_copy_file",
-)
-
-pkg_files(
-    name = "qtwebengine_binary",
-    srcs = [":qtwebengine_binary_copy"],
-    attributes = pkg_attributes(mode = "0755"),
-    prefix = select({
-        "@platforms//os:windows": "fishtank/lib64/qt/bin",
-        "//conditions:default": "fishtank/lib64/qt/libexec",
-    }),
-    renames = select({
-        "@platforms//os:windows": {
-            ":qtwebengine_binary_copy": "QtWebEngineProcess.exe",
-        },
-        "//conditions:default": {
-            ":qtwebengine_binary_copy": "QtWebEngineProcess",
-        },
-    }),
-)
-
-pkg_filegroup(
-    name = "fishtank",
-    srcs = [
-        ":fishtank_binary",
-        ":fishtank_dir",
-    ] + select({
-        ":use_linux_internal_fishtank": [],
-        "//conditions:default": [":qtwebengine_binary"],
-    }),
+    prefix = "bin",
 )
 
 pkg_filegroup(
     name = "emulator-dir",
     srcs = [
         ":advanced_features",
+        ":android_cli_launcher",
         ":data_virtualscene",
         ":emulator-access",
         ":emulator_notice_md",
@@ -672,11 +598,16 @@ pkg_filegroup(
         "@goldfish_build//platforms:is_linux_aarch64": [],
         "//conditions:default": [
             ":egl_stripped",
-            ":fishtank",
             ":vulkan_stripped",
         ],
     }) + select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            ":gles_angle_stripped",
+        ],
+        "//conditions:default": [],
+    }) + select({
         "@platforms//os:windows": [
+            ":win-bin-dlls",
             ":win-dlls",
         ],
         "//conditions:default": [],
@@ -688,6 +619,7 @@ pkg_filegroup(
     name = "emulator-dir-unstripped",
     srcs = [
         ":advanced_features",
+        ":android_cli_launcher",
         ":data_virtualscene",
         ":emulator-access",
         ":emulator_notice_md",
@@ -705,7 +637,13 @@ pkg_filegroup(
             ":vulkan",
         ],
     }) + select({
+        "@goldfish_build//platforms:is_linux_x64": [
+            ":gles_angle",
+        ],
+        "//conditions:default": [],
+    }) + select({
         "@platforms//os:windows": [
+            ":win-bin-dlls",
             ":win-dlls",
         ],
         "//conditions:default": [],
@@ -716,31 +654,37 @@ pkg_filegroup(
 parallel_pkg_zip(
     name = "release",
     srcs = [
-        "emulator-dir",
+        ":emulator-dir",
         ":security",
     ],
     compression_level = select({
         ":is_developer_build": 0,
         "//conditions:default": 6,
     }),
-    package_file_name = select({
-        ":internal_fishtank_enabled": "G3-sdk-repo-{platform}-{product_name}-{build_id}.zip",
-        "//conditions:default": "sdk-repo-{platform}-{product_name}-{build_id}.zip",
-    }),
+    package_file_name = "sdk-repo-{platform}-{product_name}-{build_id}.zip",
     package_variables = "//emulator/tools:aemu_version_info",
     tags = ["manual"],
 )
 
-internal_release(
+parallel_pkg_zip(
     name = "release_internal",
-    actual = ":release",
+    srcs = [
+        ":emulator-dir",
+        ":security",
+    ],
+    compression_level = select({
+        ":is_developer_build": 0,
+        "//conditions:default": 6,
+    }),
+    package_file_name = "G3-sdk-repo-{platform}-{product_name}-{build_id}.zip",
+    package_variables = "//emulator/tools:aemu_version_info",
     tags = ["manual"],
 )
 
 parallel_pkg_zip(
     name = "release_unstripped",
     srcs = [
-        "emulator-dir-unstripped",
+        ":emulator-dir-unstripped",
         ":security",
     ],
     compression_level = select({
@@ -787,6 +731,7 @@ native_symbols_pkg(
         "qemu": ":qemu",
         "plugins": ":plugins",
         "egl": ":egl",
+        "gles_angle": ":gles_angle",
         "vulkan": ":vulkan",
     },
     package_file_name = "sdk-repo-{platform}-{product_name}-native-symbols-{build_id}.zip",

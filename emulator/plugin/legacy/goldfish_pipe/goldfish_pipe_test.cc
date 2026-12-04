@@ -1395,5 +1395,58 @@ TEST(GoldfishPipeTest, HalPipeServiceHandshakeReadWriteFlowControlAndSnapshot) {
     EXPECT_EQ(mem_ptr->Get<uint32_t>(kDataGpa + 320), kPostSnapWord);
 }
 
+TEST(GoldfishPipeTest, MultiChunkWriteAndReadAcross64KiBBoundaryPreservesPayload) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x80000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    gpu.sync_echo_on_write = true;
+    GoldfishPipeDevice dev(std::move(mem), [](bool /*high*/) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr uint64_t kHandshakeGpa = 0x3000;
+    constexpr uint64_t kWriteGpa = 0x4000;
+    constexpr uint64_t kReadGpa = 0x34000;
+    constexpr uint32_t kMaxBufs = 4;
+    constexpr size_t kPayloadBytes = size_t{160} * 1024;  // 2.5 * 64 KiB chunks
+    constexpr int32_t kPipeId = 82;
+
+    dev.Write(kPipeRegOpenBufferHigh, 0);
+    dev.Write(kPipeRegOpenBuffer, static_cast<uint32_t>(kOpenBufGpa));
+    ASSERT_NO_FATAL_FAILURE(OpenPipeWithHandshake(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kMaxBufs,
+                                                  kPipeId, "pipe:opengles", kHandshakeGpa));
+
+    std::vector<uint8_t> payload(kPayloadBytes);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 131U + (i >> 8U)) & 0xFFU);
+    }
+    ASSERT_TRUE(mem_ptr->Write(kWriteGpa, payload.data(), payload.size()));
+
+    mem_ptr->Put(kCmdBufGpa,
+                 PipeCommandHeader{.cmd = kPipeCmdWrite, .id = kPipeId, .buffers_count = 1});
+    SetupBuffers(mem_ptr, kCmdBufGpa, kMaxBufs,
+                 {{.gpa = kWriteGpa, .size = static_cast<uint32_t>(kPayloadBytes)}},
+                 /*read_index=*/0);
+    dev.Write(kPipeRegCmd, kPipeId);
+    PipeCommandHeader hdr = mem_ptr->Get<PipeCommandHeader>(kCmdBufGpa);
+    EXPECT_EQ(hdr.status, static_cast<int32_t>(kPayloadBytes));
+    EXPECT_EQ(hdr.consumed_size, static_cast<uint32_t>(kPayloadBytes));
+    EXPECT_EQ(gpu.written_data, payload);
+
+    mem_ptr->Put(kCmdBufGpa,
+                 PipeCommandHeader{.cmd = kPipeCmdRead, .id = kPipeId, .buffers_count = 1});
+    SetupBuffers(mem_ptr, kCmdBufGpa, kMaxBufs,
+                 {{.gpa = kReadGpa, .size = static_cast<uint32_t>(kPayloadBytes)}},
+                 /*read_index=*/0);
+    dev.Write(kPipeRegCmd, kPipeId);
+    hdr = mem_ptr->Get<PipeCommandHeader>(kCmdBufGpa);
+    EXPECT_EQ(hdr.status, static_cast<int32_t>(kPayloadBytes));
+    EXPECT_EQ(hdr.consumed_size, static_cast<uint32_t>(kPayloadBytes));
+
+    std::vector<uint8_t> read_back(kPayloadBytes);
+    ASSERT_TRUE(mem_ptr->Read(kReadGpa, read_back.data(), read_back.size()));
+    EXPECT_EQ(read_back, payload);
+}
+
 }  // namespace
 }  // namespace goldfish::legacy

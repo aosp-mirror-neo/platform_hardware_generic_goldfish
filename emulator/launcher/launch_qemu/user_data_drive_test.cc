@@ -194,29 +194,124 @@ TEST_F(UserDataDriveTest, NoMarkerWithoutUserDirStillCopiesInitData) {
     EXPECT_FALSE(base::file::exists(scratch_dir / "misc" / "adb" / "adb_keys"));
 }
 
-TEST_F(UserDataDriveTest, HingeSensorMissingFoldDirReturnsInvalidArgument) {
+TEST_F(UserDataDriveTest, GenericFoldableSkipsPixelFoldConfigEvenWhenPresent) {
     hw_.hw_sensor_hinge = true;
-    const fs::path fold_src_dir = init_data_dir_ / "misc" / "pixel_9_pro_fold";
-    const fs::path fallback_src_dir = init_data_dir_ / "misc" / "pixel_fold";
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(35));
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/empty_data_disk"));
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_9_pro_fold"));
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/misc/pixel_9_pro_fold/display_settings.xml"));
 
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
-                StatusIs(absl::StatusCode::kInvalidArgument,
-                         testing::AllOf(HasSubstr(fold_src_dir.string()),
-                                        HasSubstr(fallback_src_dir.string()))));
+    for (const char* device_name : {"", "Generic Foldable"}) {
+        hw_.hw_device_name = device_name;
+        EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                    IsOkAndHolds(std::nullopt));
+        EXPECT_FALSE(base::file::exists(user_dir_ / "data"));
+    }
+}
+
+TEST_F(UserDataDriveTest, PixelFoldMissingFoldDirWithEmptyDataDiskReturnsNullopt) {
+    hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(37));
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/empty_data_disk"));
+
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}), IsOkAndHolds(std::nullopt));
     EXPECT_FALSE(base::file::exists(user_dir_ / "data"));
+}
 
-    ASSERT_TRUE(tmp_dir_.MakeSubDir("user/data"));
-    ASSERT_TRUE(tmp_dir_.MakeSubFile("user/data/existing.txt"));
-    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc"));
+TEST_F(UserDataDriveTest, PixelFoldMissingFoldDirSkipsFoldConfigAndCopiesInitData) {
+    hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(37));
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/GoldfishSkinConfig"));
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/misc/GoldfishSkinConfig/config.xml"));
+
+    const fs::path data_dir = user_dir_ / "data";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                IsOkAndHolds(std::optional<fs::path>(data_dir)));
+    EXPECT_TRUE(base::file::exists(data_dir / "misc" / "GoldfishSkinConfig" / "config.xml"));
+    EXPECT_FALSE(base::file::exists(data_dir / "system"));
+
+    // A non-directory entry at misc/pixel_9_pro_fold is also ignored rather than failing startup.
     ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/misc/pixel_9_pro_fold"));
     EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
-                StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(fold_src_dir.string())));
-    EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "existing.txt"));
-    EXPECT_FALSE(base::file::exists(user_dir_ / "data" / "system"));
+                IsOkAndHolds(std::optional<fs::path>(data_dir)));
+    EXPECT_FALSE(base::file::exists(data_dir / "system"));
+}
+
+TEST_F(UserDataDriveTest, Pixel10ProFoldPrefersMatchingConfigDir) {
+    hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_10_pro_fold";
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(37));
+
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_9_pro_fold"));
+    {
+        std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_9_pro_fold") /
+                          "display_settings.xml");
+        ofs << "<pixel-9-pro-fold/>";
+    }
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_10_pro_fold"));
+    {
+        std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_10_pro_fold") /
+                          "display_settings.xml");
+        ofs << "<pixel-10-pro-fold/>";
+    }
+
+    const fs::path scratch_dir = tmp_dir_.MakeSubPath("user/data");
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "system" / "display_settings.xml",
+                                            /*binary=*/false),
+                IsOkAndHolds("<pixel-10-pro-fold/>"));
+}
+
+TEST_F(UserDataDriveTest, PixelFold2AndGenericPixelFoldProfilesAreSupported) {
+    hw_.hw_sensor_hinge = true;
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(35));
+
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_fold2"));
+    {
+        std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_fold2") /
+                          "display_settings.xml");
+        ofs << "<pixel-fold2/>";
+    }
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_9_pro_fold"));
+    {
+        std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_9_pro_fold") /
+                          "display_settings.xml");
+        ofs << "<pixel-9-pro-fold/>";
+    }
+    {
+        std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_9_pro_fold") /
+                          "extra_feature.xml");
+        ofs << "<extra-feature/>";
+    }
+
+    const fs::path scratch_dir = tmp_dir_.MakeSubPath("user/data");
+    hw_.hw_device_name = "pixel_fold2";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "system" / "display_settings.xml",
+                                            /*binary=*/false),
+                IsOkAndHolds("<pixel-fold2/>"));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "system" / "extra_feature.xml",
+                                            /*binary=*/false),
+                IsOkAndHolds("<extra-feature/>"));
+
+    for (const char* device_name :
+         {"generic pixel_fold", "foldable_4_3", "foldable_1_1", "resizable"}) {
+        hw_.hw_device_name = device_name;
+        EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                    IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+        EXPECT_THAT(base::file::read_whole_file(scratch_dir / "system" / "display_settings.xml",
+                                                /*binary=*/false),
+                    IsOkAndHolds("<pixel-9-pro-fold/>"));
+    }
 }
 
 TEST_F(UserDataDriveTest, HingeSensorCopiesFoldDataAndWipesStaleScratchDir) {
     hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
 
     ASSERT_TRUE(tmp_dir_.MakeSubDir("user/data"));
     ASSERT_TRUE(tmp_dir_.MakeSubFile("user/data/stale.txt"));
@@ -245,6 +340,7 @@ TEST_F(UserDataDriveTest, HingeSensorCopiesFoldDataAndWipesStaleScratchDir) {
 
 TEST_F(UserDataDriveTest, Api34HingeSensorFallsBackToPixelFoldDirAndApi33SkipsFoldData) {
     hw_.hw_sensor_hinge = true;
+    hw_.hw_device_name = "pixel_9_pro_fold";
     ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc/pixel_fold"));
     {
         std::ofstream ofs(tmp_dir_.MakeSubPath("init_data/misc/pixel_fold") /

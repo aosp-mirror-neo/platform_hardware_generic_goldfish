@@ -166,7 +166,7 @@ TEST_F(IniFileTest, readWrite) {
     }
     for (const auto& keyval : diskSizeData) {
         EXPECT_TRUE(mIni->HasKey(keyval.first));
-        EXPECT_EQ(keyval.second, mIni->GetDiskSize(keyval.first, 99));
+        EXPECT_EQ(keyval.second, mIni->GetDiskSize(keyval.first, 99, StorageCapacity::Unit::kB));
     }
     for (const auto& keyval : int64Data) {
         EXPECT_TRUE(mIni->HasKey(keyval.first));
@@ -204,13 +204,15 @@ TEST_F(IniFileTest, duplicateAndMissingKeys) {
     EXPECT_EQ(1LL, mIni->GetInt64("int64", 99));
     EXPECT_EQ(1.1, mIni->GetDouble("double", 99));
     EXPECT_EQ(true, mIni->GetBool("bool", false));
-    EXPECT_EQ(StorageCapacity(1ULL), mIni->GetDiskSize("ds", StorageCapacity(99ULL)));
+    EXPECT_EQ(StorageCapacity(1ULL),
+              mIni->GetDiskSize("ds", StorageCapacity(99ULL), StorageCapacity::Unit::kB));
 
     EXPECT_EQ(-11, mIni->GetInt("missing", -11));
     EXPECT_EQ(22LL, mIni->GetInt64("missing", 22LL));
     EXPECT_EQ(3.3, mIni->GetDouble("missing", 3.3));
     EXPECT_EQ(true, mIni->GetBool("missing", true));
-    EXPECT_EQ(StorageCapacity(44ULL), mIni->GetDiskSize("missing", StorageCapacity(44ULL)));
+    EXPECT_EQ(StorageCapacity(44ULL),
+              mIni->GetDiskSize("missing", StorageCapacity(44ULL), StorageCapacity::Unit::kB));
 }
 
 TEST_F(IniFileTest, valueFormat) {
@@ -395,18 +397,64 @@ TEST_F(IniFileTest, diskSizeFormat) {
 
     ASSERT_TRUE(mIni->Read());
     EXPECT_EQ(lines.size(), static_cast<size_t>(mIni->Size()));
-    EXPECT_EQ(StorageCapacity(30ULL), mIni->GetDiskSize("ThirtyB", StorageCapacity(99)));
-    EXPECT_EQ(StorageCapacity(1024ULL), mIni->GetDiskSize("OneKilo", 99));
-    EXPECT_EQ(StorageCapacity(1024 * 1024ULL), mIni->GetDiskSize("OneMega", 99));
-    EXPECT_EQ(StorageCapacity(1024 * 1024 * 1024ULL), mIni->GetDiskSize("OneGiga", 99));
-    EXPECT_EQ(StorageCapacity(5 * 1024ULL), mIni->GetDiskSize("FiveKilo", 99));
-    EXPECT_EQ(StorageCapacity(5 * 1024 * 1024ULL), mIni->GetDiskSize("FiveMega", 99));
-    EXPECT_EQ(StorageCapacity(5 * 1024 * 1024 * 1024ULL), mIni->GetDiskSize("FiveGiga", 99));
+    EXPECT_EQ(StorageCapacity(30ULL),
+              mIni->GetDiskSize("ThirtyB", StorageCapacity(99), StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(1024ULL),
+              mIni->GetDiskSize("OneKilo", 99, StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(1024 * 1024ULL),
+              mIni->GetDiskSize("OneMega", 99, StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(1024 * 1024 * 1024ULL),
+              mIni->GetDiskSize("OneGiga", 99, StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(5 * 1024ULL),
+              mIni->GetDiskSize("FiveKilo", 99, StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(5 * 1024 * 1024ULL),
+              mIni->GetDiskSize("FiveMega", 99, StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(5 * 1024 * 1024 * 1024ULL),
+              mIni->GetDiskSize("FiveGiga", 99, StorageCapacity::Unit::kB));
 
-    EXPECT_EQ(StorageCapacity(99ULL), mIni->GetDiskSize("WrongUnit", StorageCapacity(99)));
-    EXPECT_EQ(StorageCapacity(99ULL), mIni->GetDiskSize("FractionalNumber", StorageCapacity(99)));
-    EXPECT_EQ(StorageCapacity(99ULL), mIni->GetDiskSize("FractionalKilo", StorageCapacity(99)));
-    EXPECT_EQ(StorageCapacity(99ULL), mIni->GetDiskSize("smiley_really", StorageCapacity(99)));
+    EXPECT_EQ(StorageCapacity(99ULL),
+              mIni->GetDiskSize("WrongUnit", StorageCapacity(99), StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(99ULL), mIni->GetDiskSize("FractionalNumber", StorageCapacity(99),
+                                                        StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(99ULL),
+              mIni->GetDiskSize("FractionalKilo", StorageCapacity(99), StorageCapacity::Unit::kB));
+    EXPECT_EQ(StorageCapacity(99ULL),
+              mIni->GetDiskSize("smiley_really", StorageCapacity(99), StorageCapacity::Unit::kB));
+}
+
+TEST_F(IniFileTest, diskSizeWithDefaultUnit) {
+    using base::operator""_B;
+    using base::operator""_GiB;
+    using base::operator""_KiB;
+    using base::operator""_MiB;
+    using base::operator""_TiB;
+
+    static const unordered_map<string, string> entries = {
+        {"BareMiB", "2048"},    {"ZeroVal", "0"},     {"WithB", "1024B"},      {"WithK", "512K"},
+        {"WithLowerM", "256m"}, {"WithMB", "512MB"},  {"WithG", "4G"},         {"WithGiB", "6GiB"},
+        {"WithT", "1T"},        {"Negative", "-512"}, {"Invalid", "4GBextra"},
+    };
+    vector<string> lines;
+    formatToLines(&lines, entries);
+    writeIniFileData(lines);
+
+    ASSERT_TRUE(mIni->Read());
+    EXPECT_EQ(2048_MiB, mIni->GetDiskSize("BareMiB", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(0_B, mIni->GetDiskSize("ZeroVal", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(1024_B, mIni->GetDiskSize("WithB", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(512_KiB, mIni->GetDiskSize("WithK", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(256_MiB, mIni->GetDiskSize("WithLowerM", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(512_MiB, mIni->GetDiskSize("WithMB", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(4_GiB, mIni->GetDiskSize("WithG", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(6_GiB, mIni->GetDiskSize("WithGiB", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(1_TiB, mIni->GetDiskSize("WithT", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(99_MiB, mIni->GetDiskSize("Negative", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(99_MiB, mIni->GetDiskSize("Invalid", 99_MiB, StorageCapacity::Unit::kMiB));
+    EXPECT_EQ(99_MiB, mIni->GetDiskSize("Missing", 99_MiB, StorageCapacity::Unit::kMiB));
+
+    // GetInt remains strictly integer-only and does not parse unit suffixes.
+    EXPECT_EQ(2048, mIni->GetInt("BareMiB", -1));
+    EXPECT_EQ(-1, mIni->GetInt("WithG", -1));
 }
 
 TEST_F(IniFileTest, discardEmpty) {
@@ -526,7 +574,6 @@ TEST_F(IniFileTest, strDefaultValues) {
     ASSERT_EQ(0, mIni->Size());
     EXPECT_TRUE(mIni->GetBool("missingKey", "yes"));
     EXPECT_FALSE(mIni->GetBool("missingKey", "no"));
-    EXPECT_EQ(StorageCapacity(1024ULL), mIni->GetDiskSize("missingKey", "1k"));
 }
 
 TEST_F(IniFileTest, makeValidKey) {

@@ -41,10 +41,27 @@ cc_library(
     includes = ["include"],
     deps = [
         "//emulator/libs/async:async_api",
-        "//emulator/libs/process",
+        "//emulator/libs/process:terminate_self",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
         "@grpc//:grpc++",
+    ],
+)
+
+cc_test(
+    name = "idle_interceptor_test",
+    size = "small",
+    srcs = ["idle_interceptor_test.cc"],
+    deps = [
+        ":idle_interceptor",
+        "//emulator/libs/async:async_testing",
+        "//emulator/libs/process:terminate_self",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:simulated_clock",
     ],
 )
 
@@ -179,6 +196,8 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":idle_interceptor",
+        ":idle_interceptor_test",
         ":interceptors",
     ],
     tidy_config_file = "//:clang_tidy_config",

@@ -37,6 +37,11 @@ using SnapshotPackageRpc =
                 grpc::ClientContext*, const android::emulation::control::SnapshotPackage&,
                 android::emulation::control::SnapshotPackage*);
 
+// Large-RAM, nested-KVM, or software-rendered (lavapipe) snapshots can take
+// well over 30s; allow 5 minutes so save/load/delete RPCs do not fail
+// prematurely with DEADLINE_EXCEEDED while QEMU is still completing the work.
+constexpr std::chrono::seconds kSnapshotRpcTimeout{300};
+
 absl::Status RunSnapshotPackageRpc(ConsoleContext& ctx, const std::string& name,
                                    std::string_view command_name, SnapshotPackageRpc rpc) {
     if (name.empty()) {
@@ -45,7 +50,7 @@ absl::Status RunSnapshotPackageRpc(ConsoleContext& ctx, const std::string& name,
     }
     ASSIGN_OR_RETURN(auto stub, ctx.SnapshotStub());
     ASSIGN_OR_RETURN(auto context,
-                     ctx.NewContext(std::chrono::system_clock::now() + std::chrono::seconds(30)));
+                     ctx.NewContext(std::chrono::system_clock::now() + kSnapshotRpcTimeout));
 
     android::emulation::control::SnapshotPackage request;
     request.set_snapshot_id(name);

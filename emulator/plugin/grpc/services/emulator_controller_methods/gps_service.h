@@ -15,6 +15,8 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include "absl/synchronization/mutex.h"
+
 #include "emulator_controller.grpc.pb.h"
 #include "goldfish/avd_universe/gps/location.h"
 
@@ -45,6 +47,8 @@ class GpsServiceImpl {
      * samples GPS data at 1Hz.  Changes to the GPS position might not be
      * immediately reflected in the device due to this sampling rate.  The
      * provided `GpsState` message contains the new location information.
+     * `signal_enabled` is updated only when `request.has_signal_enabled()` is
+     * true; requests that leave it unset keep the current GPS signal state.
      *
      * @param context The server context for the gRPC call.
      * @param request The GPS state to set, containing the desired location
@@ -63,7 +67,8 @@ class GpsServiceImpl {
      * This method retrieves the last GPS state set via `setGps`.
      * Note that the returned GPS state may not represent
      * the real-time location due to the Android framework's GPS sampling rate
-     * (usually 1Hz).
+     * (usually 1Hz). `reply->signal_enabled()` is always populated with the
+     * current GPS signal state.
      *
      * @param context The server context for the gRPC call.
      * @param request An empty message used for the gRPC request. This is a
@@ -79,6 +84,9 @@ class GpsServiceImpl {
 
   private:
     ::goldfish::avd_universe::gps::ObservableLocation& mObservableLocation;
+    /// Serializes setGps() so a call without signal_enabled cannot undo a
+    /// concurrent toggle (v2 LocationService writers do not take it).
+    absl::Mutex mSetMutex;
 };
 
 }  // namespace control

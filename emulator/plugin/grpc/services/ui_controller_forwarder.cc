@@ -81,7 +81,19 @@ Status UiControllerForwarder::ForwardCall(
         client_context.set_deadline(context->deadline());
     }
 
-    return (stub.get()->*method)(&client_context, *request, reply);
+    const Status status = (stub.get()->*method)(&client_context, *request, reply);
+    if (status.error_code() == StatusCode::UNAVAILABLE) {
+        forwarder_->RemoveEndpointIfTargetMatches(kUiControllerServiceUri, endpoint->target());
+        const std::string error_msg = absl::StrCat(
+                "Failed to forward UiController RPC for service URI '", kUiControllerServiceUri,
+                "' to target '", endpoint->target(),
+                "': target UI helper is unreachable (", status.error_message(),
+                "). Ensure the UI helper process is running and registered via "
+                "ServiceForwarder.registerForwarder.");
+        LOG(WARNING) << error_msg;
+        return Status(StatusCode::FAILED_PRECONDITION, error_msg);
+    }
+    return status;
 }
 
 Status UiControllerForwarder::showExtendedControls(ServerContext* context, const PaneEntry* request,

@@ -16,6 +16,7 @@
 #include "virtualscene_image_provider.h"
 
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 
 #define FAILURE_DEBUG_PREFIX "VirtualsceneImageProvider"
 
@@ -497,12 +498,13 @@ bool VirtualsceneImageProvider::captureImpl(const CaptureSession& session,
             bits = scaledFramebuffer;
         }
 
+        int sink_err = 0;
         switch (static_cast<imaging::ImageFormat>(cfg.format)) {
         case imaging::ImageFormat::kNone:
             break;
 
         case imaging::ImageFormat::kRgba8888:
-            sink(sinkOpaque, &sci, bits, bufs->bufferSizeBytes);
+            sink_err = sink(sinkOpaque, &sci, bits, bufs->bufferSizeBytes);
             break;
 
         case imaging::ImageFormat::kYuV4203P: {
@@ -514,7 +516,7 @@ bool VirtualsceneImageProvider::captureImpl(const CaptureSession& session,
             uint8_t* v = u + width * height / 4;
 
             libyuv::ABGRToI420(bits, width * 4, y, width, u, width2, v, width2, width, height);
-            sink(sinkOpaque, &sci, yuvConversionBuffer, width * height * 3 / 2);
+            sink_err = sink(sinkOpaque, &sci, yuvConversionBuffer, width * height * 3 / 2);
         } break;
 
         case imaging::ImageFormat::kYuV420NV12: {
@@ -524,8 +526,13 @@ bool VirtualsceneImageProvider::captureImpl(const CaptureSession& session,
             uint8_t* uv = y + width * height;
 
             libyuv::ABGRToNV12(bits, width * 4, y, width, uv, width, width, height);
-            sink(sinkOpaque, &sci, yuvConversionBuffer, width * height * 3 / 2);
+            sink_err = sink(sinkOpaque, &sci, yuvConversionBuffer, width * height * 3 / 2);
         } break;
+        }
+        if (sink_err != 0) {
+            LOG(ERROR) << FAILURE_DEBUG_PREFIX << ":" << __func__
+                       << ": sink failed for stream id=" << cfg.id << " with error " << sink_err;
+            return false;
         }
     }
 

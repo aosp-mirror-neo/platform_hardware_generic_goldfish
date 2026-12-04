@@ -28,11 +28,14 @@ struct CameraDevice : public CameraDeviceBase {
     using StreamCfgs = std::vector<CameraImageProviderStreamConfig>;
 
     bool processQuery(const std::string_view query, const std::string_view params) override;
+    int imageSink(const CameraImageProviderStreamCaptureInfo& sci, const void* framebufferPtr,
+                  size_t framebufferSize) override;
     void configure(const std::string_view params);
     void capture(const std::string_view params);
 
     // TODO: think about snapshots
 
+    const GrallocDetailsPtr mGrallocDetails;
     StreamCfgs mStreamCfgs;
 };
 

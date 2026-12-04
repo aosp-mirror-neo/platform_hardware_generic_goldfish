@@ -10,6 +10,7 @@
 // GNU General Public License for more details.
 
 #pragma once
+#include <chrono>
 #include <string>
 #include <string_view>
 
@@ -37,36 +38,91 @@ struct AdbHostServer {
     static constexpr int kDefaultAdbClientPort = 5037;
 
     /**
+     * @brief Name of the environment variable that overrides the ADB client port.
+     */
+    static constexpr std::string_view kClientPortEnvVar = "ANDROID_ADB_SERVER_PORT";
+
+    /**
+     * @brief Get the ADB client port used when `kClientPortEnvVar` is unset or empty.
+     *
+     * @return `kDefaultAdbClientPort`, unless a test replaced it with
+     * `setDefaultClientPortForTesting()`.
+     */
+    static int getDefaultClientPort();
+
+    /**
+     * @brief Replace the port returned by `getDefaultClientPort()`.
+     *
+     * Only for tests, so that default-port code paths talk to a local fake instead of a real
+     * ADB server on `kDefaultAdbClientPort`.
+     *
+     * @param port The port to report as the default ADB client port.
+     * @return The previous default ADB client port, so the caller can restore it.
+     */
+    static int setDefaultClientPortForTesting(int port);
+
+    /**
      * @brief Get the ADB client port to use for this emulator instance.
      *
-     * @return The ADB client port.
+     * @return The port named by `kClientPortEnvVar`, -1 if that value is not a port in the
+     * 1..65535 range, or `getDefaultClientPort()` if the variable is unset or empty.
      */
     static int getClientPort();
 
     /**
      * @brief Run a shell command on an emulator instance via the local ADB server configured by
-     * `getClientPort()`.
+     * `getClientPort()`, waiting for the guest command stream to reach EOF (with a bounded
+     * timeout) before closing the socket.
      *
      * @param shell_command The shell command to execute.
      * @param serial_number The optional serial number of the emulator (e.g. 5554 for emulator-5554,
      * or 0 for any).
-     * @return absl::OkStatus() on success, or an error Status (e.g. absl::UnauthenticatedError if
-     * unauthorized).
+     * @return absl::OkStatus() on success, absl::DeadlineExceededError if the guest stream does
+     * not reach EOF before the timeout, or another error Status (e.g. absl::UnauthenticatedError
+     * if unauthorized).
      */
     static absl::Status runShellCommand(const std::string& shell_command, int serial_number);
 
     /**
-     * @brief Run a shell command on an emulator instance via the local ADB server.
+     * @brief Default upper bound for draining a legacy `shell:` stream to EOF before closing the
+     * socket. Kept strictly below `EventLoop::kDefaultShutdownTimeout` (5s) so `~AdbShellRunner()`
+     * cannot stall past shutdown.
+     */
+    static constexpr std::chrono::milliseconds kDefaultShellDrainTimeout =
+            std::chrono::seconds(3);
+
+    /**
+     * @brief Run a shell command on an emulator instance via the local ADB server, waiting for the
+     * guest command stream to reach EOF (up to `kDefaultShellDrainTimeout`) before closing the
+     * socket.
      *
      * @param shell_command The shell command to execute.
      * @param serial_number The optional serial number of the emulator (e.g. 5554 for emulator-5554,
      * or 0 for any).
      * @param adb_client_port The localhost TCP port the ADB server is listening on.
-     * @return absl::OkStatus() on success, or an error Status (e.g. absl::UnauthenticatedError if
-     * unauthorized).
+     * @return absl::OkStatus() on success, absl::DeadlineExceededError if the guest stream does
+     * not reach EOF before the timeout, or another error Status (e.g. absl::UnauthenticatedError
+     * if unauthorized).
      */
     static absl::Status runShellCommand(const std::string& shell_command, int serial_number,
                                         int adb_client_port);
+
+    /**
+     * @brief Run a shell command on an emulator instance via the local ADB server, waiting for the
+     * guest command stream to reach EOF (up to `drain_timeout`) before closing the socket.
+     *
+     * @param shell_command The shell command to execute.
+     * @param serial_number The optional serial number of the emulator (e.g. 5554 for emulator-5554,
+     * or 0 for any).
+     * @param adb_client_port The localhost TCP port the ADB server is listening on.
+     * @param drain_timeout Maximum time to wait for EOF on the shell stream after ADB returns OKAY.
+     * @return absl::OkStatus() on success, absl::DeadlineExceededError if the guest stream does
+     * not reach EOF before `drain_timeout`, or another error Status (e.g.
+     * absl::UnauthenticatedError if unauthorized or an errno status on socket read failure).
+     */
+    static absl::Status runShellCommand(const std::string& shell_command, int serial_number,
+                                        int adb_client_port,
+                                        std::chrono::milliseconds drain_timeout);
 
     /**
      * @brief Get the ADB protocol version reported by the running daemon.

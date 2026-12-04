@@ -16,6 +16,8 @@
 
 // NOLINTBEGIN
 #include <filesystem>
+#include <memory>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,10 @@ inline constexpr StorageCapacity kDiskPressureLimit = 2_GiB;
 absl::StatusOr<StorageCapacity> file_size(const fs::path& path) noexcept;
 absl::StatusOr<StorageCapacity> free_space(const fs::path& path) noexcept;
 absl::StatusOr<absl::Time> last_write_time(const fs::path& path) noexcept;
+// Returns the file or directory birth time when supported, `kNotFound` (or the
+// OS errno status) when `path` cannot be accessed, and `kUnimplemented` when
+// the OS or filesystem does not record creation times.
+absl::StatusOr<absl::Time> creation_time(const fs::path& path) noexcept;
 
 struct DirEntry {
     fs::path path;
@@ -93,6 +99,20 @@ absl::Status mv_file(const fs::path& from, const fs::path& to,
                      bool fallback_to_copy_rm = true) noexcept;
 
 absl::Status touch(const fs::path& path) noexcept;
+
+/**
+ * @brief Opens a file for appending, creating it if it does not exist.
+ *
+ * Uses `std::filesystem::path` directly so non-ASCII paths are handled
+ * consistently across Linux, macOS, and Windows.
+ *
+ * @param path Destination file path.
+ * @param binary When true, opens the stream in binary mode (`std::ios::binary`).
+ * @return A writable output stream positioned for appending on success, or an
+ *         error status describing why @p path could not be opened.
+ */
+absl::StatusOr<std::unique_ptr<std::ostream>> open_append(const fs::path& path,
+                                                          bool binary) noexcept;
 
 absl::StatusOr<std::string> read_whole_file(const fs::path& path, bool binary) noexcept;
 

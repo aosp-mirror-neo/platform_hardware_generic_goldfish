@@ -45,9 +45,6 @@ void CameraProtocolBase::sendResponse(const bool okko, const void* response,
 }
 
 void CameraProtocolBase::sendResponse(const bool okko, const std::string_view response) const {
-    if (!okko) {
-        LOG(WARNING) << "camera: " << response;
-    }
     sendResponse(okko, response.data(), response.size());
 }
 

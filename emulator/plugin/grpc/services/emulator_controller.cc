@@ -23,8 +23,10 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
+#include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/simple_async_grpc.h"
 #include "android/goldfish/constants.h"
+#include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/vm_interface.h"
 #include "emulator/plugin/grpc/input/dispatcher_session.h"
@@ -103,14 +105,70 @@ void LogRejectedV1InputEvent(IInputDispatcher::DispatchResult result) {
 class StreamInputEventReader final : public ::SimpleServerReader<InputEvent> {
   public:
     StreamInputEventReader(std::unique_ptr<DispatcherSession> session,
-                           std::unique_ptr<V1InputTranslator> translator)
-            : session_(std::move(session)), translator_(std::move(translator)) {}
+                           std::unique_ptr<V1InputTranslator> translator,
+                           ::goldfish::avd_universe::xr::XrChannel& xr_channel)
+            : session_(std::move(session))
+            , translator_(std::move(translator))
+            , xr_channel_(xr_channel) {}
 
     bool Read(const InputEvent* request) override {
         if (session_ == nullptr) {
             return false;
         }
         VLOG(2) << "InputEvent:" << request->ShortDebugString();
+        switch (request->type_case()) {
+        case InputEvent::kXrCommand: {
+            const XrCommand& command = request->xr_command();
+            switch (command.action()) {
+            case XrCommand::RECENTER:
+                xr_channel_.SendScreenRecenter();
+                break;
+            default: {
+                const std::string& action_name = XrCommand::Action_Name(command.action());
+                LOG_EVERY_N_SEC(WARNING, 5)
+                        << "Ignoring unsupported XrCommand action="
+                        << (action_name.empty() ? "<unknown>" : action_name) << " ("
+                        << static_cast<int>(command.action())
+                        << ") in streamInputEvent (expected XrCommand::RECENTER ("
+                        << static_cast<int>(XrCommand::RECENTER) << "))";
+                break;
+            }
+            }
+            return true;
+        }
+        case InputEvent::kXrHeadRotationEvent: {
+            const RotationRadian& r = request->xr_head_rotation_event();
+            xr_channel_.SendHeadRotation(r.x(), r.y(), r.z());
+            return true;
+        }
+        case InputEvent::kXrHeadMovementEvent: {
+            const Translation& t = request->xr_head_movement_event();
+            xr_channel_.SendHeadMovement(t.delta_x(), t.delta_y(), t.delta_z());
+            return true;
+        }
+        case InputEvent::kXrHeadAngularVelocityEvent: {
+            const AngularVelocity& av = request->xr_head_angular_velocity_event();
+            xr_channel_.SendHeadAngularVelocity(av.omega_x(), av.omega_y(), av.omega_z());
+            return true;
+        }
+        case InputEvent::kXrHeadVelocityEvent: {
+            const Velocity& v = request->xr_head_velocity_event();
+            xr_channel_.SendHeadVelocity(v.x(), v.y(), v.z());
+            return true;
+        }
+        case InputEvent::kXrHandEvent: {
+            const MouseEvent& h = request->xr_hand_event();
+            xr_channel_.SendHandEvent(h.x(), h.y(), h.buttons(), h.display());
+            return true;
+        }
+        case InputEvent::kXrEyeEvent: {
+            const MouseEvent& e = request->xr_eye_event();
+            xr_channel_.SendEyeEvent(e.x(), e.y(), e.buttons(), e.display());
+            return true;
+        }
+        default:
+            break;
+        }
         translator_->SyncResetTracker(session_->ResetTracker());
         for (const auto& event : translator_->TranslateInputEvent(*request)) {
             session_->Dispatch(event, LogRejectedV1InputEvent);
@@ -135,6 +193,7 @@ class StreamInputEventReader final : public ::SimpleServerReader<InputEvent> {
   private:
     std::unique_ptr<DispatcherSession> session_;
     std::unique_ptr<V1InputTranslator> translator_;
+    ::goldfish::avd_universe::xr::XrChannel& xr_channel_;
 };
 }  // namespace
 
@@ -170,7 +229,13 @@ class EmulatorControllerImpl final
                                  .reject_down_on_held = false,
                                  .idle_timeout = absl::Seconds(60),
                              })
-            , unary_translator_(*multi_display, avd_universe->Props().hw_config.hw_sensor_hinge) {}
+            , unary_translator_(*multi_display, avd_universe->Props().hw_config.hw_sensor_hinge) {
+        if (IsXrAvd()) {
+            Notification xr_notification;
+            *xr_notification.mutable_xroptions() = avd_universe_->GetXrChannel().GetXrOptions();
+            grpc_notification_channel_.FireEvent(xr_notification);
+        }
+    }
 
     Status getBattery(ServerContext* /*context*/, const Empty* /*request*/,
                       BatteryState* reply) override {
@@ -305,7 +370,27 @@ class EmulatorControllerImpl final
                     .human = true, .source_id = 0, .reject_down_on_held = false});
         auto translator = std::make_unique<V1InputTranslator>(
                 *multi_display_, avd_universe_->Props().hw_config.hw_sensor_hinge);
-        return new StreamInputEventReader(std::move(session), std::move(translator));
+        return new StreamInputEventReader(std::move(session), std::move(translator),
+                                          avd_universe_->GetXrChannel());
+    }
+
+    Status setXrOptions(ServerContext* /*context*/, const XrOptions* request,
+                        Empty* /*reply*/) override {
+        if (!IsXrAvd()) {
+            return Status(grpc::StatusCode::FAILED_PRECONDITION,
+                          "XR options are only supported on XR or glasses AVDs");
+        }
+        return AbslStatusToGrpcStatus(avd_universe_->GetXrChannel().SetXrOptions(*request));
+    }
+
+    Status getXrOptions(ServerContext* /*context*/, const Empty* /*request*/,
+                        XrOptions* reply) override {
+        if (!IsXrAvd()) {
+            return Status(grpc::StatusCode::FAILED_PRECONDITION,
+                          "XR options are only supported on XR or glasses AVDs");
+        }
+        *reply = avd_universe_->GetXrChannel().GetXrOptions();
+        return Status::OK;
     }
 
     Status getClipboard(ServerContext* context, const Empty* /*request*/,
@@ -362,6 +447,12 @@ class EmulatorControllerImpl final
     }
 
   private:
+    bool IsXrAvd() const {
+        const auto avd_type = avd_universe_->Props().avd_type;
+        return avd_type == ::android::goldfish::DeviceType::kXr ||
+               avd_type == ::android::goldfish::DeviceType::kGlasses;
+    }
+
     AvdUniverse* avd_universe_;
     IMultiDisplay* multi_display_;
     VmServiceImpl vm_service_;

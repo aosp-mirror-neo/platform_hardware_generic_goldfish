@@ -17,38 +17,48 @@
 #ifdef __linux__
 #include <unistd.h>
 
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 
 #include "absl/log/absl_log.h"
-#include "absl/strings/numbers.h"
+#include "absl/status/statusor.h"
 
 #include "android/goldfish/avd.h"
 #include "android/goldfish/hardware_config.h"
+#include "goldfish/storage/storage_capacity.h"
 #endif
 
 namespace android::goldfish {
 
-std::vector<std::string> HugePageDevice::getQemuParameters(
-        const EmulatorConfig& config) const {
+std::vector<std::string> HugePageDevice::getQemuParameters(const EmulatorConfig& config) const {
     std::vector<std::string> params;
 
 #ifdef __linux__
+    using base::operator""_B;
+    using base::operator""_GiB;
+
     bool ready = false;
 
-    int memorySizeMiB = config.avd().Hw().hw_ramSize;
-    if (memorySizeMiB <= 0) {
-        memorySizeMiB = 2048;
+    StorageCapacity memory_size = config.avd().Hw().hw_ramSize;
+    if (memory_size == 0_B) {
+        memory_size = 2_GiB;
     }
     if (config.opts().memory != nullptr) {
-        if (!absl::SimpleAtoi(config.opts().memory, &memorySizeMiB)) {
-            ABSL_LOG(WARNING) << "Failed to parse memory option: " << config.opts().memory;
+        absl::StatusOr<StorageCapacity> parsed_memory =
+                StorageCapacity::Parse(config.opts().memory, StorageCapacity::Unit::kMiB);
+        if (parsed_memory.ok()) {
+            memory_size = *parsed_memory;
+        } else {
+            ABSL_LOG(WARNING) << "Failed to parse -memory option '" << config.opts().memory
+                              << "' for HugePages calculation: " << parsed_memory.status().message()
+                              << "; falling back to AVD RAM size " << memory_size;
         }
     }
 
     // Add 100MB buffer for QEMU overhead, each page is 2MB.
-    int required_hugepages = (memorySizeMiB + 100) / 2;
-    int free_hugepages = 0;
+    uint64_t required_hugepages = (memory_size.MiB() + 100ULL) / 2ULL;
+    uint64_t free_hugepages = 0;
 
     if (access("/dev/hugepages", R_OK | W_OK) == 0) {
         std::ifstream meminfo("/proc/meminfo");

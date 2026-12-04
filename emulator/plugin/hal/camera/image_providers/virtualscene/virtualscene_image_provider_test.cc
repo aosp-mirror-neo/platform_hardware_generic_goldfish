@@ -585,4 +585,48 @@ TEST(VirtualsceneImageProvider, SharesScaledFramebufferAcrossMultiStreamSession)
     ver_cleanup();
 }
 
+TEST(VirtualsceneImageProvider, PropagatesSinkFailureFromCapture) {
+    namespace fs = std::filesystem;
+
+    const fs::path posterRunfile = ::android::base::Bazel::RunfilesPath(
+            "goldfish_prebuilts_common+/virtualscene/Toren1BD/poster.png");
+    ASSERT_TRUE(::android::base::file::exists(posterRunfile));
+    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}, {}));
+
+    system::testing::FakeVirtualClock virtualClock;
+    sensors::PhysicalModel physicalModel(android::goldfish::FakeHardwareConfig::GetHwConfig(),
+                                         virtualClock);
+    VirtualsceneImageProvider::CreateArgs createArgs{
+        .sceneConfig = VerSceneConfig(VerSceneConfig::Mode::ImageFile, posterRunfile.string()),
+        .physicalModel = &physicalModel,
+    };
+    CameraImageProviderInfo info = {
+        .createArg = &createArgs,
+        .isBackFacing = 1,
+    };
+    std::unique_ptr<VirtualsceneImageProvider> provider(
+            static_cast<VirtualsceneImageProvider*>(VirtualsceneImageProvider::create(info)));
+    ASSERT_NE(provider, nullptr);
+
+    const CameraImageProviderStreamConfig streams[] = {
+        {.id = 1, .format = imaging::ImageFormat::kRgba8888, .size = {176, 144}},
+        {.id = 2, .format = imaging::ImageFormat::kYuV4203P, .size = {176, 144}},
+        {.id = 3, .format = imaging::ImageFormat::kYuV420NV12, .size = {176, 144}},
+    };
+    ASSERT_EQ(provider->start(streams, std::size(streams)), 0);
+
+    auto failingSink = [](void*, const CameraImageProviderStreamCaptureInfo*, const void*,
+                          size_t) -> int { return -1; };
+    const CameraImageProviderCaptureOpts opts = {};
+
+    for (const auto& stream : streams) {
+        const CameraImageProviderStreamCaptureInfo sci = {.cfg = &stream};
+        EXPECT_NE(provider->capture(opts, failingSink, nullptr, &sci, 1), 0);
+    }
+
+    provider->stop();
+    provider.reset();
+    ver_cleanup();
+}
+
 }  // namespace goldfish::camera_image_providers::virtualscene

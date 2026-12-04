@@ -36,31 +36,10 @@
 #include "netsim/common.pb.h"
 #include "netsim/packet_streamer.grpc.pb.h"
 #include "netsim/packet_streamer.pb.h"
+#include "netsim/startup.pb.h"
+#include "startup_chip.h"
 
 namespace goldfish::netsim {
-namespace {
-
-::netsim::common::ChipKind ToProto(ChipKind kind) {
-    switch (kind) {
-    case ChipKind::kBluetooth:
-        return ::netsim::common::BLUETOOTH;
-    case ChipKind::kWifi:
-        return ::netsim::common::WIFI;
-    case ChipKind::kUwb:
-        return ::netsim::common::UWB;
-    case ChipKind::kNfc:
-        return ::netsim::common::NFC;
-    case ChipKind::kCellular:
-        return ::netsim::common::CELLULAR;
-    case ChipKind::kCellularData:
-        return ::netsim::common::CELLULAR_DATA;
-    case ChipKind::kEthernet:
-        return ::netsim::common::ETHERNET;
-    }
-    return ::netsim::common::UNSPECIFIED;
-}
-
-}  // namespace
 
 NetsimTransport::NetsimTransport(PacketTransport::RecvCallback recv_cb)
         : mRecvCb(std::move(recv_cb)) {}
@@ -83,20 +62,9 @@ void NetsimTransport::cancel() {
 }
 
 absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
+    ::netsim::startup::Chip chip = BuildStartupChip(chip_config);
     mKind = chip_config.kind;
-    ::netsim::common::ChipKind proto_kind = ToProto(chip_config.kind);
-    mKindName = ::netsim::common::ChipKind_Name(proto_kind);
-
-    ::netsim::startup::Chip chip;
-    chip.set_kind(proto_kind);
-    chip.set_id(chip_config.id);
-    chip.set_manufacturer(chip_config.manufacturer);
-    chip.set_product_name(chip_config.product_name);
-    chip.set_address(chip_config.address);
-    if (chip_config.sim_profile) {
-        chip.set_sim_profile(*chip_config.sim_profile);
-    }
-    chip.set_loopback(chip_config.loopback);
+    mKindName = ::netsim::common::ChipKind_Name(chip.kind());
 
     auto& avdprops = goldfish::avd::GetAvd().Props();
 
@@ -113,6 +81,8 @@ absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
     device_info->set_arch(avdprops.avd_abi);
     if (!avdprops.timezone.empty()) {
         device_info->set_timezone(avdprops.timezone);
+    } else if (!avdprops.host_timezone.empty()) {
+        device_info->set_timezone(avdprops.host_timezone);
     }
 
     // Hold the ptr until we're done initializing, after that the stub has access to the channel.

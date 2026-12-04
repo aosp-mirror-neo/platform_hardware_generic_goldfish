@@ -75,7 +75,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::GL_ASYNC_SWAP:
     case S::GLDMA:
     case S::GLES_DYNAMIC_VERSION:
-    case S::WIFI:
     case S::LOGCAT_PIPE:
     case S::HYPERV:
     case S::KVM:
@@ -119,11 +118,9 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::HAS_SHARED_SLOTS_HOST_MEMORY_ALLOCATOR:
     case S::CAR_VHAL_REPLAY:
     case S::CAR_ASSIST_BUTTON:
-    case S::HARDWARE_DECODER:
     case S::NO_DELAY_CLOSE_COLOR_BUFFER:
     case S::NO_DEVICE_FRAME:
     case S::VIRTIO_GPU_NATIVE_SYNC:
-    case S::VIRTIO_WIFI:
     case S::VULKAN_SHADER_FLOAT16_INT8:
     case S::CAR_ROTARY:
     case S::MODEM_SIMULATOR:
@@ -140,7 +137,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::GNSS_GRPC_V1:
     case S::MIGRATABLE_SNAPSHOT_SAVE:
     case S::ANDROIDBOOT_PROPS:
-    case S::DEVICESKINOVERLAY:
     case S::ANDROIDBOOT_PROPS2:
     case S::BLUETOOTH_EMULATION:
     case S::DEVICESTATE_ON_BOOT:
@@ -151,6 +147,10 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::RGTC_TEXTURE_SUPPORT:
     case S::VULKAN_NATIVE_SWAPCHAIN:
     case S::UX_TEST_2024:
+    case S::FORCE_ANGLE:
+    case S::FORCE_SWIFTSHADER:
+    case S::FORCE_LAVAPIPE:
+    case S::FORCE_LAVAPIPE_FOR_SOFTWARE_RENDERING:
         return true;
     default:
         return false;
@@ -482,7 +482,7 @@ bool MatchesGpuInfo(const HostGpuInfo& host_gpu,
 }
 
 bool MatchesHwConfig(const std::optional<HostInfo>& host_info,
-                     std::span<const HostGpuInfo> host_gpus,
+                     const std::optional<HostGpuInfo>& host_gpu,
                      const emulator_features::EmulatorHostHWConfig& config) {
     if (config.has_hostinfo()) {
         if (!host_info.has_value() || !MatchesHostInfo(*host_info, config.hostinfo())) {
@@ -491,18 +491,16 @@ bool MatchesHwConfig(const std::optional<HostInfo>& host_info,
     }
     return std::ranges::all_of(
             config.hostgpuinfo(), [&](const emulator_features::EmulatorGpuInfo& pattern_gpu) {
-                return std::ranges::any_of(host_gpus, [&](const HostGpuInfo& host_gpu) {
-                    return MatchesGpuInfo(host_gpu, pattern_gpu);
-                });
+                return host_gpu.has_value() && MatchesGpuInfo(*host_gpu, pattern_gpu);
             });
 }
 
 bool MatchFeaturePattern(const std::optional<HostInfo>& host_info,
-                         std::span<const HostGpuInfo> host_gpus,
+                         const std::optional<HostGpuInfo>& host_gpu,
                          const emulator_features::EmulatorFeaturePattern& pattern) {
     return std::ranges::any_of(pattern.hwconfig(),
                                [&](const emulator_features::EmulatorHostHWConfig& config) {
-                                   return MatchesHwConfig(host_info, host_gpus, config);
+                                   return MatchesHwConfig(host_info, host_gpu, config);
                                });
 }
 
@@ -766,10 +764,23 @@ void FeatureFlags::ApplyOverrides(std::string_view overrides, std::string_view s
 }
 
 void FeatureFlags::ApplyFeatureAction(std::string_view name, bool enable) {
-    const auto feature = StringToFeature(name);
+    auto feature = StringToFeature(name);
     if (!feature.has_value()) {
         LOG(WARNING) << "Unknown feature action in server patterns: " << name;
         return;
+    }
+    // Temporary compatibility shim: server and bundled GPU denylist patterns still
+    // emit legacy force-GPU flags (ForceSwiftshader, ForceLavapipe, ForceANGLE)
+    // instead of ForceGpuSoftware. Map enabling actions to ForceGpuSoftware so
+    // denylisted GPUs stay on software rendering once auto mode enables host GPUs,
+    // without waiting for the server protobuf migration.
+    // ForceLavapipeForSoftwareRendering is intentionally NOT mapped because it only
+    // chose Lavapipe when software rendering was already selected.
+    // TODO(b/520445586): Remove once server/bundled patterns migrate to ForceGpuSoftware.
+    if (enable && (*feature == android_studio::EmulatorFeatureFlagState::FORCE_SWIFTSHADER ||
+                   *feature == android_studio::EmulatorFeatureFlagState::FORCE_LAVAPIPE ||
+                   *feature == android_studio::EmulatorFeatureFlagState::FORCE_ANGLE)) {
+        feature = android_studio::EmulatorFeatureFlagState::FORCE_GPU_SOFTWARE;
     }
     if (IsIgnoredLegacy(*feature)) {
         VLOG(1) << "Ignoring legacy feature action in server patterns: " << name;
@@ -782,7 +793,8 @@ void FeatureFlags::ApplyFeatureAction(std::string_view name, bool enable) {
     const bool was_enabled = IsEnabled(*feature);
     SetIfNotOverridden(*feature, enable);
     if (IsEnabled(*feature) != was_enabled) {
-        VLOG(1) << "Server feature pattern " << (enable ? "enabled " : "disabled ") << name;
+        VLOG(1) << "Server feature pattern " << (enable ? "enabled " : "disabled ")
+                << FeatureToString(*feature);
     }
 }
 
@@ -794,7 +806,7 @@ void FeatureFlags::ApplyFeaturePatterns() {
             emulator_version_.empty() ? android::base::Version::invalid()
                                       : android::base::Version(emulator_version_);
     for (const auto& pattern : patterns_->pattern()) {
-        if (!MatchFeaturePattern(host_info_, host_gpus_, pattern)) {
+        if (!MatchFeaturePattern(host_info_, host_gpu_, pattern)) {
             continue;
         }
         for (const auto& action : pattern.featureaction()) {
@@ -814,8 +826,8 @@ void FeatureFlags::ApplyHostFeaturePatterns(const HostInfo& host_info) {
     ApplyFeaturePatterns();
 }
 
-void FeatureFlags::ApplyGpuFeaturePatterns(std::span<const HostGpuInfo> gpus) {
-    host_gpus_.assign(gpus.begin(), gpus.end());
+void FeatureFlags::ApplyGpuFeaturePatterns(const HostGpuInfo& gpu) {
+    host_gpu_ = gpu;
     ApplyFeaturePatterns();
 }
 

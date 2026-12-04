@@ -26,21 +26,23 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/strip.h"
 #include "google/protobuf/text_format.h"
 
 #include "android/base/system.h"
+#include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
 #include "android/goldfish/hardware_config.h"
@@ -59,6 +61,31 @@ namespace {
 constexpr std::string_view kSysfsAndroidDtDir =
         "/sys/bus/platform/devices/ANDR0001:00/properties/android/";
 constexpr std::string_view kSysfsAndroidDtDirDtb = "/proc/device-tree/firmware/android/";
+constexpr std::string_view kAndroidSerialNoPattern = "^[a-zA-Z0-9._,-]+$";
+
+// Resolves the `androidboot.serialno` value for guest boot properties: returns
+// `opts.android_serialno` verbatim when provided and valid per Android CDD
+// 3.2.2, otherwise logs a warning on invalid input and falls back to
+// `avd.Name()` with non-ASCII-alphanumeric characters replaced by 'X' (Play
+// Store rejects '_' and '.' in fallback AVD names; b/479529417).
+std::string ResolveAndroidSerialNo(const AndroidOptions& opts, const Avd& avd) {
+    if (opts.android_serialno != nullptr) {
+        if (IsValidAndroidSerialNo(opts.android_serialno)) {
+            return std::string(opts.android_serialno);
+        }
+        const std::string escaped_serialno =
+                absl::StrReplaceAll(absl::CEscape(opts.android_serialno), {{"\\'", "\\x27"}});
+        LOG(WARNING) << "Ignoring invalid -android-serialno '" << escaped_serialno
+                     << "': must be non-empty 7-bit ASCII matching \"" << kAndroidSerialNoPattern
+                     << "\". Pass a matching serial number or omit the flag; falling back to the "
+                        "sanitized AVD name.";
+    }
+    std::string serialno = avd.Name();
+    std::replace_if(
+            serialno.begin(), serialno.end(),
+            [](unsigned char c) { return !absl::ascii_isalnum(c); }, 'X');
+    return serialno;
+}
 
 // using android::base::splitTokens;
 // using android::base::absl::StrFormat;
@@ -134,7 +161,19 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
             hasBootconfig ? "androidboot.qemu.hwcodec.hevcdec" : "qemu.hwcodec.hevcdec";
     std::string qemuHwcodecVpxdecProp =
             hasBootconfig ? "androidboot.qemu.hwcodec.vpxdec" : "qemu.hwcodec.vpxdec";
-    std::string androidbootLogcatProp = hasBootconfig ? "androidboot.logcat" : "qemu.logcat";
+    std::string qemuHwcodecAv1decProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.av1dec" : "qemu.hwcodec.av1dec";
+    std::string qemuHwcodecAvcencProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.avcenc" : "qemu.hwcodec.avcenc";
+    std::string qemuHwcodecHevcencProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.hevcenc" : "qemu.hwcodec.hevcenc";
+    std::string qemuHwcodecVp8encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.vp8enc" : "qemu.hwcodec.vp8enc";
+    std::string qemuHwcodecVp9encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.vp9enc" : "qemu.hwcodec.vp9enc";
+    std::string qemuHwcodecAv1encProp =
+            hasBootconfig ? "androidboot.qemu.hwcodec.av1enc" : "qemu.hwcodec.av1enc";
+    std::string androidbootLogcatProp = "androidboot.logcat";
     std::string adbKeyProp = "androidboot.qemu.adb.pubkey";
     std::string avdNameProp = hasBootconfig ? "androidboot.qemu.avd_name" : "qemu.avd_name";
     std::string deviceStateProp =
@@ -166,18 +205,13 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
     }
 
     if (!serialno.empty()) {
-        // playstore does not like _ or . etc, replacing them with X
-        // otherwise, it does not allow playstore login
-        std::replace_if(
-                serialno.begin(), serialno.end(), [](unsigned char c) { return !std::isalnum(c); },
-                'X');
-
-        params.push_back({"androidboot.serialno", serialno});
+        params.push_back({"androidboot.serialno", std::move(serialno)});
     }
 
-    // Use Guest ANGLE by default on virtio-gpu. Legacy goldfish_pipe only supports GL for now.
-    if (!is_legacy && !opts.no_guest_angle &&
-        feature_flags.IsEnabled(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE)) {
+    // Enable Guest ANGLE when host Vulkan is enabled and the system image / feature
+    // flags enable GuestAngle (API 37+ defaults on; API 31..36 requires guest opt-in).
+    const GpuVulkanState gpu_vulkan = ResolveGpuVulkanState(apiLevel, opts, feature_flags);
+    if (gpu_vulkan.guest_angle_enabled) {
         // Enable GuestAngle (ro.hardware.egl = angle).
         params.push_back({hwEglProp, "angle"});
 
@@ -225,18 +259,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         }
     }
 
-    bool vulkan_enabled = !is_legacy || apiLevel >= 31;
-    if (vulkan_enabled && opts.renderer_features) {
-        for (std::string_view token :
-             absl::StrSplit(opts.renderer_features, absl::ByAnyChar(",;"), absl::SkipEmpty())) {
-            if (token == "Vulkan:disabled") {
-                vulkan_enabled = false;
-            } else if (token == "Vulkan:enabled") {
-                vulkan_enabled = true;
-            }
-        }
-    }
-    if (vulkan_enabled) {
+    if (gpu_vulkan.vulkan_enabled) {
         params.push_back({"androidboot.hardware.vulkan", "ranchu"});
     }
 
@@ -295,7 +318,8 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
     // GLESDynamicVersion = on (i.e., is a reasonably good driver)
     params.push_back({qemuOpenglesVersionProp, absl::StrFormat("%d", bootPropOpenglesVersion)});
 
-    const std::string default_systemui_renderer = is_legacy ? "skiaglthreaded" : "skiavkthreaded";
+    const std::string default_systemui_renderer =
+            (!is_legacy || gpu_vulkan.guest_angle_enabled) ? "skiavkthreaded" : "skiaglthreaded";
     std::string systemui_renderer =
             opts.systemui_renderer ? opts.systemui_renderer : default_systemui_renderer;
     bool enable_graphite = false;
@@ -324,8 +348,31 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({qemuRenderengineGraphiteProp, "true"});
     }
 
-    params.push_back({androidbootLogcatProp,
-                      opts.logcat ? absl::StrReplaceAll(opts.logcat, {{" ", ","}}) : "*:V"});
+    const bool has_logcat_output = opts.logcat_output != nullptr && opts.logcat_output[0] != '\0' &&
+                                   SupportsLogcatOutput(avd.BuildType());
+    const bool has_logcat_filter =
+            has_logcat_output && opts.logcat != nullptr && opts.logcat[0] != '\0';
+    if (has_logcat_output) {
+        params.push_back({androidbootLogcatProp,
+                          has_logcat_filter
+                                  ? absl::StrReplaceAll(opts.logcat, {{" ", ","}, {"\t", ","}})
+                                  : "*:V"});
+        if (UseLegacyLogcatPipe(apiLevel)) {
+            // Legacy guests (API 24-30) run `/system/bin/logcat -Q`, which falls
+            // back to `/proc/cmdline` when `qemu-props` has not set `qemu.cmdline`
+            // yet (notably on API 28-29 where `goldfish-logcat` starts in `on boot`
+            // before `class core`).
+            params.push_back({"androidboot.consolepipe", "qemu_pipe,pipe:logcat"});
+        }
+    } else if (!UseLegacyLogcatPipe(apiLevel)) {
+        // Silence guest `/dev/hvc1` logcat when host `-logcat-output` is
+        // inactive (matching classic emulator; b/585979145), since `forhvc1` is
+        // attached to `-chardev null`. Legacy API 24-30 guests omit
+        // `androidboot.logcat` and `androidboot.consolepipe` instead so
+        // `/system/bin/logcat -Q` exits immediately rather than holding a
+        // `logdr` reader open (API 26 `logd` `logcat -c` busy bug; b/592478469).
+        params.push_back({androidbootLogcatProp, "*:S"});
+    }
 
     // Send adb public key to device
     if (hasBootconfig) {
@@ -349,8 +396,8 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({"androidboot.selinux", "permissive"});
     }
 
-    if (hw.vm_heapSize > 0) {
-        params.push_back({dalvikVmHeapsizeProp, absl::StrFormat("%dm", hw.vm_heapSize)});
+    if (hw.vm_heapSize.MiB() > 0) {
+        params.push_back({dalvikVmHeapsizeProp, absl::StrCat(hw.vm_heapSize.MiB(), "m")});
     }
 
     // Camera config.
@@ -399,17 +446,38 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({qemuDisplaySettingsXmlProp, hw.display_settings_xml});
     }
 
-    if (apiLevel >= 30 || feature_flags.IsEnabled(S::VIRTIO_WIFI)) {
-        params.push_back({qemuVirtioWifiProp, "1"});
-    } else if (apiLevel >= 25 || feature_flags.IsEnabled(S::WIFI)) {
-        params.push_back({qemuWifiProp, "1"});
+    if (!opts.no_wifi) {
+        if (feature_flags.IsEnabled(S::VIRTIO_WIFI)) {
+            params.push_back({qemuVirtioWifiProp, "1"});
+        } else if (feature_flags.IsEnabled(S::WIFI)) {
+            params.push_back({qemuWifiProp, "1"});
+        }
     }
 
-    // Hardware decoder: disable for now
-    // TODO: make it work b/449741788
-    params.push_back({qemuHwcodecAvcdecProp, "0"});
-    params.push_back({qemuHwcodecHevcdecProp, "0"});
-    params.push_back({qemuHwcodecVpxdecProp, "0"});
+    // Host video decoding (c2.goldfish.{h264,hevc,vp8,vp9,av1}.decoder). The
+    // value tells the guest which transport reaches the host decoders: "2" is
+    // /dev/goldfish_address_space, whose frame sink renders through the
+    // legacy goldfish GPU, so it needs the legacy (non virtio-gpu) GPU path
+    // and not just the device (an API <= 36 AVD with MINIGBM runs virtio-gpu
+    // and the legacy renderer is not there); "3" is the vsock "media" pipe
+    // (HalPlug) on API >= 37. "0" keeps the guest on its software codecs.
+    // Shipped API 37 guest codecs that predate "3" compare against "2" and
+    // stay off. Guest codecs below API 37 do not know the pipe, so "3" is
+    // never advertised there.
+    const bool host_video_decoder = feature_flags.IsEnabled(S::HARDWARE_DECODER);
+    const char* hwcodec_value = !host_video_decoder                ? "0"
+                                : apiLevel >= kVirtioReadyApiLevel ? "3"
+                                : is_legacy                        ? "2"
+                                                                   : "0";
+    params.push_back({qemuHwcodecAvcdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecHevcdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecVpxdecProp, hwcodec_value});
+    params.push_back({qemuHwcodecAv1decProp, hwcodec_value});
+    params.push_back({qemuHwcodecAvcencProp, hwcodec_value});
+    params.push_back({qemuHwcodecHevcencProp, hwcodec_value});
+    params.push_back({qemuHwcodecVp8encProp, hwcodec_value});
+    params.push_back({qemuHwcodecVp9encProp, hwcodec_value});
+    params.push_back({qemuHwcodecAv1encProp, hwcodec_value});
 
     if (hasShellConsole) {
         params.push_back({"androidboot.console", absl::StrFormat("%s0", kernelSerialPrefix)});
@@ -594,6 +662,15 @@ absl::StatusOr<FileHash> hashFile(const fs::path& path) {
 
 }  // namespace
 
+bool IsValidAndroidSerialNo(std::string_view serialno) {
+    if (serialno.empty()) {
+        return false;
+    }
+    return std::all_of(serialno.begin(), serialno.end(), [](unsigned char c) {
+        return absl::ascii_isalnum(c) || c == '.' || c == '_' || c == ',' || c == '-';
+    });
+}
+
 std::vector<std::pair<std::string, std::string>> getBootProperties(const EmulatorConfig& emulator,
                                                                    std::string_view vk_icd) {
     const Avd& avd = emulator.avd();
@@ -609,7 +686,8 @@ std::vector<std::pair<std::string, std::string>> getBootProperties(const Emulato
     int bootPropOpenglesVersion = gles_major_version << 16 | gles_minor_version;
     std::string real_console_tty_prefix = "hvc";
     auto verifiedBootParameters = getVerifiedBootparams(emulator);
-    return getUserspaceBootProperties(hw.hw_cpu_arch, avd.Name(), bootPropOpenglesVersion,
+    std::string serialno = ResolveAndroidSerialNo(emulator.opts(), avd);
+    return getUserspaceBootProperties(hw.hw_cpu_arch, std::move(serialno), bootPropOpenglesVersion,
                                       api_level, real_console_tty_prefix, verifiedBootParameters,
                                       vk_icd, avd, emulator.opts(), emulator.user_paths(),
                                       emulator.feature_flags());

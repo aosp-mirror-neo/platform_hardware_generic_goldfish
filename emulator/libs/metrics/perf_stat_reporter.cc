@@ -32,9 +32,8 @@ void FillMemUsage(android_studio::EmulatorMemoryUsage* mem_usage_proto,
     mem_usage_proto->set_total_phys_memory(raw_mem_usage.total_phys_memory);
     mem_usage_proto->set_total_page_file(raw_mem_usage.total_page_file);
 
-    if (hw && hw->hw_ramSize > 0) {
-        mem_usage_proto->set_total_guest_memory(static_cast<uint64_t>(hw->hw_ramSize) * 1024 *
-                                                1024);
+    if (hw && hw->hw_ramSize.Bytes() > 0) {
+        mem_usage_proto->set_total_guest_memory(hw->hw_ramSize.Bytes());
     }
 }
 

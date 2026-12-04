@@ -9,6 +9,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//emulator/libs/file",
+        "//emulator/libs/storage",
         "//emulator/libs/system",
         "@abseil-cpp//absl/container:linked_hash_map",
         "@abseil-cpp//absl/strings",

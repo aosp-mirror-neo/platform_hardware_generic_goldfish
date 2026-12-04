@@ -13,13 +13,10 @@
 // limitations under the License.
 #include "android/control/interceptor/idle_interceptor.h"
 
-#include <functional>
-
 #include "absl/log/log.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 
-#include "android/process/process.h"
+#include "android/process/terminate_self.h"
 #include "goldfish/async/event_loop.h"
 
 namespace android::control::interceptor {
@@ -29,59 +26,63 @@ using grpc::experimental::Interceptor;
 using grpc::experimental::InterceptorBatchMethods;
 using grpc::experimental::ServerRpcInfo;
 
-IdleInterceptor::IdleInterceptor(std::chrono::seconds timeout,
-                                 std::atomic<uint64_t>* termination_unix_time,
-                                 std::atomic<uint64_t>* active_requests)
-        : timeout_(timeout)
-        , termination_unix_time_(termination_unix_time)
-        , active_requests_(active_requests) {}
+IdleInterceptor::IdleInterceptor(IdleInterceptorFactory& factory) : factory_(factory) {}
 
 IdleInterceptor::~IdleInterceptor() {
-    const uint64_t idle_time = absl::ToUnixSeconds(absl::Now() + absl::FromChrono(timeout_));
-    termination_unix_time_->store(idle_time);
-    active_requests_->fetch_sub(1);
+    factory_.OnRpcFinished();
 }
 
 void IdleInterceptor::Intercept(InterceptorBatchMethods* methods) {
     methods->Proceed();
 }
 
-IdleInterceptorFactory::IdleInterceptorFactory(std::chrono::seconds timeout, EventLoop* event_loop)
-        : timeout_(timeout)
-        , termination_unix_time_(static_cast<uint64_t>(
-                  absl::ToUnixSeconds(absl::Now() + absl::FromChrono(timeout)))) {
+IdleInterceptorFactory::IdleInterceptorFactory(std::chrono::seconds timeout, EventLoop* event_loop,
+                                               absl::Clock& clock)
+        : timeout_(absl::FromChrono(timeout))
+        , clock_(clock)
+        , termination_deadline_(clock_.TimeNow() + timeout_) {
     timeout_checker_ = event_loop->ScheduleRepeating(
             [this]() {
                 CheckIdleTimeout();
                 return true;
             },
-            absl::FromChrono(timeout_), absl::FromChrono(timeout_));
+            timeout_, timeout_);
 }
 
 Interceptor* IdleInterceptorFactory::CreateServerInterceptor(ServerRpcInfo* /* info */) {
-    active_requests_++;
-    return new IdleInterceptor(timeout_, &termination_unix_time_, &active_requests_);
+    absl::MutexLock lock(mutex_);
+    ++active_requests_;
+    shutdown_attempt_ = 0;
+    return new IdleInterceptor(*this);
+}
+
+void IdleInterceptorFactory::OnRpcFinished() {
+    absl::MutexLock lock(mutex_);
+    termination_deadline_ = clock_.TimeNow() + timeout_;
+    --active_requests_;
 }
 
 bool IdleInterceptorFactory::CheckIdleTimeout() {
-    auto epoch = absl::ToUnixSeconds(absl::Now());
-    if (active_requests_ > 0U || static_cast<uint64_t>(epoch) < termination_unix_time_.load()) {
+    absl::MutexLock lock(mutex_);
+    if (active_requests_ > 0) {
+        shutdown_attempt_ = 0;
+        return true;
+    }
+    const absl::Time now = clock_.TimeNow();
+    if (now < termination_deadline_) {
+        shutdown_attempt_ = 0;
         return true;
     }
 
-    LOG(WARNING) << "Idled to long, shutting down. " << epoch << " > "
-                 << termination_unix_time_.load();
-    if (shutdown_attempt_ == 0) {
+    LOG(WARNING) << "gRPC idle timeout (" << timeout_ << ") exceeded (" << now
+                 << " >= " << termination_deadline_ << "); shutting down.";
+    if (shutdown_attempt_++ == 0) {
         LOG(WARNING) << "Trying nicely is not yet implemented..";
     } else {
         LOG(INFO) << "Terminating the emulator.";
-        auto me = android::base::Process::Me();
-        if (me) {
-            me->Terminate();
-        }
+        android::base::TerminateCurrentProcessImmediate(android::base::kExitCodeTerminatedByRpc);
     }
 
-    shutdown_attempt_++;
     return true;
 }
 

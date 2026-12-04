@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
@@ -84,6 +85,75 @@ bool PhysicalModel::HasFoldableModel() const {
     return static_cast<bool>(foldable_model_);
 }
 
+bool PhysicalModel::IsFoldableActive() const {
+    if (foldable_model_ == nullptr) {
+        return false;
+    }
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return foldable_active_;
+}
+
+namespace {
+
+bool IsFoldableOpenedDefault(const FoldableModel& fm) {
+    if (static_cast<FoldablePostures>(fm.GetPosture(ParameterValueType::kCurrent)) !=
+        FoldablePostures::kOpened) {
+        return false;
+    }
+    const auto& cfg = fm.GetFoldableConfig();
+    const AnglesToPosture* opened_atp = nullptr;
+    for (const auto& atp : cfg.angles_to_postures) {
+        if (atp.posture == FoldablePostures::kOpened) {
+            opened_atp = &atp;
+            break;
+        }
+    }
+    for (unsigned i = 0; i < cfg.num_hinges; ++i) {
+        const float cur = fm.GetHingeAngle(i, ParameterValueType::kCurrent);
+        const float def = fm.GetHingeAngle(i, ParameterValueType::kDefault);
+        const bool matches_opened_atp =
+                opened_atp != nullptr && cur == opened_atp->angles[i].default_value;
+        if (cur != def && !matches_opened_atp) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool PhysicalModel::IsFoldableDisplayMode(DisplayMode display_mode) const {
+    if (foldable_model_ == nullptr) {
+        return false;
+    }
+    if (!is_resizable_) {
+        return true;
+    }
+    return std::cmp_equal(static_cast<uint32_t>(display_mode), foldable_resizable_config_);
+}
+
+void PhysicalModel::SetDisplayMode(DisplayMode display_mode) {
+    if (foldable_model_ == nullptr || !is_resizable_) {
+        return;
+    }
+    bool reset_posture = false;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        const bool next_active = IsFoldableDisplayMode(display_mode);
+        foldable_active_ = next_active;
+        if (!next_active && !IsFoldableOpenedDefault(*foldable_model_)) {
+            is_physical_state_changing_ = true;
+            ++pending_state_changing_notifications_;
+            foldable_model_->SetPosture(static_cast<float>(FoldablePostures::kOpened),
+                                        PhysicalInterpolation::kStep);
+            reset_posture = true;
+        }
+    }
+    if (reset_posture) {
+        FinishPendingStateChangingNotification();
+    }
+}
+
 const FoldableConfig* PhysicalModel::GetFoldableConfig() const {
     return foldable_model_ ? &foldable_model_->GetFoldableConfig() : nullptr;
 }
@@ -109,6 +179,10 @@ FoldablePostures PhysicalModel::GetFoldablePosture() const {
 PhysicalModel::PhysicalModel(const android::goldfish::HardwareConfig& hw,
                              const ::goldfish::system::VirtualClock& virtual_clock)
         : foldable_model_(HandleFoldableModelError(FoldableModel::Create(hw)))
+        , foldable_resizable_config_(hw.hw_sensor_hinge_resizable_config)
+        , is_resizable_(!hw.hw_resizable_configs.empty())
+        , foldable_active_(foldable_model_ != nullptr &&
+                           (!is_resizable_ || foldable_resizable_config_ == 0))
         , virtual_scene_camera_(this, false, virtual_clock) {}
 
 SensorData PhysicalModel::GetSensorData(const AndroidSensor sensor_id) const {
@@ -223,13 +297,12 @@ void PhysicalModel::SetSensorValueImpl(AndroidSensor sensor_id, const float* val
 #undef GOLDFISH_SENSOR_DEF
 }
 
-void PhysicalModel::SetPhysicalParameterValue(const PhysicalParameter parameter, const float* val,
-                                              const size_t count,
-                                              const PhysicalInterpolation interpolation_mode) {
-#define GOLDFISH_PHYSICAL_PARAMETER_DEF(X, Y, Z, W)                  \
-    case PhysicalParameter::X:                                       \
-        SetTarget##Z(Get##W##Value(val, count), interpolation_mode); \
-        return;
+absl::Status PhysicalModel::SetPhysicalParameterValue(
+        const PhysicalParameter parameter, const float* val, const size_t count,
+        const PhysicalInterpolation interpolation_mode) {
+#define GOLDFISH_PHYSICAL_PARAMETER_DEF(X, Y, Z, W)                                 \
+    case PhysicalParameter::X:                                                      \
+        return SetTargetInternal##Z(Get##W##Value(val, count), interpolation_mode);
 
     switch (parameter) {
         GOLDFISH_PHYSICAL_PARAMETERS_LIST
@@ -249,7 +322,14 @@ void PhysicalModel::SetCurrentTime(int64_t time_ns) {
         model_time_ns_ = time_ns;
         const bool is_inertial_model_stable =
                 inertial_model_.SetCurrentTime(time_ns) == InertialState::kStable;
-        state_stabilized = (is_inertial_model_stable && is_physical_state_changing_);
+        if (is_inertial_model_stable && is_physical_state_changing_) {
+            if (pending_state_changing_notifications_ > 0) {
+                deferred_stabilization_ = true;
+            } else {
+                deferred_stabilization_ = false;
+                state_stabilized = true;
+            }
+        }
     }
 
     if (state_stabilized) {
@@ -266,214 +346,283 @@ void PhysicalModel::SetGravity(float x, float y, float z) {
     TargetStateChanged();
 }
 
-void PhysicalModel::SetTargetInternalPosition(vec3 position, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalPosition(vec3 position, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         inertial_model_.SetTargetPosition(position, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalVelocity(vec3 velocity, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalVelocity(vec3 velocity, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         inertial_model_.SetTargetVelocity(velocity, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalAmbientMotion(float bounds, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalAmbientMotion(float bounds,
+                                                           PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         inertial_model_.SetTarGetAmbientMotion(bounds, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalRotation(vec3 rotation, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalRotation(vec3 rotation, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         inertial_model_.SetTargetRotation(FromEulerAnglesXyz(glm::radians(rotation)), mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalMagneticField(vec3 field, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalMagneticField(vec3 field, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetMagneticField(field.x, field.y, field.z, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalTemperature(float celsius, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalTemperature(float celsius,
+                                                         PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetTemperature(celsius, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalProximity(float centimeters, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalProximity(float centimeters,
+                                                       PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetProximity(centimeters, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalLight(float lux, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalLight(float lux, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetLight(lux, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalPressure(float h_pa, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalPressure(float h_pa, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetPressure(h_pa, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalHumidity(float percentage, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalHumidity(float percentage,
+                                                      PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetHumidity(percentage, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalHingeAngle0(float degrees, PhysicalInterpolation mode) {
-    if (!HasFoldableModel()) {
-        LOG(WARNING) << "Device is not foldable, ignoring hinge-angle0 change to: " << degrees;
-        return;
-    }
-
-    PhysicalStateChanging();
+absl::Status PhysicalModel::SetTargetInternalHingeAngle0(float degrees,
+                                                         PhysicalInterpolation mode) {
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (foldable_model_ == nullptr) {
+            LOG(WARNING) << "Device is not foldable, ignoring hinge-angle0 change to: " << degrees;
+            return absl::FailedPreconditionError("Device is not foldable");
+        }
+        if (!foldable_active_) {
+            LOG(WARNING) << "Folding is inactive in the current display mode, ignoring "
+                            "hinge-angle0 change to: "
+                         << degrees;
+            return absl::FailedPreconditionError(
+                    "Folding is inactive in the current display mode. Switch to the foldable "
+                    "display mode first.");
+        }
+        is_physical_state_changing_ = true;
+        ++pending_state_changing_notifications_;
         foldable_model_->SetHingeAngle(0, degrees, mode);
     }
-    TargetStateChanged();
+    FinishPendingStateChangingNotification();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalHingeAngle1(float degrees, PhysicalInterpolation mode) {
-    if (!HasFoldableModel()) {
-        LOG(WARNING) << "Device is not foldable, ignoring hinge-angle1 change to: " << degrees;
-        return;
-    }
-
-    PhysicalStateChanging();
+absl::Status PhysicalModel::SetTargetInternalHingeAngle1(float degrees,
+                                                         PhysicalInterpolation mode) {
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (foldable_model_ == nullptr) {
+            LOG(WARNING) << "Device is not foldable, ignoring hinge-angle1 change to: " << degrees;
+            return absl::FailedPreconditionError("Device is not foldable");
+        }
+        if (!foldable_active_) {
+            LOG(WARNING) << "Folding is inactive in the current display mode, ignoring "
+                            "hinge-angle1 change to: "
+                         << degrees;
+            return absl::FailedPreconditionError(
+                    "Folding is inactive in the current display mode. Switch to the foldable "
+                    "display mode first.");
+        }
+        is_physical_state_changing_ = true;
+        ++pending_state_changing_notifications_;
         foldable_model_->SetHingeAngle(1, degrees, mode);
     }
-    TargetStateChanged();
+    FinishPendingStateChangingNotification();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalHingeAngle2(float degrees, PhysicalInterpolation mode) {
-    if (!HasFoldableModel()) {
-        LOG(WARNING) << "Device is not foldable, ignoring hinge-angle2 change to: " << degrees;
-        return;
-    }
-
-    PhysicalStateChanging();
+absl::Status PhysicalModel::SetTargetInternalHingeAngle2(float degrees,
+                                                         PhysicalInterpolation mode) {
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (foldable_model_ == nullptr) {
+            LOG(WARNING) << "Device is not foldable, ignoring hinge-angle2 change to: " << degrees;
+            return absl::FailedPreconditionError("Device is not foldable");
+        }
+        if (!foldable_active_) {
+            LOG(WARNING) << "Folding is inactive in the current display mode, ignoring "
+                            "hinge-angle2 change to: "
+                         << degrees;
+            return absl::FailedPreconditionError(
+                    "Folding is inactive in the current display mode. Switch to the foldable "
+                    "display mode first.");
+        }
+        is_physical_state_changing_ = true;
+        ++pending_state_changing_notifications_;
         foldable_model_->SetHingeAngle(2, degrees, mode);
     }
-    TargetStateChanged();
+    FinishPendingStateChangingNotification();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalPosture(float posture, PhysicalInterpolation mode) {
-    if (!HasFoldableModel()) {
-        LOG(WARNING) << "Device is not foldable, ignoring posture change to: " << posture;
-        return;
-    }
-
-    PhysicalStateChanging();
+absl::Status PhysicalModel::SetTargetInternalPosture(float posture, PhysicalInterpolation mode) {
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (foldable_model_ == nullptr) {
+            LOG(WARNING) << "Device is not foldable, ignoring posture change to: " << posture;
+            return absl::FailedPreconditionError("Device is not foldable");
+        }
+        if (!foldable_active_) {
+            LOG(WARNING) << "Folding is inactive in the current display mode, ignoring posture "
+                            "change to: "
+                         << posture;
+            return absl::FailedPreconditionError(
+                    "Folding is inactive in the current display mode. Switch to the foldable "
+                    "display mode first.");
+        }
+        is_physical_state_changing_ = true;
+        ++pending_state_changing_notifications_;
         foldable_model_->SetPosture(posture, mode);
     }
-    TargetStateChanged();
+    FinishPendingStateChangingNotification();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalRollableImpl(unsigned index, float percentage,
-                                                  PhysicalInterpolation mode) {
-    if (!HasFoldableModel()) {
-        LOG(WARNING) << "Device is not foldable, ignoring rollable" << index
-                     << " change to: " << percentage;
-        return;
-    }
-
-    PhysicalStateChanging();
+absl::Status PhysicalModel::SetTargetInternalRollableImpl(unsigned index, float percentage,
+                                                          PhysicalInterpolation mode) {
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (foldable_model_ == nullptr) {
+            LOG(WARNING) << "Device is not foldable, ignoring rollable" << index
+                         << " change to: " << percentage;
+            return absl::FailedPreconditionError("Device is not foldable");
+        }
+        if (!foldable_active_) {
+            LOG(WARNING) << "Folding is inactive in the current display mode, ignoring rollable"
+                         << index << " change to: " << percentage;
+            return absl::FailedPreconditionError(
+                    "Folding is inactive in the current display mode. Switch to the foldable "
+                    "display mode first.");
+        }
+        is_physical_state_changing_ = true;
+        ++pending_state_changing_notifications_;
         foldable_model_->SetRollable(index, percentage, mode);
     }
-    TargetStateChanged();
+    FinishPendingStateChangingNotification();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalRollable0(float percentage, PhysicalInterpolation mode) {
-    SetTargetInternalRollableImpl(0, percentage, mode);
+absl::Status PhysicalModel::SetTargetInternalRollable0(float percentage,
+                                                       PhysicalInterpolation mode) {
+    return SetTargetInternalRollableImpl(0, percentage, mode);
 }
 
-void PhysicalModel::SetTargetInternalRollable1(float percentage, PhysicalInterpolation mode) {
-    SetTargetInternalRollableImpl(1, percentage, mode);
+absl::Status PhysicalModel::SetTargetInternalRollable1(float percentage,
+                                                       PhysicalInterpolation mode) {
+    return SetTargetInternalRollableImpl(1, percentage, mode);
 }
 
-void PhysicalModel::SetTargetInternalRollable2(float percentage, PhysicalInterpolation mode) {
-    SetTargetInternalRollableImpl(2, percentage, mode);
+absl::Status PhysicalModel::SetTargetInternalRollable2(float percentage,
+                                                       PhysicalInterpolation mode) {
+    return SetTargetInternalRollableImpl(2, percentage, mode);
 }
 
-void PhysicalModel::SetTargetInternalHeartRate(float bpm, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalHeartRate(float bpm, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         body_model_.SetHeartRate(bpm, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalRgbcLight(vec4 light, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalRgbcLight(vec4 light, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         ambient_environment_.SetRgbcLight(light, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalWristTilt(float value, PhysicalInterpolation mode) {
+absl::Status PhysicalModel::SetTargetInternalWristTilt(float value, PhysicalInterpolation mode) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         inertial_model_.SetWristTilt(value, mode);
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
-void PhysicalModel::SetTargetInternalAccelerometerUncalibrated(vec3, PhysicalInterpolation) {
+absl::Status PhysicalModel::SetTargetInternalAccelerometerUncalibrated(vec3,
+                                                                       PhysicalInterpolation) {
     PhysicalStateChanging();
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         // Not supported to set the uncalibrated accelerometer value.
     }
     TargetStateChanged();
+    return absl::OkStatus();
 }
 
 vec3 PhysicalModel::GetParameterAccelerometerUncalibrated(ParameterValueType) const {
@@ -818,7 +967,7 @@ float PhysicalModel::GetPhysicalWristTilt() const {
 #define SET_TARGET_INTERNAL_FUNCTION_NAME(x) SetTargetInternal##x
 #define GOLDFISH_PHYSICAL_PARAMETER_DEF(x, y, z, w)                                        \
     void PhysicalModel::SET_TARGET_FUNCTION_NAME(z)(w value, PhysicalInterpolation mode) { \
-        SET_TARGET_INTERNAL_FUNCTION_NAME(z)(value, mode);                                 \
+        SET_TARGET_INTERNAL_FUNCTION_NAME(z)(value, mode).IgnoreError();                   \
     }
 
 GOLDFISH_PHYSICAL_PARAMETERS_LIST
@@ -858,6 +1007,30 @@ void PhysicalModel::TargetStateChanged() {
     }
 
     NotifyTargetState(PhysicalModelChangeEvent::Type::kTargetStateChanged);
+}
+
+void PhysicalModel::FinishPendingStateChangingNotification() {
+    NotifyTargetState(PhysicalModelChangeEvent::Type::kPhysicalStateChanging);
+    TargetStateChanged();
+    bool should_stabilize = false;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        --pending_state_changing_notifications_;
+        if (pending_state_changing_notifications_ == 0 && deferred_stabilization_ &&
+            is_physical_state_changing_) {
+            deferred_stabilization_ = false;
+            if (inertial_model_.SetCurrentTime(model_time_ns_) == InertialState::kStable) {
+                for (size_t& i : measurement_id_) {
+                    i++;
+                }
+                is_physical_state_changing_ = false;
+                should_stabilize = true;
+            }
+        }
+    }
+    if (should_stabilize) {
+        NotifyTargetState(PhysicalModelChangeEvent::Type::kPhysicalStateStabilized);
+    }
 }
 
 void PhysicalModel::NotifyTargetState(PhysicalModelChangeEvent::Type type) {

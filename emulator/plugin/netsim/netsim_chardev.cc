@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/ascii.h"
 #include "absl/synchronization/mutex.h"
 
 extern "C" {
@@ -60,6 +62,7 @@ class Protocol {
     virtual ChipConfig chip_info() = 0;
     virtual void reset() = 0;
     virtual void reset_guest(Chardev* c) = 0;
+    virtual void reset_netsim(PacketTransport* /*transport*/) {}
 
     virtual void netsim_to_guest_packet(Chardev* c, std::unique_ptr<Packet> packet) {
         qemu_chr_be_write(c, packet->data(), packet->size());
@@ -252,7 +255,13 @@ class CellularProtocol : public Protocol {
   public:
     explicit CellularProtocol(std::vector<Packet>* output_queue) : packet_queue_(*output_queue) {}
 
-    void reset() override { buffer_.clear(); }
+    void reset() override {
+        buffer_.clear();
+        // Keep pending_reset_ack_ armed: state->transport stays open across
+        // fe_open(0)/fe_open(1), so an in-flight +CMEE: (0-2) reset reply will
+        // still arrive and must not reach Goldfish RIL.
+    }
+
     void reset_guest(Chardev* c) override {
         // Report radio off to the guest so it issues AT+CFUN=1.
         // Snapshots see modem restart and get a time update.
@@ -261,10 +270,33 @@ class CellularProtocol : public Protocol {
                           reset_sequence.size());
     }
 
+    void reset_netsim(PacketTransport* transport) override {
+        if (!transport) {
+            return;
+        }
+        // Power off netsimd's radio (AT+CFUN=0) and enable unsolicited CS/GPRS/EPS
+        // registration URCs (+CREG=2;+CGREG=2;+CEREG=2) and numeric CME errors (+CMEE=1),
+        // which the guest RIL only sends during cold-boot initSequence
+        // (device/generic/goldfish/hals/radio/main.cpp). Prepend +CREG=0;+CGREG=0;+CEREG=0
+        // to suppress power-off registration URCs and append ;+CMEE=? so modem-rs returns
+        // one coalesced "+CMEE: (0-2)\r\nOK\r\n" reply, distinguishable from any stale
+        // in-flight guest AT OK/ERROR response.
+        static constexpr std::string_view kNetsimResetCmd =
+                "AT+CREG=0;+CGREG=0;+CEREG=0;+CFUN=0;+CREG=2;+CGREG=2;+CEREG=2;+CMEE=1;+CMEE=?\r\n";
+        transport->send(Packet(kNetsimResetCmd.begin(), kNetsimResetCmd.end()));
+        pending_reset_ack_ = true;
+    }
+
     void netsim_to_guest_packet(Chardev* c, std::unique_ptr<Packet> packet) override {
+        std::string_view payload(reinterpret_cast<const char*>(packet->data()), packet->size());
+        if (pending_reset_ack_) {
+            if (absl::StripAsciiWhitespace(payload).starts_with("+CMEE: (0-2)")) {
+                pending_reset_ack_ = false;
+                return;
+            }
+        }
         // From netsim -> guest
-        VLOG(2) << "NETSIM CELL: send (netsim -> guest): "
-                << std::string(packet->begin(), packet->end());
+        VLOG(2) << "NETSIM CELL: send (netsim -> guest): " << payload;
         qemu_chr_be_write(c, packet->data(), packet->size());
     }
 
@@ -297,17 +329,24 @@ class CellularProtocol : public Protocol {
 
     ChipConfig chip_info() override {
         ChipConfig chip{.kind = ChipKind::kCellular};
+        CellularProperties cellular_props;
 
         auto& props = goldfish::avd::GetAvd().Props();
         if (!props.icc_profile.empty()) {
             if (auto content = android::base::file::read_whole_file(props.icc_profile, false);
                 content.ok()) {
-                chip.sim_profile = *std::move(content);
+                cellular_props.sim_profile = *std::move(content);
                 VLOG(1) << "NETSIM CELL: Loaded custom SIM profile from " << props.icc_profile;
             } else {
                 LOG(ERROR) << "NETSIM CELL: Failed to read custom SIM profile at "
                            << props.icc_profile << ": " << content.status();
             }
+        }
+        if (!props.phone_number.empty()) {
+            cellular_props.phone_number = props.phone_number;
+        }
+        if (cellular_props.sim_profile || cellular_props.phone_number) {
+            chip.cellular_properties = std::move(cellular_props);
         }
         return chip;
     }
@@ -315,6 +354,7 @@ class CellularProtocol : public Protocol {
   private:
     std::vector<uint8_t> buffer_;
     std::vector<Packet>& packet_queue_;
+    bool pending_reset_ack_ = false;
 };
 
 void netsim_chardev_bh(void* obj);
@@ -465,6 +505,7 @@ void netsim_chardev_set_fe_open(Chardev* chr, int fe_open) {
 
     if (std::exchange(state->pending_snapshot_reset, false)) {
         state->protocol->reset_guest(chr);
+        state->protocol->reset_netsim(state->transport.get());
     }
 }
 

@@ -19,6 +19,7 @@
 // enough of RenderChannelImpl's event semantics and of the Renderer snapshot
 // hooks for the tables and the facade to be exercised without a GPU.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,9 +32,6 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/synchronization/notification.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 
 #include "gfxstream/host/features.h"
 #include "render-utils/RenderChannel.h"
@@ -235,6 +233,7 @@ class MockRenderChannel final : public gfxstream::RenderChannel {
 struct MockAsgConsumer {
     gfxstream::AsgConsumerCreateInfo info;
     uint32_t saved_marker = 0xA5600001;
+    int save_calls = 0;
     bool pre_saved = false;
     bool post_saved = false;
     bool post_load_registered = false;
@@ -268,21 +267,25 @@ class MockRenderer final : public gfxstream::Renderer {
         return raw;
     }
 
-    void addressSpaceGraphicsConsumerDestroy(void* ptr) override {
+    void addressSpaceGraphicsConsumerDestroy(void* ptr) ABSL_LOCKS_EXCLUDED(destroy_mu) override {
         auto* target = static_cast<MockAsgConsumer*>(ptr);
         // Record every destroy (including of an already-destroyed pointer, which
-        // the real backend would turn into a double delete) and hold the slot
-        // open for a while so that a concurrent second destroyer has a wide
-        // window to observe the still-live pointer.
+        // the real backend would turn into a double delete) before running the
+        // test callback so a concurrent destroyer can observe the still-live slot.
+        std::function<void()> on_destroy;
         {
             absl::MutexLock lock(&destroy_mu);
             ++destroy_counts[ptr];
-            if (on_destroy_started != nullptr && !on_destroy_started->HasBeenNotified()) {
-                on_destroy_started->Notify();
+            if (stopped.load(std::memory_order_acquire)) {
+                asg_destroyed_after_stop = true;
             }
+            on_destroy = on_asg_consumer_destroy_;
         }
-        absl::SleepFor(destroy_delay);
+        on_destroy();
         absl::MutexLock lock(&destroy_mu);
+        if (stopped.load(std::memory_order_acquire)) {
+            asg_destroyed_after_stop = true;
+        }
         for (auto it = asg_consumers.begin(); it != asg_consumers.end(); ++it) {
             if (it->get() == target) {
                 // Keep the object alive so that its address is never reused by
@@ -294,10 +297,32 @@ class MockRenderer final : public gfxstream::Renderer {
         }
     }
 
+    void SetOnAsgConsumerDestroy(std::function<void()> hook) ABSL_LOCKS_EXCLUDED(destroy_mu) {
+        absl::MutexLock lock(&destroy_mu);
+        on_asg_consumer_destroy_ = std::move(hook);
+    }
+
     int DestroyCount(void* ptr) ABSL_LOCKS_EXCLUDED(destroy_mu) {
         absl::MutexLock lock(&destroy_mu);
         auto it = destroy_counts.find(ptr);
         return it == destroy_counts.end() ? 0 : it->second;
+    }
+
+    bool WasAnyAsgDestroyedAfterStop() ABSL_LOCKS_EXCLUDED(destroy_mu) {
+        absl::MutexLock lock(&destroy_mu);
+        return asg_destroyed_after_stop;
+    }
+
+    bool WasAnyAsgUsedAfterDestroy() ABSL_LOCKS_EXCLUDED(destroy_mu) {
+        absl::MutexLock lock(&destroy_mu);
+        return asg_used_after_destroy;
+    }
+
+    void CheckAsgNotDestroyed(void* ptr) ABSL_LOCKS_EXCLUDED(destroy_mu) {
+        absl::MutexLock lock(&destroy_mu);
+        if (destroy_counts.contains(ptr)) {
+            asg_used_after_destroy = true;
+        }
     }
 
     void addressSpaceGraphicsConsumerPreSave(void* ptr) override {
@@ -305,19 +330,52 @@ class MockRenderer final : public gfxstream::Renderer {
     }
 
     void addressSpaceGraphicsConsumerSave(void* ptr, gfxstream::Stream* stream) override {
-        stream->putBe32(static_cast<MockAsgConsumer*>(ptr)->saved_marker);
+        auto* consumer = static_cast<MockAsgConsumer*>(ptr);
+        ++consumer->save_calls;
+        stream->putBe32(consumer->saved_marker);
     }
 
-    void addressSpaceGraphicsConsumerPostSave(void* ptr) override {
-        static_cast<MockAsgConsumer*>(ptr)->post_saved = true;
+    void addressSpaceGraphicsConsumerPostSave(void* ptr)
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_, destroy_mu) override {
+        auto* consumer = static_cast<MockAsgConsumer*>(ptr);
+        CheckAsgNotDestroyed(ptr);
+        std::function<void()> on_post_save;
+        {
+            absl::MutexLock lock(&resume_hook_mu_);
+            on_post_save = on_asg_consumer_post_save_;
+        }
+        on_post_save();
+        CheckAsgNotDestroyed(ptr);
+        consumer->post_saved = true;
+    }
+
+    void SetOnAsgConsumerPostSave(std::function<void()> hook) ABSL_LOCKS_EXCLUDED(resume_hook_mu_) {
+        absl::MutexLock lock(&resume_hook_mu_);
+        on_asg_consumer_post_save_ = std::move(hook);
     }
 
     void addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(void* ptr) override {
         static_cast<MockAsgConsumer*>(ptr)->post_load_registered = true;
     }
 
-    void addressSpaceGraphicsConsumerReloadRingConfig(void* ptr) override {
-        static_cast<MockAsgConsumer*>(ptr)->ring_config_reloaded = true;
+    void addressSpaceGraphicsConsumerReloadRingConfig(void* ptr)
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_, destroy_mu) override {
+        auto* consumer = static_cast<MockAsgConsumer*>(ptr);
+        CheckAsgNotDestroyed(ptr);
+        std::function<void()> on_reload_ring;
+        {
+            absl::MutexLock lock(&resume_hook_mu_);
+            on_reload_ring = on_asg_consumer_reload_ring_;
+        }
+        on_reload_ring();
+        CheckAsgNotDestroyed(ptr);
+        consumer->ring_config_reloaded = true;
+    }
+
+    void SetOnAsgConsumerReloadRingConfig(std::function<void()> hook)
+            ABSL_LOCKS_EXCLUDED(resume_hook_mu_) {
+        absl::MutexLock lock(&resume_hook_mu_);
+        on_asg_consumer_reload_ring_ = std::move(hook);
     }
 
     HardwareStrings getHardwareStrings() override { return {"Google", "Mock", "1.0"}; }
@@ -378,13 +436,32 @@ class MockRenderer final : public gfxstream::Renderer {
     void setMultiDisplayColorBuffer(uint32_t, uint32_t) override {}
 
     void onGuestGraphicsProcessCreate(uint64_t puid) override { created_puids.push_back(puid); }
-    void cleanupProcGLObjects(uint64_t puid) override { cleaned_puids.push_back(puid); }
+    void cleanupProcGLObjects(uint64_t puid) ABSL_LOCKS_EXCLUDED(proc_cleanup_mu) override {
+        std::function<void()> on_proc_cleanup;
+        {
+            absl::MutexLock lock(&proc_cleanup_mu);
+            on_proc_cleanup = on_proc_cleanup_;
+        }
+        on_proc_cleanup();
+        absl::MutexLock lock(&proc_cleanup_mu);
+        cleaned_puids.push_back(puid);
+    }
+    void SetOnCleanupProcGLObjects(std::function<void()> hook)
+            ABSL_LOCKS_EXCLUDED(proc_cleanup_mu) {
+        absl::MutexLock lock(&proc_cleanup_mu);
+        on_proc_cleanup_ = std::move(hook);
+    }
     bool waitForProcessCleanup() override { return true; }
+
+    // The ops table is a C struct of context-free function pointers, so the
+    // recorders are static: the most recent MockRenderer whose ops were fetched
+    // receives the calls.
     struct AndroidVirtioGpuOps* getVirtioGpuOps() override {
         if (!virtio_gpu_ops_enabled) {
             return nullptr;
         }
         active_color_buffer_owner.store(this, std::memory_order_release);
+        current_yuv_recorder_.store(this, std::memory_order_release);
         return &virtio_gpu_ops;
     }
 
@@ -394,7 +471,39 @@ class MockRenderer final : public gfxstream::Renderer {
         color_buffers[handle] = std::move(rgba_pixels);
     }
 
-    void stop(bool /*wait*/) override { stopped = true; }
+    void EnableVirtioGpuOps() {
+        virtio_gpu_ops_enabled = true;
+        virtio_gpu_ops.read_color_buffer2 = &MockRenderer::ReadColorBuffer2Hook;
+        virtio_gpu_ops.update_color_buffer_from_framework_format =
+                &MockRenderer::RecordUpdateColorBufferFromFrameworkFormat;
+    }
+
+    struct YuvUpdate {
+        uint32_t handle = 0;
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+        uint32_t fwk_format = 0;
+        uint32_t format = 0;
+        uint32_t type = 0;
+        std::vector<uint8_t> pixels;  // I420: width * height + 2 * (width / 2) * (height / 2)
+        uint64_t meta_type = 0;
+        uint64_t meta_primaries = 0;
+        uint64_t meta_range = 0;
+        uint64_t meta_transfer = 0;
+    };
+    // Copy of every recorded update_color_buffer_from_framework_format call.
+    std::vector<YuvUpdate> YuvUpdates() const {
+        absl::MutexLock lock(&yuv_mu_);
+        return yuv_updates_;
+    }
+    void ClearYuvUpdates() {
+        absl::MutexLock lock(&yuv_mu_);
+        yuv_updates_.clear();
+    }
+
+    void stop(bool /*wait*/) override { stopped.store(true, std::memory_order_release); }
     void finish() override {}
     bool pauseAllPreSave() override {
         paused_all = true;
@@ -435,7 +544,7 @@ class MockRenderer final : public gfxstream::Renderer {
                       int, gfxstream::Rect) override {
         return 0;
     }
-    void preLoad() override { pre_loaded = true; }
+    void preLoad() override { pre_loaded.store(true, std::memory_order_release); }
     void postLoad() override { post_loaded = true; }
     void setVsyncHz(int) override {}
     void setDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y) override {
@@ -516,22 +625,68 @@ class MockRenderer final : public gfxstream::Renderer {
     std::map<uint32_t, std::pair<OnPostCallback, void*>> post_callbacks;
     std::map<int, DisplayConfig> display_configs;
     int active_display_config = -1;
-    bool stopped = false;
+    uint32_t loaded_texture_magic = 0;
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> pre_loaded{false};
     bool paused_all = false;
     bool resumed_all = false;
-    bool pre_loaded = false;
     bool post_loaded = false;
-    uint32_t loaded_texture_magic = 0;
     gfxstream::ITextureLoaderWPtr captured_texture_loader_wptr;
     std::vector<uint64_t> created_puids;
-    std::vector<uint64_t> cleaned_puids;
+    absl::Mutex proc_cleanup_mu;
+    std::vector<uint64_t> cleaned_puids ABSL_GUARDED_BY(proc_cleanup_mu);
     std::vector<std::unique_ptr<MockAsgConsumer>> asg_consumers;
     std::vector<std::shared_ptr<MockRenderChannel>> channels;
     absl::Mutex destroy_mu;
     std::map<void*, int> destroy_counts ABSL_GUARDED_BY(destroy_mu);
     std::vector<std::unique_ptr<MockAsgConsumer>> destroyed_consumers ABSL_GUARDED_BY(destroy_mu);
-    absl::Notification* on_destroy_started ABSL_GUARDED_BY(destroy_mu) = nullptr;
-    absl::Duration destroy_delay = absl::ZeroDuration();
+    bool asg_destroyed_after_stop ABSL_GUARDED_BY(destroy_mu) = false;
+    bool asg_used_after_destroy ABSL_GUARDED_BY(destroy_mu) = false;
+
+  private:
+    static void RecordUpdateColorBufferFromFrameworkFormat(uint32_t handle, int x, int y, int width,
+                                                           int height, uint32_t fwk_format,
+                                                           uint32_t format, uint32_t type,
+                                                           void* pixels, void* metadata) {
+        MockRenderer* self = current_yuv_recorder_.load(std::memory_order_acquire);
+        if (self == nullptr) {
+            return;
+        }
+        YuvUpdate u;
+        u.handle = handle;
+        u.x = x;
+        u.y = y;
+        u.width = width;
+        u.height = height;
+        u.fwk_format = fwk_format;
+        u.format = format;
+        u.type = type;
+        if (pixels != nullptr && width > 0 && height > 0) {
+            const auto* p = static_cast<const uint8_t*>(pixels);
+            // Chroma planes are width / 2 x height / 2, floored.
+            u.pixels.assign(p, p + static_cast<size_t>(width) * height +
+                                       2 * static_cast<size_t>(width / 2) * (height / 2));
+        }
+        if (metadata != nullptr) {
+            uint64_t fields[4];
+            std::memcpy(fields, metadata, sizeof(fields));
+            u.meta_type = fields[0];
+            u.meta_primaries = fields[1];
+            u.meta_range = fields[2];
+            u.meta_transfer = fields[3];
+        }
+        absl::MutexLock lock(&self->yuv_mu_);
+        self->yuv_updates_.push_back(std::move(u));
+    }
+
+    static inline std::atomic<MockRenderer*> current_yuv_recorder_{nullptr};
+    mutable absl::Mutex yuv_mu_;
+    std::vector<YuvUpdate> yuv_updates_ ABSL_GUARDED_BY(yuv_mu_);
+    std::function<void()> on_proc_cleanup_ ABSL_GUARDED_BY(proc_cleanup_mu) = [] {};
+    std::function<void()> on_asg_consumer_destroy_ ABSL_GUARDED_BY(destroy_mu) = [] {};
+    absl::Mutex resume_hook_mu_;
+    std::function<void()> on_asg_consumer_post_save_ ABSL_GUARDED_BY(resume_hook_mu_) = [] {};
+    std::function<void()> on_asg_consumer_reload_ring_ ABSL_GUARDED_BY(resume_hook_mu_) = [] {};
 };
 
 class MockRenderLib final : public gfxstream::RenderLib {

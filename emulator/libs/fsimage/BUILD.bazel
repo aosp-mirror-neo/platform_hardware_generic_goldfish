@@ -20,6 +20,22 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "ext4_test",
+    size = "small",
+    srcs = [
+        "ext4_test.cc",
+    ],
+    deps = [
+        ":ext4",
+        "//emulator/libs/file",
+        "//emulator/libs/storage",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status:status_matchers",
+    ],
+)
+
 cc_library(
     name = "qcow2",
     srcs = [
@@ -142,6 +158,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":ext4",
+        ":ext4_test",
         ":qcow2",
         ":exfat",
         ":shallow_copy",

@@ -172,6 +172,26 @@ cc_library(
 )
 
 cc_library(
+    name = "undef_crashpad_logging_macros",
+    hdrs = ["undef_crashpad_logging_macros.h"],
+    visibility = ["//emulator/crashreport:__subpackages__"],
+)
+
+cc_library(
+    name = "crash_annotations",
+    srcs = ["crash_annotations.cc"],
+    hdrs = ["include/android/crashreport/crash_annotations.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crash_reporter",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "crash_uploader",
     srcs = ["crash_uploader.cc"],
     hdrs = ["include/android/crashreport/crash_uploader.h"],
@@ -184,6 +204,7 @@ cc_library(
         "//conditions:default": [],
     }) + [
         ":minidump_scrubber",
+        ":undef_crashpad_logging_macros",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings",
@@ -247,8 +268,11 @@ cc_library(
         "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
         "//conditions:default": [],
     }) + [
+        ":crash_reporter",
         ":crash_uploader",
+        ":undef_crashpad_logging_macros",
         "//emulator/libs/file",
+        "//emulator/libs/file:private_dir",
         "//emulator/libs/process",
         "//emulator/libs/system",
         "//emulator/tools:aemu_version",
@@ -259,6 +283,7 @@ cc_library(
         "@crashpad//handler",
         "@crashpad//snapshot",
         "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
     ],
 )
 
@@ -378,6 +403,19 @@ cc_test(
 )
 
 cc_test(
+    name = "crash_annotations_test",
+    size = "small",
+    srcs = ["crash_annotations_test.cc"],
+    deps = [
+        ":crash_annotations",
+        ":crash_reporter",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/container:flat_hash_map",
+    ],
+)
+
+cc_test(
     name = "crash_detectors_test",
     size = "small",
     srcs = ["crash_detectors_test.cc"],
@@ -436,18 +474,56 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "minidump_test_helpers",
+    testonly = True,
+    srcs = ["minidump_test_helpers.cc"],
+    hdrs = ["minidump_test_helpers.h"],
+    visibility = ["//emulator/crashreport:__subpackages__"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":undef_crashpad_logging_macros",
+        "//emulator/libs/test:googletest_main",
+        "@crashpad//client",
+        "@crashpad//minidump",
+        "@crashpad//snapshot",
+        "@crashpad//snapshot:test_support",
+        "@crashpad//util",
+    ],
+)
+
 cc_test(
     name = "crash_system_test",
     size = "small",
     srcs = ["crash_system_test.cc"],
-    deps = [
+    data = ["@crashpad//handler:crashpad_handler"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":crash_reporter",
         ":crash_system",
+        ":crash_uploader",
+        ":minidump_test_helpers",
+        ":undef_crashpad_logging_macros",
         "//emulator/libs/file",
+        "//emulator/libs/file:private_dir",
         "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system:bazel_info",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/time",
+        "@crashpad//client",
+        "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
     ],
 )
 
@@ -463,13 +539,13 @@ cc_test(
     }) + [
         ":crash_uploader",
         ":minidump_scrubber",
+        ":minidump_test_helpers",
+        ":undef_crashpad_logging_macros",
+        "//emulator/libs/file",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/strings",
         "@crashpad//client",
-        "@crashpad//minidump",
-        "@crashpad//snapshot",
-        "@crashpad//snapshot:test_support",
         "@crashpad//third_party/mini_chromium:base",
         "@crashpad//util",
     ],
@@ -596,6 +672,8 @@ clang_tidy_test(
         ":breadcrumb",
         ":breadcrumb_proto",
         ":crash-me",
+        ":crash_annotations",
+        ":crash_annotations_test",
         ":crash_reporter",
         ":crash_reporter_test",
         ":crash_reporter_testing",
@@ -610,9 +688,11 @@ clang_tidy_test(
         ":looper_registrations",
         ":minidump_scrubber",
         ":minidump_scrubber_test",
+        ":minidump_test_helpers",
         ":simple_string_annotation",
         ":thread",
         ":timeout_monitor",
+        ":undef_crashpad_logging_macros",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

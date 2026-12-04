@@ -33,7 +33,7 @@
 #include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/grpc_event_stream_support.h"
-#include "android/process/process.h"
+#include "android/process/terminate_self.h"
 #include "goldfish/snapshot/snapshot_store.h"
 
 namespace goldfish::grpc::v2 {
@@ -306,9 +306,9 @@ void HypervisorServiceImpl::BuildVmState(EmuRunState run_state,
         (snap_progress.operation == VmOperations::SnapshotOperationType::Save ||
          snap_progress.operation == VmOperations::SnapshotOperationType::Load)) {
         const bool is_save = snap_progress.operation == VmOperations::SnapshotOperationType::Save;
-        state->set_state(is_save ? (is_shutting_down ? VmState::SHUTTING_DOWN
-                                                     : VmState::SAVING_SNAPSHOT)
-                                 : VmState::RESTORING_SNAPSHOT);
+        state->set_state(
+                is_save ? (is_shutting_down ? VmState::SHUTTING_DOWN : VmState::SAVING_SNAPSHOT)
+                        : VmState::RESTORING_SNAPSHOT);
         *state->mutable_snapshot_progress() = MakeOperationMetadataFromProgress(
                 snap_progress.snapshot_id, snap_progress, /*done=*/false);
     } else {
@@ -424,15 +424,14 @@ Status HypervisorServiceImpl::StopVm(ServerContext* /*context*/, const StopVmReq
         LOG(ERROR) << "Received request to terminate the emulator process immediately"
                    << (reason.empty() ? "" : absl::StrCat(" (reason: ", reason, ")"))
                    << ". No cleanup will be performed.";
-        ::android::base::Process::Me()->Terminate();
-        return Status::OK;
+        ::android::base::TerminateCurrentProcessImmediate(
+                ::android::base::kExitCodeTerminatedByRpc);
 
     case StopVmRequest::CRASH: {
         const std::string_view crash_reason =
                 reason.empty() ? "Crash requested via HypervisorService.StopVm" : reason;
         LOG(ERROR) << "Received request to crash the emulator process: " << crash_reason;
         ::android::crashreport::CrashReporter::Get().Die(crash_reason);
-        return Status::OK;
     }
 
     default:
@@ -487,8 +486,8 @@ Status HypervisorServiceImpl::ListSnapshots(ServerContext* /*context*/,
     return AbslStatusToGrpcStatus(status);
 }
 
-Status HypervisorServiceImpl::FindSnapshotEntry(
-        std::string_view snapshot_id, VmOperations::SnapshotEntry* out_entry) const {
+Status HypervisorServiceImpl::FindSnapshotEntry(std::string_view snapshot_id,
+                                                VmOperations::SnapshotEntry* out_entry) const {
     if (snapshot_id.empty()) {
         return {StatusCode::INVALID_ARGUMENT, "snapshot_id cannot be empty."};
     }

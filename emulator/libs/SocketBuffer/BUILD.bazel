@@ -48,9 +48,41 @@ cc_binary_with_manifest(
     ],
 )
 
+cc_library(
+    name = "BoundedRingBuffer",
+    srcs = [
+        "bounded_ring_buffer.cc",
+    ],
+    hdrs = [
+        "include/goldfish/bounded_ring_buffer.h",
+    ],
+    includes = ["include"],
+    visibility = [
+        "//visibility:public",
+    ],
+    deps = [
+        ":SocketBuffer",
+    ],
+)
+
+cc_test(
+    name = "BoundedRingBuffer_unittests",
+    size = "small",
+    srcs = [
+        "bounded_ring_buffer_tests.cc",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":BoundedRingBuffer",
+        "//emulator/libs/test:googletest_main",
+    ],
+)
+
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":BoundedRingBuffer",
+        ":BoundedRingBuffer_unittests",
         ":SocketBuffer",
         ":SocketBuffer_unittests",
         ":socket_buffer_perf",

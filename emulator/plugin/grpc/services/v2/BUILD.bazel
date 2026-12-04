@@ -15,6 +15,7 @@
 load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -99,6 +100,31 @@ cc_test(
     ],
 )
 
+cc_binary_with_manifest(
+    name = "audio_service_perf",
+    testonly = True,
+    srcs = ["audio/audio_service_perf.cc"],
+    includes = ["."],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    tags = ["benchmark"],
+    deps = [
+        ":audio_service",
+        "//emulator/libs/grpc_utils:async",
+        "//emulator/libs/system:steady_clock",
+        "//emulator/libs/system:test-headers",
+        "//emulator/plugin/audio:qemu_audio_capture",
+        "//emulator/plugin/audio:test_bql",
+        "//emulator/plugin/audio:test_qemu_audio_stub",
+        "@abseil-cpp//absl/time",
+        "@aemu//protos/services_v2:audio_service_cc_grpc",
+        "@google_benchmark//:benchmark",
+        "@grpc//:grpc++",
+    ],
+)
+
 cc_library(
     name = "battery_service",
     srcs = ["battery/battery_service_impl.cc"],
@@ -179,6 +205,7 @@ cc_test(
     deps = [
         ":capabilities_service",
         "//emulator/libs/hardware_config:fake_hardware_config",
+        "//emulator/libs/storage",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "//emulator/plugin/avd:avd_properties",
@@ -472,7 +499,7 @@ cc_library(
         "//emulator/crashreport:crash_reporter",
         "//emulator/libs/grpc_utils:absl_translate",
         "//emulator/libs/grpc_utils:event-stream",
-        "//emulator/libs/process",
+        "//emulator/libs/process:terminate_self",
         "//emulator/libs/snapshot:snapshot_store",
         "//emulator/plugin/vminterface",
         "@abseil-cpp//absl/base:core_headers",
@@ -501,6 +528,7 @@ cc_test(
         ":hypervisor_service",
         ":operations_service",
         "//emulator/libs/async:async_testing",
+        "//emulator/libs/process:terminate_self",
         "//emulator/libs/test:googletest_main",
         "//emulator/plugin/vminterface",
         "//emulator/plugin/vminterface:test_vminterface",
@@ -745,6 +773,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":audio_service",
+        ":audio_service_perf",
         ":audio_service_test",
         ":battery_service",
         ":battery_service_test",

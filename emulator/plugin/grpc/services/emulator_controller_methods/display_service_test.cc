@@ -14,12 +14,18 @@
 
 #include "display_service.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -28,8 +34,10 @@
 #include <unistd.h>
 #endif
 
-#include "absl/container/flat_hash_map.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -812,6 +820,144 @@ TEST_F(DisplayServiceTest, GetScreenshotPNGMmap) {
     EXPECT_EQ(pngData[3], 'G');
 }
 
+TEST_F(DisplayServiceTest, GetScreenshotPngMmapReusesReplyImageCapacityAndLeavesWireEmpty) {
+    static constexpr std::array<uint8_t, 8> kPngSignature = {0x89U, 'P',  'N',   'G',
+                                                             '\r',  '\n', 0x1AU, '\n'};
+    constexpr uint32_t kWidth = 640U;
+    constexpr uint32_t kHeight = 360U;
+    constexpr size_t kRgbaBytes = size_t{kWidth} * kHeight * 4U;
+    constexpr int kIterations = 20;
+
+    ASSERT_TRUE(mMultiDisplay->CreateDisplay(2, kWidth, kHeight, 320, 1).ok());
+
+    const std::string shm_name = GetTempSharedMemoryName("test_png_mmap_reuse");
+    SharedMemory mem(shm_name, kRgbaBytes);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+
+    ImageFormat mmap_request;
+    mmap_request.set_display(2);
+    mmap_request.set_format(ImageFormat::PNG);
+    mmap_request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    mmap_request.mutable_transport()->set_handle(shm_name);
+
+    Image reply;
+    const char* staged_ptr = nullptr;
+    size_t staged_capacity = 0U;
+
+    for (int i = 0; i < kIterations; ++i) {
+        std::memset(*mem, 0, kPngSignature.size());
+        ImageFormat iter_request = mmap_request;
+        if ((i % 2) == 1) {
+            iter_request.set_width(320);
+            iter_request.set_height(180);
+        }
+
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &iter_request, &reply));
+        EXPECT_TRUE(reply.image().empty()) << "at iteration " << i;
+        EXPECT_EQ(reply.format().format(), ImageFormat::PNG) << "at iteration " << i;
+        EXPECT_EQ(reply.format().transport().channel(), ImageTransport::MMAP)
+                << "at iteration " << i;
+        EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0)
+                << "at iteration " << i;
+
+        if (i == 0) {
+            staged_ptr = reply.image().data();
+            staged_capacity = reply.image().capacity();
+            ASSERT_GE(staged_capacity, kRgbaBytes / 8U);
+        } else {
+            EXPECT_EQ(reply.image().data(), staged_ptr) << "at iteration " << i;
+            EXPECT_EQ(reply.image().capacity(), staged_capacity) << "at iteration " << i;
+        }
+    }
+
+    // Reusing `reply` from a non-MMAP PNG call into an MMAP PNG call must reuse the
+    // existing buffer capacity and clear `reply.image()` so stale wire bytes are not sent.
+    ImageFormat wire_request;
+    wire_request.set_display(2);
+    wire_request.set_format(ImageFormat::PNG);
+    {
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &wire_request, &reply));
+    }
+    ASSERT_FALSE(reply.image().empty());
+    EXPECT_EQ(reply.image().data(), staged_ptr);
+
+    std::memset(*mem, 0, kPngSignature.size());
+    {
+        ServerContext server_ctx;
+        ASSERT_GRPC_STATUS(mDisplayService->getScreenshot(&server_ctx, &mmap_request, &reply));
+    }
+    EXPECT_TRUE(reply.image().empty());
+    EXPECT_EQ(reply.image().data(), staged_ptr);
+    EXPECT_EQ(reply.image().capacity(), staged_capacity);
+    EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0);
+}
+
+TEST_F(DisplayServiceTest, StreamScreenshotPngMmapWritesValidPngAndLeavesWireImageEmpty) {
+    static constexpr std::array<uint8_t, 8> kPngSignature = {0x89U, 'P',  'N',   'G',
+                                                             '\r',  '\n', 0x1AU, '\n'};
+    const std::string shm_name = GetTempSharedMemoryName("test_stream_png_mmap");
+    constexpr size_t kShmSize = size_t{100} * 50U * 4U;
+    SharedMemory mem(shm_name, kShmSize);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+    startFrames(1);
+
+    ImageFormat request;
+    request.set_display(1);
+    request.set_format(ImageFormat::PNG);
+    request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    request.mutable_transport()->set_handle(shm_name);
+
+    auto context = getContextWithTimeout(2s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    int count = 0;
+
+    while (reader->Read(&image) && count < 5) {
+        EXPECT_TRUE(image.image().empty()) << "at frame " << count;
+        EXPECT_EQ(image.format().format(), ImageFormat::PNG) << "at frame " << count;
+        EXPECT_EQ(image.format().transport().channel(), ImageTransport::MMAP)
+                << "at frame " << count;
+        EXPECT_EQ(std::memcmp(*mem, kPngSignature.data(), kPngSignature.size()), 0)
+                << "at frame " << count;
+        ++count;
+    }
+
+    ASSERT_EQ(count, 5);
+}
+
+TEST_F(DisplayServiceTest, GetScreenshotPngMmapClearsReplyImageWhenEncodedPngExceedsSharedMemory) {
+    // A 4x4 RGBA8888 display requires at least 64 bytes in createAllocator, whereas a valid
+    // 4x4 PNG stream (signature + IHDR + IDAT + IEND) exceeds 64 bytes and triggers the
+    // post-encode allocator bounds error.
+    constexpr uint32_t kTinyDim = 4U;
+    constexpr size_t kRawBytes = size_t{kTinyDim} * kTinyDim * 4U;
+    ASSERT_TRUE(mMultiDisplay->CreateDisplay(2, kTinyDim, kTinyDim, 320, 1).ok());
+
+    const std::string shm_name = GetTempSharedMemoryName("test_png_mmap_overflow");
+    SharedMemory mem(shm_name, kRawBytes);
+    ASSERT_TRUE(mem.Create(std::filesystem::perms::owner_read | std::filesystem::perms::owner_write)
+                        .ok());
+
+    ImageFormat request;
+    request.set_display(2);
+    request.set_format(ImageFormat::PNG);
+    request.mutable_transport()->set_channel(ImageTransport::MMAP);
+    request.mutable_transport()->set_handle(shm_name);
+
+    Image reply;
+    reply.set_image("stale-wire-payload");
+    ServerContext server_ctx;
+    const Status status = mDisplayService->getScreenshot(&server_ctx, &request, &reply);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::OUT_OF_RANGE);
+    EXPECT_TRUE(reply.image().empty());
+    EXPECT_GT(reply.image().capacity(), 0U);
+}
+
 TEST_F(DisplayServiceTest, GetScreenshotMmapInvalidHandle) {
     ImageFormat request;
     Image reply;
@@ -1224,17 +1370,17 @@ TEST_F(DisplayServiceTest, ResizableDisplayConfigsForwardToGoldfishGpuAndMultiDi
     ASSERT_EQ(mock_renderer->display_configs.size(), 4U);
     EXPECT_EQ(mock_renderer->display_configs[1].width, 2208);
     EXPECT_EQ(mock_renderer->display_configs[1].height, 1840);
-    EXPECT_EQ(mock_renderer->active_display_config, 0);
-    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 0U);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kPhone);
 
-    // Switching to FOLDABLE (mode 1) updates GoldfishGpu active config and display 0 dimensions.
+    // Switching to FOLDABLE (mode 1) updates display mode and display 0 dimensions.
     DisplayMode mode_req;
     mode_req.set_value(FOLDABLE);
     Empty empty_reply;
     ServerContext ctx;
     ASSERT_GRPC_STATUS(resizable_service->setDisplayMode(&ctx, &mode_req, &empty_reply));
-    EXPECT_EQ(mock_renderer->active_display_config, 1);
-    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 1U);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable);
     auto d0 = mMultiDisplay->GetDisplay(0)->lock();
     ASSERT_NE(d0, nullptr);
     EXPECT_EQ(d0->GetDimensions().width, 2208U);
@@ -1316,6 +1462,524 @@ TEST_F(DisplayServiceTest, SetDisplayConfigurationsRejectsInvalidConfigsWithoutM
     EXPECT_EQ(current.displays(1).width(), 720U);
     EXPECT_EQ(current.displays(1).height(), 1280U);
     EXPECT_EQ(current.displays(1).dpi(), 213U);
+}
+
+namespace {
+
+class FoldableFakeMultiDisplay final : public FakeMultiDisplay {
+  public:
+    using FakeMultiDisplay::FakeMultiDisplay;
+
+    bool IsActive(::goldfish::display::DisplayId display_id) const override {
+        const bool folded = folded_.load(std::memory_order_acquire);
+        if (display_id == 0) {
+            return !folded;
+        }
+        if (display_id == 1) {
+            return folded;
+        }
+        return true;
+    }
+
+    void SetFolded(bool folded) override { folded_.store(folded, std::memory_order_release); }
+
+    bool IsFolded() const override { return folded_.load(std::memory_order_acquire); }
+
+  private:
+    std::atomic<bool> folded_{false};
+};
+
+std::unique_ptr<::goldfish::avd::AvdProperties> MakeFoldableAvdProperties() {
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    auto& hw = props->hw_config;
+    hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_areas = "50-0";
+    hw.hw_sensor_posture_list = "1,3";
+    hw.hw_sensor_hinge_angles_posture_definitions = "0-30,150-180";
+    return props;
+}
+
+void PushFrames(const std::shared_ptr<::goldfish::display::test::ActiveFakePixmanDisplay>& display,
+                int count) {
+    for (int i = 0; i < count; ++i) {
+        const auto prev = display->CurrentFrameId();
+        display->UpdateSourceImage(display->Image().get());
+        auto frame = display->WaitForFrame(absl::Now() + absl::Seconds(2), prev);
+        ASSERT_TRUE(frame.ok()) << frame.status();
+    }
+}
+
+bool ReadUntilDisplay(grpc::ClientReader<Image>* reader, uint32_t display_id, Image* out) {
+    while (reader->Read(out)) {
+        if (out->format().display() == display_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ReadUntilDisplayAndSeqAfter(grpc::ClientReader<Image>* reader, uint32_t display_id,
+                                 uint32_t after_seq, Image* out) {
+    while (reader->Read(out)) {
+        if (out->format().display() == display_id && out->seq() > after_seq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+class FoldableDisplayServiceTest : public GrcpServiceTest {
+  protected:
+    ::goldfish::avd::FakeAvdUniverse fake_avd_{MakeFoldableAvdProperties()};
+
+    void SetUp() override {
+        hw_ = fake_avd_.Props().hw_config;
+        physical_model_ = std::make_unique<PhysicalModel>(hw_, fake_avd_.virtual_clock());
+        ASSERT_TRUE(physical_model_->HasFoldableModel());
+        loop_ = ::goldfish::async::ThreadedEventLoop::Create(
+                ::goldfish::async::LibuvEventLoop::Create());
+        multi_display_ = std::make_unique<FoldableFakeMultiDisplay>(loop_.get());
+        display_service_ = std::make_unique<DisplayServiceImpl>(
+                multi_display_.get(), physical_model_.get(), kNoResizableConfigs);
+        GrcpServiceTest::SetUp();
+    }
+
+    void TearDown() override {
+        using ::goldfish::display::test::ActiveFakePixmanDisplay;
+        if (multi_display_) {
+            for (auto display_weak : multi_display_->Displays()) {
+                if (auto display = display_weak.lock()) {
+                    static_cast<ActiveFakePixmanDisplay*>(display.get())->Stop();
+                }
+            }
+        }
+        GrcpServiceTest::TearDown();
+    }
+
+    std::shared_ptr<::goldfish::display::test::ActiveFakePixmanDisplay> GetFakeDisplay(
+            uint32_t id) {
+        using ::goldfish::display::test::ActiveFakePixmanDisplay;
+        auto screen = multi_display_->GetDisplay(id);
+        if (!screen.ok()) {
+            return nullptr;
+        }
+        return multi_display_->GetDisplay<ActiveFakePixmanDisplay>(screen);
+    }
+
+    EmulatorController::Service* getService() override { return display_service_.get(); }
+
+    android::goldfish::HardwareConfig hw_;
+    std::unique_ptr<PhysicalModel> physical_model_;
+    std::unique_ptr<::goldfish::async::EventLoop> loop_;
+    std::unique_ptr<FoldableFakeMultiDisplay> multi_display_;
+    std::unique_ptr<DisplayServiceImpl> display_service_;
+};
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotUnfoldContinuesWhenCoverFrameIdExceedsInner) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    auto d0 = GetFakeDisplay(0);
+    auto d1 = GetFakeDisplay(1);
+    ASSERT_NE(d0, nullptr);
+    ASSERT_NE(d1, nullptr);
+
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    ASSERT_EQ(image.format().display(), 0U);
+    const uint32_t initial_d0_seq = image.seq();
+
+    // Fold so display 1 becomes active, drain the posture-wakeup frame, then advance display 1's
+    // independent FrameId well past display 0's.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    PushFrames(d1, 10);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 1U, initial_d0_seq + 5U, &image))
+            << reader->Finish().error_message();
+    const uint32_t high_d1_seq = image.seq();
+    ASSERT_GT(high_d1_seq, d0->CurrentFrameId());
+
+    // Unfold back to display 0 and drain the posture-wakeup frame first so that only display 0's
+    // frame listener and unpoisoned per-display seen_frame_id can deliver the subsequent frames.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 0U, &image)) << reader->Finish().error_message();
+    const uint32_t post_unfold_d0_seq = image.seq();
+
+    PushFrames(d0, 2);
+    ASSERT_LT(d0->CurrentFrameId(), high_d1_seq);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 0U, post_unfold_d0_seq, &image))
+            << reader->Finish().error_message();
+    EXPECT_EQ(image.format().display(), 0U);
+    EXPECT_EQ(image.format().width(), 640);
+    EXPECT_EQ(image.format().height(), 480);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotStartedFoldedSurvivesUnfoldAndRefold) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    auto d0 = GetFakeDisplay(0);
+    auto d1 = GetFakeDisplay(1);
+    ASSERT_NE(d0, nullptr);
+    ASSERT_NE(d1, nullptr);
+
+    // Connect streamScreenshot while folded (initial active display is display 1).
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(multi_display_->IsFolded());
+
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    ASSERT_EQ(image.format().display(), 1U);
+    const uint32_t initial_d1_seq = image.seq();
+
+    // Unfold, drain the posture-wakeup frame, and advance display 0's FrameId past display 1's.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 0U, &image)) << reader->Finish().error_message();
+    PushFrames(d0, 10);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 0U, initial_d1_seq + 5U, &image))
+            << reader->Finish().error_message();
+    const uint32_t high_d0_seq = image.seq();
+    ASSERT_GT(high_d0_seq, d1->CurrentFrameId());
+
+    // Fold back to display 1 and drain the posture-wakeup frame first so that only display 1's
+    // frame listener and unpoisoned per-display seen_frame_id can deliver the subsequent frames.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    const uint32_t post_refold_d1_seq = image.seq();
+
+    PushFrames(d1, 2);
+    ASSERT_LT(d1->CurrentFrameId(), high_d0_seq);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 1U, post_refold_d1_seq, &image))
+            << reader->Finish().error_message();
+    EXPECT_EQ(image.format().display(), 1U);
+    EXPECT_EQ(image.format().width(), 100);
+    EXPECT_EQ(image.format().height(), 50);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotAttachesToLateCreatedCoverDisplay) {
+    // Display 1 does not exist yet when streamScreenshot(0) starts (startup race).
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    ASSERT_EQ(image.format().display(), 0U);
+
+    // Now create display 1, fold onto it, and drain the posture-wakeup frame before pushing new
+    // frames so that only a newly attached display-1 frame listener can satisfy the read.
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    auto d1 = GetFakeDisplay(1);
+    ASSERT_NE(d1, nullptr);
+
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    const uint32_t post_fold_d1_seq = image.seq();
+
+    PushFrames(d1, 2);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 1U, post_fold_d1_seq, &image))
+            << reader->Finish().error_message();
+    EXPECT_EQ(image.format().display(), 1U);
+    EXPECT_EQ(image.format().width(), 100);
+    EXPECT_EQ(image.format().height(), 50);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotStaticFoldableWakesOnPostureChange) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    EXPECT_EQ(image.format().display(), 0U);
+    EXPECT_EQ(image.format().width(), 640);
+    EXPECT_EQ(image.format().height(), 480);
+
+    // Neither display produces any new frames; posture transitions must still wake the stream.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    EXPECT_EQ(image.format().width(), 100);
+    EXPECT_EQ(image.format().height(), 50);
+
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 0U, &image)) << reader->Finish().error_message();
+    EXPECT_EQ(image.format().width(), 640);
+    EXPECT_EQ(image.format().height(), 480);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotRotationWhileFoldedProducesRotatedCoverFrame) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    ASSERT_EQ(image.format().display(), 0U);
+
+    // Fold onto idle cover display 1 and drain its portrait frame.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    EXPECT_EQ(image.format().rotation().rotation(), Rotation::PORTRAIT);
+
+    // Rotating the device while folded must wake the stream for display 1 without new frames.
+    physical_model_->SetGravity(-1.0F, 0.0F, 0.0F);
+    ASSERT_TRUE(reader->Read(&image)) << reader->Finish().error_message();
+    EXPECT_EQ(image.format().display(), 1U);
+    EXPECT_EQ(image.format().rotation().rotation(), Rotation::LANDSCAPE);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotIgnoresFramesFromInactiveFoldableDisplay) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    auto d0 = GetFakeDisplay(0);
+    auto d1 = GetFakeDisplay(1);
+    ASSERT_NE(d0, nullptr);
+    ASSERT_NE(d1, nullptr);
+
+    ImageFormat request;
+    request.set_display(0);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    ASSERT_EQ(image.format().display(), 0U);
+
+    // Fold onto idle display 1 and drain the posture-transition frame.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(ReadUntilDisplay(reader.get(), 1U, &image)) << reader->Finish().error_message();
+    const uint32_t post_fold_d1_seq = image.seq();
+
+    // Collect any further frames on a background thread so we can assert none arrive while only
+    // inactive display 0 renders.
+    absl::Mutex received_mu;
+    std::vector<std::pair<uint32_t, uint32_t>> received ABSL_GUARDED_BY(received_mu);
+    std::thread reader_thread([&]() {
+        Image streamed;
+        while (reader->Read(&streamed)) {
+            const absl::MutexLock lock(&received_mu);
+            received.emplace_back(streamed.format().display(), streamed.seq());
+        }
+    });
+    absl::Cleanup stop_reader = [&]() {
+        context->TryCancel();
+        if (reader_thread.joinable()) {
+            reader_thread.join();
+        }
+    };
+
+    PushFrames(d0, 5);
+    absl::SleepFor(absl::Milliseconds(250));
+    {
+        const absl::MutexLock lock(&received_mu);
+        EXPECT_TRUE(received.empty())
+                << "Expected no spurious frames while only inactive display 0 rendered; got "
+                << received.size();
+    }
+
+    // Active display 1 must still wake the stream immediately when it renders.
+    PushFrames(d1, 1);
+    {
+        const absl::MutexLock lock(&received_mu);
+        auto has_active_frame = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(received_mu) {
+            return !received.empty();
+        };
+        ASSERT_TRUE(
+                received_mu.AwaitWithTimeout(absl::Condition(&has_active_frame), absl::Seconds(2)));
+        EXPECT_EQ(received.back().first, 1U);
+        EXPECT_GT(received.back().second, post_fold_d1_seq);
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotSecondaryVirtualDisplayUnaffectedByFold) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    ASSERT_TRUE(multi_display_->CreateDisplay(2, 200, 120, 320, 1).ok());
+    auto d2 = GetFakeDisplay(2);
+    ASSERT_NE(d2, nullptr);
+
+    ImageFormat request;
+    request.set_display(2);
+    request.set_format(ImageFormat::RGBA8888);
+
+    auto context = getContextWithTimeout(5s);
+    std::unique_ptr<grpc::ClientReader<Image>> reader(
+            mStub->streamScreenshot(context.get(), request));
+    Image image;
+    ASSERT_TRUE(reader->Read(&image));
+    EXPECT_EQ(image.format().display(), 2U);
+    EXPECT_EQ(image.format().width(), 200);
+    EXPECT_EQ(image.format().height(), 120);
+    const uint32_t initial_d2_seq = image.seq();
+
+    // Folding and unfolding the foldable primary displays must not disrupt display 2.
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kClosed),
+            ::PhysicalInterpolation::kStep);
+    physical_model_->SetTargetPosture(
+            static_cast<float>(::goldfish::sensors::FoldablePostures::kOpened),
+            ::PhysicalInterpolation::kStep);
+
+    PushFrames(d2, 2);
+    ASSERT_TRUE(ReadUntilDisplayAndSeqAfter(reader.get(), 2U, initial_d2_seq, &image))
+            << reader->Finish().error_message();
+    EXPECT_EQ(image.format().display(), 2U);
+    EXPECT_EQ(image.format().width(), 200);
+    EXPECT_EQ(image.format().height(), 120);
+
+    context->TryCancel();
+    while (reader->Read(&image)) {
+    }
+}
+
+TEST_F(FoldableDisplayServiceTest, StreamScreenshotConcurrentFoldAndCancelStress) {
+    ASSERT_TRUE(multi_display_->CreateDisplay(1, 100, 50, 320, 1).ok());
+    auto d0 = GetFakeDisplay(0);
+    auto d1 = GetFakeDisplay(1);
+    ASSERT_NE(d0, nullptr);
+    ASSERT_NE(d1, nullptr);
+
+    std::atomic<bool> stop{false};
+    std::thread posture_thread([&]() {
+        bool folded = false;
+        while (!stop.load(std::memory_order_acquire)) {
+            folded = !folded;
+            physical_model_->SetTargetPosture(
+                    static_cast<float>(folded ? ::goldfish::sensors::FoldablePostures::kClosed
+                                              : ::goldfish::sensors::FoldablePostures::kOpened),
+                    ::PhysicalInterpolation::kStep);
+            if (folded) {
+                d1->UpdateSourceImage(d1->Image().get());
+            } else {
+                d0->UpdateSourceImage(d0->Image().get());
+            }
+            absl::SleepFor(absl::Milliseconds(2));
+        }
+    });
+
+    constexpr int kNumClientThreads = 4;
+    constexpr int kStreamsPerThread = 12;
+    std::vector<std::thread> clients;
+    clients.reserve(kNumClientThreads);
+    for (int t = 0; t < kNumClientThreads; ++t) {
+        clients.emplace_back([&]() {
+            ImageFormat request;
+            request.set_display(0);
+            request.set_format(ImageFormat::RGBA8888);
+            for (int i = 0; i < kStreamsPerThread; ++i) {
+                auto context = getContextWithTimeout(2s);
+                auto reader = mStub->streamScreenshot(context.get(), request);
+                Image frame;
+                for (int reads = 0; reads < 2 && reader->Read(&frame); ++reads) {
+                    EXPECT_TRUE(frame.format().display() == 0U || frame.format().display() == 1U);
+                }
+                context->TryCancel();
+                while (reader->Read(&frame)) {
+                }
+            }
+        });
+    }
+
+    for (auto& client : clients) {
+        client.join();
+    }
+    stop.store(true, std::memory_order_release);
+    posture_thread.join();
+}
+
+TEST(DisplayServiceFrameDropTrackerTest, IgnoresCrossDisplayJumpsAndResets) {
+    DisplayServiceImpl::FrameDropTracker tracker;
+
+    // Initial frame on display 0 and consecutive frame emit no drops.
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/0U, /*seq=*/1U), 0U);
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/0U, /*seq=*/2U), 0U);
+
+    // Switching to display 1 with a much higher FrameId must not count as dropped frames.
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/1U, /*seq=*/50U), 0U);
+    EXPECT_EQ(tracker.total_dropped, 0U);
+
+    // A genuine gap on the same display counts dropped frames.
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/1U, /*seq=*/53U), 2U);
+    EXPECT_EQ(tracker.total_dropped, 2U);
+
+    // Switching back to display 0 with a lower FrameId emits no drops.
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/0U, /*seq=*/5U), 0U);
+    EXPECT_EQ(tracker.total_dropped, 2U);
+
+    // Resetting (when Perfetto tracing toggles off) prevents a spurious drop spike on re-enable.
+    tracker.Reset();
+    EXPECT_EQ(tracker.RecordFrame(/*display_id=*/0U, /*seq=*/100U), 0U);
+    EXPECT_EQ(tracker.total_dropped, 2U);
 }
 
 }  // namespace android::emulation::control

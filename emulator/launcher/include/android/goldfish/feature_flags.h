@@ -98,8 +98,8 @@ class FeatureFlags {
     // Updates the host CPU/OS info and applies any matching server patterns.
     void ApplyHostFeaturePatterns(const HostInfo& host_info);
 
-    // Updates the host GPU info with probed |gpus| and applies any matching server patterns.
-    void ApplyGpuFeaturePatterns(std::span<const HostGpuInfo> gpus);
+    // Updates the host GPU info with |gpu| and applies any matching server patterns.
+    void ApplyGpuFeaturePatterns(const HostGpuInfo& gpu);
 
     std::vector<EmulatorFeatureFlag> GetEnabled() const;
     std::vector<EmulatorFeatureFlag> GetEnabledNonOverride() const;
@@ -125,7 +125,7 @@ class FeatureFlags {
     std::optional<emulator_features::EmulatorFeaturePatterns> patterns_;
     std::string emulator_version_;
     std::optional<HostInfo> host_info_;
-    std::vector<HostGpuInfo> host_gpus_;
+    std::optional<HostGpuInfo> host_gpu_;
 };
 
 }  // namespace android::goldfish

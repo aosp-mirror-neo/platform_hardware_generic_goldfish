@@ -91,4 +91,20 @@ TEST_F(ServiceForwarderImplTest, ListForwardingRules) {
     EXPECT_EQ(rules["service.2"], "target2");
 }
 
+TEST_F(ServiceForwarderImplTest, RemoveEndpointIfTargetMatchesEvictsOnlyMatchingTarget) {
+    EXPECT_FALSE(
+            forwarder_.RemoveEndpointIfTargetMatches("missing.service.uri", "localhost:1234"));
+
+    ForwardingRule rule;
+    rule.set_service_uri("service.测试");
+    rule.mutable_endpoint()->set_target("localhost:1234");
+    ASSERT_TRUE(forwarder_.registerForwarder(nullptr, &rule, nullptr).ok());
+
+    EXPECT_FALSE(forwarder_.RemoveEndpointIfTargetMatches("service.测试", "localhost:9999"));
+    EXPECT_TRUE(forwarder_.GetEndpoint("service.测试").has_value());
+
+    EXPECT_TRUE(forwarder_.RemoveEndpointIfTargetMatches("service.测试", "localhost:1234"));
+    EXPECT_FALSE(forwarder_.GetEndpoint("service.测试").has_value());
+}
+
 }  // namespace android::emulation::forwarding

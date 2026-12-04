@@ -14,11 +14,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
 #include <thread>
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 #include "absl/status/status.h"
 
@@ -70,6 +75,23 @@ TEST(AdbHostServer, getClientPortWithInvalidEnvironmentOverride) {
 
     testSystem.EnvSet("ANDROID_ADB_SERVER_PORT", "65536");
     EXPECT_EQ(-1, AdbHostServer::getClientPort());
+}
+
+TEST(AdbHostServer, getClientPortFallsBackToDefaultClientPortSetForTesting) {
+    TestSystem sys("");
+    const int test_default_port = 4321;
+    const int previous_port = AdbHostServer::setDefaultClientPortForTesting(test_default_port);
+    EXPECT_EQ(AdbHostServer::kDefaultAdbClientPort, previous_port);
+    EXPECT_EQ(test_default_port, AdbHostServer::getDefaultClientPort());
+    EXPECT_EQ(test_default_port, AdbHostServer::getClientPort());
+
+    // The environment variable still takes precedence over the default.
+    sys.EnvSet("ANDROID_ADB_SERVER_PORT", "1234");
+    EXPECT_EQ(1234, AdbHostServer::getClientPort());
+    EXPECT_EQ(test_default_port, AdbHostServer::getDefaultClientPort());
+
+    EXPECT_EQ(test_default_port, AdbHostServer::setDefaultClientPortForTesting(previous_port));
+    EXPECT_EQ(AdbHostServer::kDefaultAdbClientPort, AdbHostServer::getDefaultClientPort());
 }
 
 namespace {
@@ -324,6 +346,181 @@ TEST(AdbHostServer, runShellCommand_emptyResponse) {
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.code(), absl::StatusCode::kUnavailable);
 }
+
+TEST(AdbHostServer, runShellCommand_waitsForEofBeforeClosing) {
+    android::base::ScopedSocket listenSocket(android::base::socketTcp4LoopbackServer(0));
+    ASSERT_TRUE(listenSocket.valid());
+    int port = android::base::socketGetPort(listenSocket.get());
+
+    std::atomic<bool> output_written{false};
+    std::atomic<bool> peer_closed_early{false};
+    std::thread serverThread([fd = listenSocket.get(), &output_written, &peer_closed_early]() {
+        android::base::ScopedSocket client(android::base::socketAcceptAny(fd));
+        if (!client.valid()) return;
+        auto read_msg = [&]() {
+            char len_buf[4] = {};
+            if (!android::base::socketRecvAll(client.get(), len_buf, 4)) return std::string();
+            uint32_t len = 0;
+            if (sscanf(std::string(len_buf, 4).c_str(), "%04x", &len) != 1) return std::string();
+            std::string payload(len, '\0');
+            if (!android::base::socketRecvAll(client.get(), payload.data(), len)) {
+                return std::string();
+            }
+            return payload;
+        };
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+
+        // Hold the shell stream open briefly before writing output and closing.
+        // If runShellCommand() closed the socket right after "OKAY", the client
+        // would already have disconnected (delivering SIGHUP on a real guest).
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        android::base::socketSetNonBlocking(client.get());
+        char probe = 0;
+        if (android::base::socketRecv(client.get(), &probe, 1) == 0) {
+            peer_closed_early.store(true);
+        }
+        android::base::socketSetBlocking(client.get());
+        const char kOutput[] = "overlay enabled\n";
+        if (android::base::socketSendAll(client.get(), kOutput, sizeof(kOutput) - 1)) {
+            output_written.store(true);
+        }
+    });
+
+    absl::Status status = AdbHostServer::runShellCommand("cmd overlay list", 5554, port);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(output_written.load());
+    EXPECT_FALSE(peer_closed_early.load());
+    if (serverThread.joinable()) {
+        serverThread.join();
+    }
+}
+
+TEST(AdbHostServer, runShellCommand_drainTimeoutIdle) {
+    android::base::ScopedSocket listenSocket(android::base::socketTcp4LoopbackServer(0));
+    ASSERT_TRUE(listenSocket.valid());
+    int port = android::base::socketGetPort(listenSocket.get());
+
+    std::atomic<bool> release_server{false};
+    std::thread serverThread([fd = listenSocket.get(), &release_server]() {
+        android::base::ScopedSocket client(android::base::socketAcceptAny(fd));
+        if (!client.valid()) return;
+        auto read_msg = [&]() {
+            char len_buf[4] = {};
+            if (!android::base::socketRecvAll(client.get(), len_buf, 4)) return std::string();
+            uint32_t len = 0;
+            if (sscanf(std::string(len_buf, 4).c_str(), "%04x", &len) != 1) return std::string();
+            std::string payload(len, '\0');
+            if (!android::base::socketRecvAll(client.get(), payload.data(), len)) {
+                return std::string();
+            }
+            return payload;
+        };
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        while (!release_server.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    absl::Status status = AdbHostServer::runShellCommand("sleep 60", 5554, port,
+                                                         std::chrono::milliseconds(50));
+    release_server.store(true);
+    if (serverThread.joinable()) {
+        serverThread.join();
+    }
+
+    EXPECT_EQ(status.code(), absl::StatusCode::kDeadlineExceeded) << status;
+    EXPECT_NE(status.message().find("50ms"), std::string_view::npos) << status;
+}
+
+TEST(AdbHostServer, runShellCommand_drainTimeoutContinuousStream) {
+    android::base::ScopedSocket listenSocket(android::base::socketTcp4LoopbackServer(0));
+    ASSERT_TRUE(listenSocket.valid());
+    int port = android::base::socketGetPort(listenSocket.get());
+
+    std::atomic<bool> stop_streaming{false};
+    std::thread serverThread([fd = listenSocket.get(), &stop_streaming]() {
+        android::base::ScopedSocket client(android::base::socketAcceptAny(fd));
+        if (!client.valid()) return;
+        auto read_msg = [&]() {
+            char len_buf[4] = {};
+            if (!android::base::socketRecvAll(client.get(), len_buf, 4)) return std::string();
+            uint32_t len = 0;
+            if (sscanf(std::string(len_buf, 4).c_str(), "%04x", &len) != 1) return std::string();
+            std::string payload(len, '\0');
+            if (!android::base::socketRecvAll(client.get(), payload.data(), len)) {
+                return std::string();
+            }
+            return payload;
+        };
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        const std::string chunk(256, 'x');
+        while (!stop_streaming.load()) {
+            if (!android::base::socketSendAll(client.get(), chunk.data(), chunk.size())) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+
+    absl::Status status = AdbHostServer::runShellCommand("yes", 5554, port,
+                                                         std::chrono::milliseconds(50));
+    stop_streaming.store(true);
+    if (serverThread.joinable()) {
+        serverThread.join();
+    }
+
+    EXPECT_EQ(status.code(), absl::StatusCode::kDeadlineExceeded) << status;
+    EXPECT_NE(status.message().find("50ms"), std::string_view::npos) << status;
+}
+
+#ifndef _WIN32
+TEST(AdbHostServer, runShellCommand_drainRecvErrorReturnsNonOk) {
+    android::base::ScopedSocket listenSocket(android::base::socketTcp4LoopbackServer(0));
+    ASSERT_TRUE(listenSocket.valid());
+    int port = android::base::socketGetPort(listenSocket.get());
+
+    std::thread serverThread([fd = listenSocket.get()]() {
+        android::base::ScopedSocket client(android::base::socketAcceptAny(fd));
+        if (!client.valid()) return;
+        auto read_msg = [&]() {
+            char len_buf[4] = {};
+            if (!android::base::socketRecvAll(client.get(), len_buf, 4)) return std::string();
+            uint32_t len = 0;
+            if (sscanf(std::string(len_buf, 4).c_str(), "%04x", &len) != 1) return std::string();
+            std::string payload(len, '\0');
+            if (!android::base::socketRecvAll(client.get(), payload.data(), len)) {
+                return std::string();
+            }
+            return payload;
+        };
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        if (read_msg().empty()) return;
+        android::base::socketSendAll(client.get(), "OKAY", 4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Force TCP RST so the client's drain socketRecv sees ECONNRESET.
+        struct linger l{1, 0};
+        setsockopt(client.get(), SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+    });
+
+    absl::Status status = AdbHostServer::runShellCommand("cmd overlay list", 5554, port,
+                                                         std::chrono::milliseconds(500));
+    if (serverThread.joinable()) {
+        serverThread.join();
+    }
+
+    EXPECT_FALSE(status.ok());
+}
+#endif
 
 TEST(AdbHostServer, getProtocolVersion_success) {
     TestSystem testSystem("/bin");

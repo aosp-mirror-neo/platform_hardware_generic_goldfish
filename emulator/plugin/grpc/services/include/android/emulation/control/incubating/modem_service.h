@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
@@ -48,7 +49,7 @@ class ModemServiceImpl final : public ModemServiceBase {
             std::unique_ptr<::goldfish::modem_simulator::IModemSimulatorClient> client,
             ::goldfish::async::EventLoop* event_loop,
             absl::Duration poll_interval = kDefaultPollInterval);
-    ~ModemServiceImpl() override;
+    ~ModemServiceImpl() override ABSL_LOCKS_EXCLUDED(calls_mutex_);
 
     ::grpc::Status setCellInfo(::grpc::ServerContext* context, const CellInfo* request,
                                CellInfo* response) override;
@@ -92,12 +93,18 @@ class ModemServiceImpl final : public ModemServiceBase {
     void PopulatePhoneEvent(PhoneEvent* event) const ABSL_LOCKS_EXCLUDED(calls_mutex_);
     void RefreshCachedCallsAndNotify(bool notify) ABSL_LOCKS_EXCLUDED(calls_mutex_);
     bool PollCallsIfSubscribed() ABSL_LOCKS_EXCLUDED(calls_mutex_);
+    void OnPollCallsCompleted(
+            uint64_t epoch_before,
+            absl::StatusOr<std::vector<::goldfish::modem_simulator::IModemSimulatorClient::Call>>
+                    calls) ABSL_LOCKS_EXCLUDED(calls_mutex_);
 
     const std::unique_ptr<::goldfish::modem_simulator::IModemSimulatorClient> client_;
     mutable absl::Mutex calls_mutex_;
     std::vector<::goldfish::modem_simulator::IModemSimulatorClient::Call> cached_calls_
             ABSL_GUARDED_BY(calls_mutex_);
     uint64_t calls_epoch_ ABSL_GUARDED_BY(calls_mutex_) = 0;
+    bool poll_in_flight_ ABSL_GUARDED_BY(calls_mutex_) = false;
+    bool shutting_down_ ABSL_GUARDED_BY(calls_mutex_) = false;
     PhoneEventSource phone_events_;
     // Destroyed first so no timer callback runs while phone_events_ or client_ is torn down.
     ::goldfish::async::EventLoop::ScopedTimer poll_timer_;

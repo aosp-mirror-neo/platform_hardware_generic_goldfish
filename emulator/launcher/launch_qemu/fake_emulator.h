@@ -10,9 +10,11 @@ namespace android::goldfish {
 
 class FakeEmulator {
   public:
-    FakeEmulator(EmulatorPorts ports, AndroidOptions opts)
+    FakeEmulator(EmulatorPorts ports, AndroidOptions opts, MetricsConfig metrics_config = {},
+                 android::crashreport::SessionCrashAnnotations crash_annotations = {})
             : mPorts(std::move(ports))
             , mOpts(std::move(opts))
+            , mMetricsConfig(std::move(metrics_config))
             , mEmulatorPaths{.launcher_directory = fs::path(android::base::Bazel::RunfilesPath(
                                                                     "goldfish+/emulator/launcher"))
                                                            .make_preferred(),
@@ -28,6 +30,7 @@ class FakeEmulator {
             S::GUEST_ANGLE,
             S::DYNAMIC_PARTITION,
             S::MAC80211HWSIM_USERSPACE_MANAGED,
+            S::VIRTIO_WIFI,
             S::VULKAN_SNAPSHOTS,
             S::VULKAN_VIRTUAL_QUEUE,
             S::VULKAN_USE_DEDICATED_AHB_MEMORY_TYPE,
@@ -37,10 +40,15 @@ class FakeEmulator {
 
         mEmulatorConfig = std::make_unique<EmulatorConfig>(
                 mPorts, mChardevEndpoints, mMetricsConfig, mUserPaths, mEmulatorPaths, *mMockAvd,
-                mOpts, mFeatureFlags, mGpuSelection, std::nullopt);
+                mOpts, mFeatureFlags, mGpuSelection, std::nullopt, std::move(crash_annotations));
     }
 
     explicit FakeEmulator(AndroidOptions opts) : FakeEmulator(EmulatorPorts{}, std::move(opts)) {}
+
+    explicit FakeEmulator(MetricsConfig metrics_config,
+                          android::crashreport::SessionCrashAnnotations crash_annotations = {})
+            : FakeEmulator(EmulatorPorts{}, AndroidOptions{}, std::move(metrics_config),
+                           std::move(crash_annotations)) {}
 
     FakeEmulator() : FakeEmulator(AndroidOptions{}) {}
 
@@ -65,13 +73,13 @@ class FakeEmulator {
     MetricsConfig mMetricsConfig;
     FeatureFlags mFeatureFlags;
     ::goldfish::gpu::GpuSelection mGpuSelection{
-        .chosen_gpu_mode = "auto",
+        .requested_gpu_mode = "auto",
         .emu_renderer = "lavapipe",
         .vulkan_icd = "lavapipe",
     };
 
     EmulatorPaths mEmulatorPaths;
-    UserPaths mUserPaths;
+    UserPaths mUserPaths{.tmp_directory = "/tmp/fake-emulator-tmp"};
     SystemImagePaths mSystemImagePaths;
     std::unique_ptr<MockAvd> mMockAvd;
 

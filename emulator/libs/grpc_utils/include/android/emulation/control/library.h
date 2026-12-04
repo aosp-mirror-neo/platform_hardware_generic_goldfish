@@ -62,15 +62,29 @@ class Library {
      */
     template <typename... Args>
     std::shared_ptr<T> Acquire(Args&&... args) ABSL_LOCKS_EXCLUDED(mutex_) {
-        std::shared_ptr<T> obj(new T(std::forward<Args>(args)...), [this](T* ptr) {
+        return Acquire(std::make_unique<T>(std::forward<Args>(args)...));
+    }
+
+    /**
+     * @brief Takes ownership of an existing `std::unique_ptr<T>` and tracks it in the library.
+     *
+     * The returned `std::shared_ptr<T>` registers the object in the borrowed set and
+     * automatically removes and deletes it when the last shared reference is released.
+     *
+     * @param existing Unique pointer to the object to track (returns `nullptr` if null).
+     * @return A shared pointer to the tracked object.
+     */
+    std::shared_ptr<T> Acquire(std::unique_ptr<T> existing) ABSL_LOCKS_EXCLUDED(mutex_) {
+        if (!existing) {
+            return nullptr;
+        }
+        std::shared_ptr<T> shared(existing.release(), [this](T* ptr) {
             RemoveBorrowedObject(ptr);
             delete ptr;
         });
-
         const absl::MutexLock lock(mutex_);
-        borrowed_.insert(obj.get());
-
-        return obj;
+        borrowed_.insert(shared.get());
+        return shared;
     }
 
     /**

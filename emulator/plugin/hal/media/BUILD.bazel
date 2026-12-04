@@ -1,0 +1,113 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+# Host side of the API >= 37 guest video decoders: the vsock "media"
+# HalPlug feeding //emulator/plugin/media from a per-connection decoder thread.
+# How the HAL writes frames into virtio-gpu resources (NV12 bytes);
+# implemented by :virtio_gpu_image_transfer and by the test fake.
+cc_library(
+    name = "image_transfer",
+    hdrs = ["include/goldfish/devices/media/image_transfer.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "media",
+    srcs = [
+        "media_device.cc",
+    ],
+    hdrs = [
+        "include/goldfish/devices/media/media_device.h",
+        "include/goldfish/devices/media/media_wire.h",
+    ],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":image_transfer",
+        ":virtio_gpu_frame_sink",
+        "//emulator/libs/archive",
+        "//emulator/libs/async:async_api",
+        "//emulator/plugin/hal/connector:connector_registry",
+        "//emulator/plugin/media",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+    ],
+    alwayslink = True,
+)
+
+# I420 -> NV12 conversion and the MediaFrameSink that parks frames (NV12
+# bytes) for the QEMU-loop upload. No GPU dependency, so the unit test can
+# link it.
+cc_library(
+    name = "virtio_gpu_frame_sink",
+    srcs = ["virtio_gpu_frame_sink.cc"],
+    hdrs = ["virtio_gpu_frame_sink.h"],
+    deps = [
+        ":image_transfer",
+        "//emulator/plugin/media",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+# The production IImageTransfer, bound to the virtio-gpu-gfxstream device.
+# Kept apart from :media so tests do not pull in the QEMU glue.
+cc_library(
+    name = "virtio_gpu_image_transfer",
+    srcs = ["virtio_gpu_image_transfer.cc"],
+    hdrs = ["include/goldfish/devices/media/virtio_gpu_image_transfer.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":image_transfer",
+        "//emulator/plugin/hal/virtio_gpu_gfxstream:virtio_gpu_glue",
+    ],
+)
+
+cc_test(
+    name = "media_unittests",
+    size = "medium",
+    srcs = [
+        "media_device_test.cc",
+        # Verbatim copy of the guest's framing header; see the file comment.
+        "testing/guest_media_pipe_wire.h",
+    ],
+    data = ["//emulator/plugin/media:testdata"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":image_transfer",
+        ":media",
+        ":virtio_gpu_frame_sink",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/async:async_testing",
+        "//emulator/libs/system:bazel_info",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/hal/connector:cable",
+        "//emulator/plugin/hal/connector:connector_registry_impl",
+        "//emulator/plugin/hal/connector:test-helpers",
+        "//emulator/plugin/hal/plug:fake_vsock",
+        "//emulator/plugin/media",
+        "//emulator/plugin/media:media_test_helpers",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":image_transfer",
+        ":media",
+        ":virtio_gpu_frame_sink",
+        ":virtio_gpu_image_transfer",
+        ":media_unittests",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)

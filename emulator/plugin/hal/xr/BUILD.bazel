@@ -1,0 +1,51 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(features = ["-warnings_as_errors"])
+
+cc_library(
+    name = "xr_device",
+    srcs = ["xr_device.cc"],
+    hdrs = ["include/goldfish/devices/xr/xr_device.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//emulator/libs/async:async_api",
+        "//emulator/plugin/avd_universe:xr_channel",
+        "//emulator/plugin/avd_universe/protos:lights_conn_cc_proto",
+        "//emulator/plugin/avd_universe/protos:xr_emulator_conn_cc_proto",
+        "//emulator/plugin/hal/connector:connector_registry",
+        "//emulator/plugin/hal/connector:qemud",
+        "//emulator/plugin/hal/plug:hal_plug",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+    alwayslink = True,
+)
+
+cc_test(
+    name = "xr_device_test",
+    size = "small",
+    srcs = ["xr_device_test.cc"],
+    deps = [
+        ":xr_device",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/async:async_testing",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/hal/connector:qemud",
+        "//emulator/plugin/hal/connector:test-helpers",
+        "//emulator/plugin/hal/plug:fake_vsock",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":xr_device",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)

@@ -27,6 +27,7 @@
 #include "goldfish/async/uv_to_absl.h"
 #include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
 #include "uv.h"
 
 #ifdef _WIN32
@@ -87,6 +88,7 @@ std::string AddBinarySuffix(std::string binary) {
 }
 
 constexpr std::string_view kEmulatorBinaryName = "emulator";
+constexpr std::string_view kAndroidCliBinaryName = "android";
 
 }  // namespace
 
@@ -177,14 +179,16 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
                      CheckExists(paths.binary_directory / AddBinarySuffix("crashpad_handler"),
                                  "crashpad handler"));
     ASSIGN_OR_RETURN(paths.crashpad_handler_binary, MaybeCanonicalize(std::move(crashpad_handler)));
-    if (auto fishtank = CheckExists(
-                paths.launcher_directory / "fishtank" / AddBinarySuffix("fishtank"), "fishtank");
-        fishtank.ok()) {
-        if (auto sz = android::base::file::file_size(*fishtank); sz.ok() && sz->Bytes() > 0) {
-            paths.fishtank_binary = *fishtank;
+    if (auto android_cli = CheckExists(
+                paths.binary_directory / AddBinarySuffix(std::string(kAndroidCliBinaryName)),
+                "android");
+        android_cli.ok()) {
+        if (auto size = android::base::file::file_size(*android_cli);
+            size.ok() && size->Bytes() > 0) {
+            ASSIGN_OR_RETURN(paths.android_cli_binary, MaybeCanonicalize(*std::move(android_cli)));
         } else {
-            VLOG(1) << "Ignoring empty or unreadable fishtank binary: " << *fishtank
-                    << "; the external fishtank UI will be unavailable.";
+            VLOG(1) << "Ignoring empty or unreadable Android CLI binary at '"
+                    << android_cli->string() << "'; GUI mode will be unavailable.";
         }
     }
 
@@ -193,6 +197,18 @@ absl::StatusOr<EmulatorPaths> ResolveEmulatorPaths(bool verbose) {
 
 absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool verbose) {
     UserPaths paths;
+    paths.tmp_directory = android::goldfish::ConfigDirs::GetTempDirectory();
+    if (const absl::Status s = android::base::file::EnsurePrivateDir(paths.tmp_directory);
+        !s.ok()) {
+        return absl::Status(
+                s.code(),
+                absl::StrCat("Failed to prepare emulator temporary directory '",
+                             paths.tmp_directory.string(), "': ", s.message(),
+                             ". Ensure the directory is owned by the current user with "
+                             "owner-only write permissions and sufficient disk space, or set "
+                             "ANDROID_TMP to a writable private directory."));
+    }
+
     ASSIGN_OR_RETURN(
             paths.user_directory,
             CheckExists(android::goldfish::ConfigDirs::GetUserDirectory(), "user directory"));
@@ -200,6 +216,7 @@ absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool ve
     paths.is_shared_user_directory =
             !shared_user_dir.empty() &&
             paths.user_directory.lexically_normal() == shared_user_dir.lexically_normal();
+
     ASSIGN_OR_RETURN(
             paths.avd_directory,
             CheckExists(android::goldfish::ConfigDirs::GetAvdRootDirectory(), "avd directory"));
@@ -219,6 +236,7 @@ absl::StatusOr<UserPaths> ResolveUserPaths(const fs::path& launcher_dir, bool ve
             paths.discovery_directory,
             CheckExists(::goldfish::discovery::EmulatorAdvertisement::GetDiscoveryDirectory(),
                         "discovery directory"));
+    paths.netsim_discovery_directory = android::goldfish::ConfigDirs::GetNetsimDiscoveryDirectory();
 
     return paths;
 }

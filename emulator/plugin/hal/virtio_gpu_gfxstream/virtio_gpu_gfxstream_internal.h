@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "virtio_gpu_slot_index.h"
+
 #define TYPE_VIRTIO_GPU_GFXSTREAM "virtio-gpu-gfxstream-device"
 OBJECT_DECLARE_SIMPLE_TYPE(VirtIOGPUGfxstream, VIRTIO_GPU_GFXSTREAM)
 
@@ -25,6 +27,7 @@ struct VirtIOGPUGfxstream {
     VirtIOGPU parent_obj;
     struct VMChangeStateEntry* vm_state_entry;
     struct MemoryRegionInfo memory_regions[MAX_SLOTS];
+    struct VirtioGpuSlotIndex slot_index;
     uint32_t num_mapped_slots;
     QTAILQ_HEAD(, virtio_gpu_rutabaga_context) contexts;
     /*

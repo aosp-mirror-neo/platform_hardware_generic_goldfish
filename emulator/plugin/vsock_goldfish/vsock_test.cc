@@ -22,22 +22,32 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
 
 #include "android/base/testing/needs_winsock.h"
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
 #include "goldfish/async/async_socket_server.h"
+#include "goldfish/async/libuv_event_loop.h"
+#include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/async/testing/test_event_loop.h"
+#include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/devices/cable/cable.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/network/ip_address.h"
+#include "goldfish/network/un_endpoint.h"
 #include "goldfish/vsock/clear.h"
 #include "goldfish/vsock/connect.h"
 #include "goldfish/vsock/vsock_low_level.h"
@@ -334,6 +344,33 @@ TEST_F(VsockSnapshotFlagsTest, SaveDoesNotHoldStateLockWhileWritingToQemuFile) {
     EXPECT_TRUE(SnapshottablePlug::RestoredPlugs().count(401));
 }
 
+TEST_F(VsockSnapshotFlagsTest, UnplugBeforeRequestTransmittedDoesNotQueueOrphanShutdown) {
+    // Simulate host-to-guest VQ unavailable (e.g. before DRIVER_OK).
+    vq_full_ = true;
+    for (uint32_t i = 0; i < 5; ++i) {
+        SocketPtr sock = Connect(kGuestPort, std::make_shared<SnapshottablePlug>(500 + i));
+        sock.reset();
+    }
+    EXPECT_TRUE(packets_.empty());
+
+    // Once the VQ becomes ready, no orphan OP_SHUTDOWN packets should flush.
+    vq_full_ = false;
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // Once OP_REQUEST has been transmitted, unplugging still emits OP_SHUTDOWN.
+    SocketPtr sock = Connect(kGuestPort, std::make_shared<SnapshottablePlug>(505));
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_REQUEST);
+    const uint32_t host_port = packets_[0].hdr.src_port;
+    packets_.clear();
+
+    sock.reset();
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_SHUTDOWN);
+    EXPECT_EQ(packets_[0].hdr.src_port, host_port);
+}
+
 TEST_F(VsockSnapshotFlagsTest, CorruptedSnapshotRejectedGracefully) {
     auto plug = std::make_shared<SnapshottablePlug>(/*tag=*/301);
     SocketPtr sock = Connect(kGuestPort, plug);
@@ -587,16 +624,419 @@ TEST_F(VsockTest, CreditStarvedStreamDoesNotBlockOtherStreamsAndResumesOnPiggyba
     goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
 
     EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
-    ASSERT_EQ(packets_.size(), 2U);
+    ASSERT_EQ(packets_.size(), 1U);
     EXPECT_EQ(packets_[0].hdr.src_port, starved_host_port);
-    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
-    EXPECT_EQ(packets_[1].hdr.src_port, starved_host_port);
-    EXPECT_EQ(packets_[1].hdr.op, VIRTIO_VSOCK_OP_RW);
-    EXPECT_EQ(packets_[1].payload, "89ABCDEF");
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[0].hdr.buf_alloc, kExpectedHostBufAlloc);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(guest_reply.size()));
+    EXPECT_EQ(packets_[0].payload, "89ABCDEF");
+
+    // guest_reply (2 bytes) met the scaled threshold for guest_buf_alloc=8
+    // (8 / 4 = 2), so OP_CREDIT_UPDATE was queued and suppressed by OP_RW;
+    // draining again must emit no leftover standalone OP_CREDIT_UPDATE.
+    packets_.clear();
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
 
     idle_socket.reset();
     active_socket.reset();
     starved_socket.reset();
+}
+
+TEST_F(VsockTest, CoalescesHostCreditUpdatesUntilThresholdOrCreditRequestOrOutgoingRw) {
+    std::string received;
+    SocketPtr socket = ConnectStream(kGuestPort, /*guest_buf_alloc=*/1U << 20, &received);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    auto send_guest_rw = [&](std::string_view chunk) {
+        struct virtio_vsock_hdr rw_hdr = {
+            .src_cid = kGuestCid,
+            .dst_cid = kHostCid,
+            .src_port = kGuestPort,
+            .dst_port = host_port,
+            .len = static_cast<uint32_t>(chunk.size()),
+            .type = VIRTIO_VSOCK_TYPE_STREAM,
+            .op = VIRTIO_VSOCK_OP_RW,
+            .flags = 0,
+            .buf_alloc = 1U << 20,
+            .fwd_cnt = 0,
+        };
+        void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+        ASSERT_NE(stream, nullptr);
+        const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(impl_, stream, chunk.data(),
+                                                                        chunk.size());
+        EXPECT_EQ(erase, 0);
+        goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+    };
+
+    // 1. Small 24-byte ADB A_OKAY replies below 256 KiB must not emit standalone
+    // OP_CREDIT_UPDATE packets, and outgoing OP_RW piggybacks fwd_cnt and resets
+    // the unadvertised byte counter.
+    const std::string adb_okay(24, 'K');
+    const std::string host_wrte(4096, 'W');
+    for (int i = 0; i < 32; ++i) {
+        send_guest_rw(adb_okay);
+        EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+        EXPECT_TRUE(packets_.empty());
+
+        socket->SendAsync(host_wrte.data(), host_wrte.size());
+        ASSERT_EQ(packets_.size(), 1U);
+        EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+        EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>((i + 1) * adb_okay.size()));
+        packets_.clear();
+    }
+
+    // 2. Streaming 64 KiB guest->host packets emit OP_CREDIT_UPDATE once 256 KiB
+    // of unadvertised RX payload has accumulated.
+    const uint32_t base_fwd = static_cast<uint32_t>(32 * adb_okay.size());
+    const std::string chunk_64kib(size_t{64} * 1024, 'P');
+    for (int i = 0; i < 3; ++i) {
+        send_guest_rw(chunk_64kib);
+        EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+        EXPECT_TRUE(packets_.empty());
+    }
+    send_guest_rw(chunk_64kib);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, base_fwd + 256U * 1024U);
+    packets_.clear();
+
+    // 3. Explicit VIRTIO_VSOCK_OP_CREDIT_REQUEST from guest always gets an
+    // immediate OP_CREDIT_UPDATE even below the 256 KiB threshold.
+    send_guest_rw(adb_okay);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    struct virtio_vsock_hdr req_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = host_port,
+        .len = 0,
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+        .flags = 0,
+        .buf_alloc = 1U << 20,
+        .fwd_cnt = 0,
+    };
+    goldfish_virtio_vsock_accept_guest_to_host_control(impl_, &req_hdr);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt,
+              base_fwd + 256U * 1024U + static_cast<uint32_t>(adb_okay.size()));
+
+    socket.reset();
+}
+
+TEST_F(VsockTest, AdvertisesCreditBeforeSmallGuestTxWindowStalls) {
+    // Android Common Kernels (CVE-2026-23086) cap guest TX credit to
+    // min(peer_buf_alloc, guest_buf_alloc) and never send OP_CREDIT_REQUEST.
+    constexpr uint32_t kSmallGuestBufAlloc = 64 * 1024;
+    std::string received;
+    SocketPtr socket = ConnectStream(kGuestPort, kSmallGuestBufAlloc, &received);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    const std::string chunk_16kib(size_t{16} * 1024, 'G');
+    bool advertised_before_exhaustion = false;
+    for (int i = 0; i < 4; ++i) {
+        struct virtio_vsock_hdr rw_hdr = {
+            .src_cid = kGuestCid,
+            .dst_cid = kHostCid,
+            .src_port = kGuestPort,
+            .dst_port = host_port,
+            .len = static_cast<uint32_t>(chunk_16kib.size()),
+            .type = VIRTIO_VSOCK_TYPE_STREAM,
+            .op = VIRTIO_VSOCK_OP_RW,
+            .flags = 0,
+            .buf_alloc = kSmallGuestBufAlloc,
+            .fwd_cnt = 0,
+        };
+        void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+        ASSERT_NE(stream, nullptr);
+        const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(
+                impl_, stream, chunk_16kib.data(), chunk_16kib.size());
+        EXPECT_EQ(erase, 0);
+        goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+        if (goldfish_virtio_vsock_handle_host_to_guest(impl_) != 0 && !packets_.empty() &&
+            packets_.back().hdr.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE) {
+            advertised_before_exhaustion = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(advertised_before_exhaustion);
+    socket.reset();
+}
+
+TEST_F(VsockTest, AdvertisesCreditWhenGuestShrinksBufAllocBelowUnadvertisedRx) {
+    std::string received;
+    SocketPtr socket = ConnectStream(kGuestPort, /*guest_buf_alloc=*/1U << 20, &received);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    const std::string chunk_100kib(size_t{100} * 1024, 'S');
+    struct virtio_vsock_hdr rw_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = host_port,
+        .len = static_cast<uint32_t>(chunk_100kib.size()),
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = 1U << 20,
+        .fwd_cnt = 0,
+    };
+    void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(
+            impl_, stream, chunk_100kib.data(), chunk_100kib.size());
+    EXPECT_EQ(erase, 0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    SendCreditUpdate(kGuestPort, host_port, /*buf_alloc=*/64 * 1024, /*fwd_cnt=*/0);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(chunk_100kib.size()));
+    socket.reset();
+}
+
+TEST_F(VsockTest, SuppressesQueuedCreditUpdateWhenOutgoingRwPiggybacksCredit) {
+    // Default Android VSOCK_DEFAULT_BUFFER_SIZE (256 KiB) scales the standalone
+    // credit-update threshold to 64 KiB, keeping >= 192 KiB of open headroom.
+    constexpr uint32_t kDefaultAndroidGuestBufAlloc = 256 * 1024;
+    std::string received;
+    SocketPtr socket = ConnectStream(kGuestPort, kDefaultAndroidGuestBufAlloc, &received);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    // Buffer an outgoing host->guest OP_RW while the virtqueue is full so
+    // will_send_rw is true once virtqueue space reopens.
+    vq_bytes_allowance_ = 0;
+    const std::string host_payload = "piggyback-credit";
+    socket->SendAsync(host_payload.data(), host_payload.size());
+    EXPECT_TRUE(packets_.empty());
+
+    // Receive 64 KiB (exactly 25% of 256 KiB) so VIRTIO_VSOCK_OP_CREDIT_UPDATE
+    // is queued in sendOpMask alongside the pending outgoing OP_RW.
+    const std::string guest_chunk(size_t{64} * 1024, 'R');
+    struct virtio_vsock_hdr rw_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = host_port,
+        .len = static_cast<uint32_t>(guest_chunk.size()),
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = kDefaultAndroidGuestBufAlloc,
+        .fwd_cnt = 0,
+    };
+    void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(
+            impl_, stream, guest_chunk.data(), guest_chunk.size());
+    EXPECT_EQ(erase, 0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+
+    // While the virtqueue is still full, OP_RW cannot send any bytes and the
+    // queued OP_CREDIT_UPDATE must remain pending rather than being dropped.
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // Reopen the virtqueue: OP_CREDIT_UPDATE is suppressed because OP_RW
+    // piggybacks buf_alloc and fwd_cnt, and no standalone OP_CREDIT_UPDATE
+    // remains queued afterward.
+    vq_bytes_allowance_ = SIZE_MAX;
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[0].hdr.buf_alloc, kExpectedHostBufAlloc);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(guest_chunk.size()));
+    EXPECT_EQ(packets_[0].payload, host_payload);
+
+    packets_.clear();
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // Verify the VQ-full preservation path explicitly: if OP_RW hits VQ-full
+    // (0 bytes sent) and guest credit then drops to 0 before the next drain,
+    // the preserved OP_CREDIT_UPDATE is still emitted standalone.
+    vq_bytes_allowance_ = 0;
+    socket->SendAsync(host_payload.data(), host_payload.size());
+    EXPECT_TRUE(packets_.empty());
+
+    stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    const int erase2 = goldfish_virtio_vsock_accept_guest_to_host_rw(
+            impl_, stream, guest_chunk.data(), guest_chunk.size());
+    EXPECT_EQ(erase2, 0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase2);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // Shrink guest buf_alloc to 0 so will_send_rw becomes false (buf_alloc=0
+    // uses the 256 KiB fallback threshold, so SendCreditUpdate itself will not
+    // re-queue OP_CREDIT_UPDATE for 64 KiB of unadvertised RX).
+    SendCreditUpdate(kGuestPort, host_port, /*buf_alloc=*/0, /*fwd_cnt=*/0);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(2 * guest_chunk.size()));
+    socket.reset();
+}
+
+TEST_F(VsockTest, PiggybackedRwResetsUnadvertisedRxAndClearsQueuedCreditUpdate) {
+    constexpr uint32_t kGuestBufAlloc = 256 * 1024;
+    constexpr size_t kThreshold = kGuestBufAlloc / 4;
+    SocketPtr socket = ConnectStream(kGuestPort, kGuestBufAlloc);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    auto send_guest_rw = [&](const std::string& chunk) {
+        struct virtio_vsock_hdr rw_hdr = {
+            .src_cid = kGuestCid,
+            .dst_cid = kHostCid,
+            .src_port = kGuestPort,
+            .dst_port = host_port,
+            .len = static_cast<uint32_t>(chunk.size()),
+            .type = VIRTIO_VSOCK_TYPE_STREAM,
+            .op = VIRTIO_VSOCK_OP_RW,
+            .flags = 0,
+            .buf_alloc = kGuestBufAlloc,
+            .fwd_cnt = 0,
+        };
+        void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+        ASSERT_NE(stream, nullptr);
+        const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(impl_, stream, chunk.data(),
+                                                                        chunk.size());
+        EXPECT_EQ(erase, 0);
+        goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+    };
+
+    // Reaching the threshold queues OP_CREDIT_UPDATE; the OP_RW sent in the same
+    // drain carries fwd_cnt instead.
+    send_guest_rw(std::string(kThreshold, 'R'));
+    const std::string wrte = "w";
+    socket->SendAsync(wrte.data(), wrte.size());
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(kThreshold));
+    packets_.clear();
+
+    // The piggybacked fwd_cnt restarted the unadvertised count.
+    send_guest_rw(std::string(kThreshold - 1, 'R'));
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // No stale OP_CREDIT_UPDATE stays queued: once guest credit is exhausted, a
+    // buffered host send must not emit a standalone update.
+    const std::string fill(kGuestBufAlloc, 'F');
+    socket->SendAsync(fill.data(), fill.size());
+    packets_.clear();
+    socket->SendAsync(wrte.data(), wrte.size());
+    EXPECT_TRUE(packets_.empty());
+    socket.reset();
+}
+
+TEST_F(VsockTest, ClampsTinyGuestBufAllocThresholdToOneByteWithoutPingPong) {
+    constexpr uint32_t kTinyGuestBufAlloc = 2;
+    std::string received;
+    SocketPtr socket = ConnectStream(kGuestPort, kTinyGuestBufAlloc, &received);
+    const uint32_t host_port = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    // With 0 unadvertised RX bytes, the 1-byte floor prevents OP_CREDIT_UPDATE
+    // ping-pong even when guest_buf_alloc / 4 truncates to 0.
+    SendCreditUpdate(kGuestPort, host_port, kTinyGuestBufAlloc, /*fwd_cnt=*/0);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+
+    // A single RX byte meets the 1-byte threshold floor and triggers an update.
+    const std::string one_byte = "X";
+    struct virtio_vsock_hdr rw_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = host_port,
+        .len = static_cast<uint32_t>(one_byte.size()),
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = kTinyGuestBufAlloc,
+        .fwd_cnt = 0,
+    };
+    void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(impl_, stream, one_byte.data(),
+                                                                    one_byte.size());
+    EXPECT_EQ(erase, 0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, 1U);
+
+    packets_.clear();
+    SendCreditUpdate(kGuestPort, host_port, kTinyGuestBufAlloc, /*fwd_cnt=*/0);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+    socket.reset();
+}
+
+TEST_F(VsockSnapshotFlagsTest, FirstGuestRxAfterSnapshotLoadAdvertisesCreditImmediately) {
+    auto plug = std::make_shared<SnapshottablePlug>(/*tag=*/501);
+    SocketPtr sock = Connect(kGuestPort, plug);
+    const uint32_t host_port = CompleteHandshake(kGuestPort, /*guest_buf_alloc=*/65536);
+    plug->SetSocket(std::move(sock));
+
+    QEMUFile snapshot;
+    ASSERT_EQ(goldfish_virtio_vsock_impl_save(impl_, &snapshot), 0);
+    packets_.clear();
+    ASSERT_EQ(goldfish_virtio_vsock_impl_load(impl_, &snapshot), 0);
+
+    const std::string tiny_chunk = "hi";
+    struct virtio_vsock_hdr rw_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = host_port,
+        .len = static_cast<uint32_t>(tiny_chunk.size()),
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = 65536,
+        .fwd_cnt = 0,
+    };
+    void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(goldfish_virtio_vsock_accept_guest_to_host_rw(impl_, stream, tiny_chunk.data(),
+                                                            tiny_chunk.size()),
+              0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, /*erase_stream=*/0);
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[0].hdr.buf_alloc, kExpectedHostBufAlloc);
+    EXPECT_EQ(packets_[0].hdr.fwd_cnt, static_cast<uint32_t>(tiny_chunk.size()));
+
+    // Normal coalescing resumes once the post-restore credit window is advertised.
+    packets_.clear();
+    stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(goldfish_virtio_vsock_accept_guest_to_host_rw(impl_, stream, tiny_chunk.data(),
+                                                            tiny_chunk.size()),
+              0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, /*erase_stream=*/0);
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
 }
 
 TEST_F(VsockTest, VqFullDuringMultiStreamSendResumesRemainingStreamsAndHandlesUnplugWhilePending) {
@@ -785,6 +1225,131 @@ TEST(VsockPortFwdTest, BindForwarderServerRejectsEmptyEndpoints) {
             [](std::shared_ptr<goldfish::async::AsyncSocket> /*socket*/) { return false; });
     EXPECT_EQ(bound.status().code(), absl::StatusCode::kInvalidArgument);
 }
+
+TEST(VsockPortFwdTest, ShouldProbeGuestPortRespectsWaitForBoot) {
+    int boot_checks = 0;
+    EXPECT_FALSE(ShouldProbeGuestPort(/*wait_for_boot=*/true, [&] {
+        ++boot_checks;
+        return false;
+    }));
+    EXPECT_EQ(boot_checks, 1);
+
+    EXPECT_TRUE(ShouldProbeGuestPort(/*wait_for_boot=*/true, [&] {
+        ++boot_checks;
+        return true;
+    }));
+    EXPECT_EQ(boot_checks, 2);
+
+    EXPECT_TRUE(ShouldProbeGuestPort(/*wait_for_boot=*/false, [&] {
+        ++boot_checks;
+        return false;
+    }));
+    EXPECT_EQ(boot_checks, 2);
+}
+
+TEST(VsockPortFwdTest, BuildForwarderServerAddressFormatsTcpAndUnix) {
+    EXPECT_EQ(BuildForwarderServerAddress(nullptr, 5555), "localhost:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("", 5555), "localhost:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("127.0.0.1", 5555), "127.0.0.1:5555");
+    EXPECT_EQ(BuildForwarderServerAddress("unix:/tmp/test.sock", 0), "unix:/tmp/test.sock");
+    EXPECT_EQ(BuildForwarderServerAddress("unix:@my_sock:5555", 0), "unix:@my_sock:5555");
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsParsesUnixFilesystemPath) {
+    auto endpoints = ResolveForwarderEndpoints("unix:/tmp/vsock_fwd_test.sock");
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    EXPECT_EQ(un_ep->Address(), "/tmp/vsock_fwd_test.sock");
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), "unix:/tmp/vsock_fwd_test.sock");
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsParsesUtf8UnixPath) {
+    const std::string utf8_path = "/tmp/vsock_caf\xc3\xa9.sock";
+    const std::string address = absl::StrCat("unix:", utf8_path);
+    auto endpoints = ResolveForwarderEndpoints(address);
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    EXPECT_EQ(un_ep->Address(), utf8_path);
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), address);
+}
+
+TEST(VsockPortFwdTest, ResolveForwarderEndpointsRejectsEmptyUnixPaths) {
+    EXPECT_EQ(ResolveForwarderEndpoints("unix:").status().code(),
+              absl::StatusCode::kInvalidArgument);
+#if defined(__linux__)
+    EXPECT_EQ(ResolveForwarderEndpoints("unix:@").status().code(),
+              absl::StatusCode::kInvalidArgument);
+#endif
+}
+
+#if defined(__linux__)
+TEST(VsockPortFwdTest, ResolveAndBindAbstractUnixSocket) {
+    const std::string sock_name =
+            absl::StrFormat("vsock_port_fwd_test_%d", static_cast<int>(getpid()));
+    const std::string address = absl::StrCat("unix:@", sock_name);
+
+    auto endpoints = ResolveForwarderEndpoints(address);
+    ASSERT_TRUE(endpoints.ok()) << endpoints.status();
+    ASSERT_EQ(endpoints->size(), 1U);
+    const auto* un_ep = std::get_if<goldfish::network::UnEndpoint>(&endpoints->front());
+    ASSERT_NE(un_ep, nullptr);
+    ASSERT_FALSE(un_ep->Address().empty());
+    EXPECT_EQ(un_ep->Address()[0], '\0');
+    EXPECT_EQ(un_ep->Address().substr(1), sock_name);
+    EXPECT_EQ(FormatForwarderEndpoint(endpoints->front()), address);
+
+    auto loop =
+            goldfish::async::ThreadedEventLoop::Create(goldfish::async::LibuvEventLoop::Create());
+    goldfish::async::LibuvAsyncSocketFactory factory;
+
+    absl::Notification accepted;
+    std::shared_ptr<goldfish::async::AsyncSocket> server_conn;
+    std::shared_ptr<goldfish::async::AsyncSocketServer> server;
+    ASSERT_TRUE(loop->PostAndWait([&]() -> absl::Status {
+                        auto bound = BindForwarderServer(
+                                factory, loop.get(), *endpoints, kGuestPort,
+                                [&](std::shared_ptr<goldfish::async::AsyncSocket> sock) {
+                                    server_conn = std::move(sock);
+                                    server_conn->SetOnReadCallbackNoFlowControl(
+                                            [](std::string_view, absl::Status) {});
+                                    accepted.Notify();
+                                    return true;
+                                });
+                        if (!bound.ok()) {
+                            return bound.status();
+                        }
+                        server = std::move(bound->server);
+                        return absl::OkStatus();
+                    }).ok());
+
+    absl::Notification client_connected;
+    std::shared_ptr<goldfish::async::AsyncSocket> client;
+    ASSERT_TRUE(loop->PostAndWait([&]() -> absl::Status {
+                        client = factory.CreateSocket(loop.get(), endpoints->front());
+                        client->SetOnReadCallbackNoFlowControl(
+                                [](std::string_view, absl::Status) {});
+                        client->SetOnConnectedCallback(
+                                [&](goldfish::async::AsyncSocket&, const absl::Status& status) {
+                                    EXPECT_TRUE(status.ok()) << status;
+                                    client_connected.Notify();
+                                });
+                        return client->Connect();
+                    }).ok());
+
+    ASSERT_TRUE(accepted.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    ASSERT_TRUE(client_connected.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+    loop->PostAndWait([&]() {
+            if (client) client->Close();
+            if (server_conn) server_conn->Close();
+            if (server) server->Close();
+        }).IgnoreError();
+}
+#endif
 
 }  // namespace
 }  // namespace goldfish::vsock

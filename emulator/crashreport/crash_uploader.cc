@@ -12,29 +12,12 @@
 
 #include "android/crashreport/crash_uploader.h"
 
-#include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
-#include "absl/log/check.h"
-#include "absl/log/log.h"
-#include "absl/strings/match.h"
-
-// Prevent mini_chromium's base/logging.h and base/check*.h (transitively
-// included by Crashpad headers) from redefining Abseil's LOG/VLOG/CHECK macros,
-// while preserving DCHECK_IS_ON() for Crashpad's InitializationStateDcheck ABI.
-#define MINI_CHROMIUM_BASE_LOGGING_H_   // NOLINT(readability-identifier-naming)
-#define MINI_CHROMIUM_BASE_CHECK_H_     // NOLINT(readability-identifier-naming)
-#define MINI_CHROMIUM_BASE_CHECK_OP_H_  // NOLINT(readability-identifier-naming)
-#if defined(NDEBUG)
-#define DCHECK_IS_ON() 0
-#else
-#define DCHECK_IS_ON() 1
-#endif
-
-#include "android/crashreport/minidump_scrubber.h"
 #include "base/strings/stringprintf.h"
 #include "client/crash_report_database.h"
 #include "handler/minidump_to_upload_parameters.h"
@@ -52,6 +35,16 @@
 #ifdef __APPLE__
 #include "handler/mac/file_limit_annotation.h"
 #endif
+
+// clang-format off
+#include "emulator/crashreport/undef_crashpad_logging_macros.h"
+// clang-format on
+
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "absl/strings/match.h"
+
+#include "android/crashreport/minidump_scrubber.h"
 
 using ::android::crashreport::UploadResult;
 using crashpad::CrashReportDatabase;
@@ -76,7 +69,8 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
     FileReader* reader = report->Reader();
     const FileOffset start_offset = reader->SeekGet();
     if (start_offset < 0) {
-        LOG(INFO) << "Incorrect start offeset";
+        LOG(WARNING) << "Failed to query initial file offset for crash report "
+                     << report->uuid.ToString() << "; skipping upload.";
         return UploadResult::kPermanentFailure;
     }
 
@@ -93,17 +87,29 @@ UploadResult UploadReport(const CrashReportDatabase::UploadReport* report,
         upload_start_offset = 0;
     }
 
-    // Ignore any errors that might occur when attempting to interpret the
-    // minidump file. This may result in its being uploaded with few or no
-    // parameters, but as long as there’s a dump file, the server can decide
-    // what to do with it.
+    // Fail closed if the minidump snapshot cannot be parsed—even when
+    // ANDROID_EMU_SCRUB_CRASH_PII=0—so an unparseable dump without verified
+    // upload_consent eligibility is never uploaded.
     ProcessSnapshotMinidump minidump_process_snapshot;
-    if (minidump_process_snapshot.Initialize(upload_reader)) {
-        parameters = BreakpadHTTPFormParametersFromMinidump(&minidump_process_snapshot);
+    if (!minidump_process_snapshot.Initialize(upload_reader)) {
+        LOG(WARNING) << "Failed to parse minidump snapshot for crash report "
+                     << report->uuid.ToString()
+                     << "; skipping upload because upload_consent eligibility cannot be verified.";
+        return UploadResult::kPermanentFailure;
+    }
+    parameters = BreakpadHTTPFormParametersFromMinidump(&minidump_process_snapshot);
+    if (!IsUploadEligible(parameters)) {
+        const auto it = parameters.find(std::string(kUploadConsentAnnotation));
+        const std::string_view tag =
+                it == parameters.end() ? "<missing>" : std::string_view(it->second);
+        LOG(INFO) << "Skipping upload of crash report " << report->uuid.ToString()
+                  << ": minidump upload_consent is '" << tag << "' (expected 'always' or 'ask').";
+        return UploadResult::kSkippedOptOut;
     }
 
     if (!upload_reader->SeekSet(upload_start_offset)) {
-        LOG(INFO) << "Unable to seek to start.";
+        LOG(WARNING) << "Failed to rewind crash report " << report->uuid.ToString() << " to offset "
+                     << upload_start_offset << " before building upload request; skipping upload.";
         return UploadResult::kPermanentFailure;
     }
 
@@ -193,8 +199,9 @@ UploadResult ProcessPendingReport(CrashReportDatabase* database,
     const CrashReportDatabase::OperationStatus status =
             database->GetReportForUploading(report.uuid, &upload_report);
     if (status != CrashReportDatabase::kNoError) {
-        std::cerr << "Bad news! " << report.uuid.ToString() << ", " << static_cast<int>(status)
-                  << "\n";
+        LOG(WARNING) << "Failed to open crash report " << report.uuid.ToString()
+                     << " for uploading (database OperationStatus=" << static_cast<int>(status)
+                     << ").";
         return UploadResult::kPermanentFailure;
     }
 
@@ -210,6 +217,11 @@ UploadResult ProcessPendingReport(CrashReportDatabase* database,
         upload_report.reset();
         database->SkipReportUpload(report.uuid,
                                    crashpad::Metrics::CrashSkippedReason::kPrepareForUploadFailed);
+        break;
+    case UploadResult::kSkippedOptOut:
+        upload_report.reset();
+        database->SkipReportUpload(report.uuid,
+                                   crashpad::Metrics::CrashSkippedReason::kUploadsDisabled);
         break;
     case UploadResult::kRetry:
         upload_report.reset();

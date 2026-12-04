@@ -211,19 +211,23 @@ static void gfxstream_cmd_create_resource_3d(VirtIOGPU* g, struct virtio_gpu_ctr
     QTAILQ_INSERT_HEAD(&g->reslist, res, next);
 }
 
-static uint32_t gfxstream_slot_hash(uint32_t resource_id) {
-    g_assert(resource_id != 0);
-    return resource_id % MAX_SLOTS;
-}
+QEMU_BUILD_BUG_ON(MAX_SLOTS != VIRTIO_GPU_SLOT_INDEX_CAPACITY);
 
 static void gfxstream_map_slot_noassert(VirtIOGPUGfxstream* vgr, struct MemoryRegionInfo* slot,
                                         uint32_t resource_id, hwaddr offset, void* ptr,
                                         uint64_t size) {
     VirtIOGPUBase* vb = VIRTIO_GPU_BASE(vgr);
+    uint32_t slot_idx;
+    bool indexed;
 
+    g_assert(slot >= vgr->memory_regions && slot < vgr->memory_regions + MAX_SLOTS);
+    slot_idx = (uint32_t)(slot - vgr->memory_regions);
     g_assert(resource_id != 0);
     g_assert(slot->mr.container == NULL);
     g_assert(vgr->num_mapped_slots < MAX_SLOTS);
+
+    indexed = VirtioGpuSlotIndexInsertAt(&vgr->slot_index, slot_idx, resource_id, offset, size);
+    g_assert(indexed);
 
     memory_region_init_ram_ptr(&slot->mr, OBJECT(vgr), "blob", size, ptr);
     memory_region_add_subregion(&vb->hostmem, offset, &slot->mr);
@@ -241,46 +245,63 @@ static void gfxstream_map_slot(VirtIOGPUGfxstream* vgr, struct MemoryRegionInfo*
 static void gfxstream_unmap_slot(VirtIOGPUGfxstream* vgr, struct MemoryRegionInfo* slot) {
     VirtIOGPUBase* vb = VIRTIO_GPU_BASE(vgr);
 
+    g_assert(slot >= vgr->memory_regions && slot < vgr->memory_regions + MAX_SLOTS);
     if (slot->mr.container == &vb->hostmem) {
+        int32_t removed_slot;
+
         memory_region_del_subregion(&vb->hostmem, &slot->mr);
         object_unparent(OBJECT(&slot->mr));
         g_assert(vgr->num_mapped_slots > 0);
         vgr->num_mapped_slots--;
+        removed_slot = VirtioGpuSlotIndexRemove(&vgr->slot_index, slot->resource_id);
+        g_assert(removed_slot == (int32_t)(slot - vgr->memory_regions));
     }
     slot->resource_id = 0;
 }
 
 static void gfxstream_unmap_all_slots(VirtIOGPUGfxstream* vgr) {
     memory_region_transaction_begin();
-    for (int slot = 0; slot < MAX_SLOTS; slot++) {
-        gfxstream_unmap_slot(vgr, &vgr->memory_regions[slot]);
+    while (vgr->slot_index.num_mapped > 0) {
+        uint32_t before = vgr->slot_index.num_mapped;
+        uint32_t slot_idx = vgr->slot_index.active_slots[before - 1].slot;
+
+        gfxstream_unmap_slot(vgr, &vgr->memory_regions[slot_idx]);
+        /*
+         * gfxstream_unmap_slot() only takes a slot out of slot_index when its
+         * region is attached to hostmem.  If slot_index ever lists a slot that
+         * is not attached, this loop cannot make progress: fail here instead
+         * of spinning forever with the BQL held.
+         */
+        g_assert(vgr->slot_index.num_mapped < before);
+    }
+    if (vgr->restore_incomplete) {
+        for (int slot = 0; slot < MAX_SLOTS; slot++) {
+            gfxstream_unmap_slot(vgr, &vgr->memory_regions[slot]);
+        }
     }
     memory_region_transaction_commit();
     g_assert(vgr->num_mapped_slots == 0);
+    g_assert(vgr->slot_index.num_mapped == 0);
 }
 
 static bool gfxstream_unmap_resource_slot(VirtIOGPUGfxstream* vgr, uint32_t resource_id,
                                           bool unmap_in_gfxstream) {
-    uint32_t i = gfxstream_slot_hash(resource_id);
-
-    for (uint32_t n = MAX_SLOTS; n; --n, i = (i + 1) % MAX_SLOTS) {
-        if (vgr->memory_regions[i].resource_id != resource_id) {
-            continue;
-        }
-
-        gfxstream_unmap_slot(vgr, &vgr->memory_regions[i]);
-        if (unmap_in_gfxstream && vgr->gfxstream) {
-            int32_t unmap_res = gfxstream_resource_unmap(vgr->gfxstream, resource_id);
-            if (unmap_res != 0) {
-                warn_report("%s: gfxstream_resource_unmap(%" PRIu32
-                            ") returned "
-                            "%" PRIi32,
-                            __func__, resource_id, unmap_res);
-            }
-        }
-        return true;
+    int32_t slot_idx = VirtioGpuSlotIndexFind(&vgr->slot_index, resource_id);
+    if (slot_idx < 0) {
+        return false;
     }
-    return false;
+
+    gfxstream_unmap_slot(vgr, &vgr->memory_regions[slot_idx]);
+    if (unmap_in_gfxstream && vgr->gfxstream) {
+        int32_t unmap_res = gfxstream_resource_unmap(vgr->gfxstream, resource_id);
+        if (unmap_res != 0) {
+            warn_report("%s: gfxstream_resource_unmap(%" PRIu32
+                        ") returned "
+                        "%" PRIi32,
+                        __func__, resource_id, unmap_res);
+        }
+    }
+    return true;
 }
 
 /*
@@ -954,49 +975,27 @@ static void gfxstream_cmd_resource_create_blob(VirtIOGPU* g, struct virtio_gpu_c
 
 static struct MemoryRegionInfo* gfxstream_find_resource_slot(VirtIOGPUGfxstream* vgr,
                                                              uint32_t resource_id) {
-    uint32_t i = gfxstream_slot_hash(resource_id);
-
-    for (uint32_t n = MAX_SLOTS; n; --n, i = (i + 1) % MAX_SLOTS) {
-        if (vgr->memory_regions[i].resource_id == resource_id) {
-            return &vgr->memory_regions[i];
-        }
+    int32_t slot_idx = VirtioGpuSlotIndexFind(&vgr->slot_index, resource_id);
+    if (slot_idx < 0) {
+        return NULL;
     }
-    return NULL;
+    return &vgr->memory_regions[slot_idx];
 }
 
 static bool gfxstream_bar_range_valid(VirtIOGPUGfxstream* vgr, hwaddr offset, uint64_t size) {
     VirtIOGPUBase* vb = VIRTIO_GPU_BASE(vgr);
-    uint64_t bar_size, end;
 
-    if (!virtio_gpu_hostmem_enabled(vb->conf) || size == 0) {
+    if (!virtio_gpu_hostmem_enabled(vb->conf)) {
         return false;
     }
-    bar_size = memory_region_size(&vb->hostmem);
-    if (offset > bar_size || size > bar_size - offset) {
-        return false;
-    }
-    end = offset + size;
-
-    for (int i = 0; i < MAX_SLOTS; i++) {
-        struct MemoryRegionInfo* entry = &vgr->memory_regions[i];
-        uint64_t entry_end;
-
-        if (entry->resource_id == 0 || entry->mr.container != &vb->hostmem) {
-            continue;
-        }
-        entry_end = entry->offset + memory_region_size(&entry->mr);
-        if (offset < entry_end && entry->offset < end) {
-            return false;
-        }
-    }
-    return true;
+    return VirtioGpuSlotIndexBarRangeValid(&vgr->slot_index, memory_region_size(&vb->hostmem),
+                                           offset, size);
 }
 
 static void gfxstream_cmd_resource_map_blob(VirtIOGPU* g, struct virtio_gpu_ctrl_command* cmd) {
     int32_t result;
     uint32_t map_info = 0;
-    uint32_t slot = 0;
-    uint32_t i;
+    int32_t slot_idx;
     struct virtio_gpu_simple_resource* res;
     struct gfxstream_mapping mapping = {0};
     struct virtio_gpu_resource_map_blob mblob;
@@ -1044,23 +1043,15 @@ static void gfxstream_cmd_resource_map_blob(VirtIOGPU* g, struct virtio_gpu_ctrl
      * It is highly unlikely to happen in practice and doesn't affect known
      * use cases. However, it should be fixed and is noted here for posterity.
      */
-    i = gfxstream_slot_hash(mblob.resource_id);
-    for (slot = 0; slot < MAX_SLOTS; slot++, i = (i + 1) % MAX_SLOTS) {
-        struct MemoryRegionInfo* entry = &vr->memory_regions[i];
-        if (entry->resource_id != 0) {
-            continue;
-        }
-
-        gfxstream_map_slot(vr, entry, mblob.resource_id, mblob.offset, mapping.ptr, mapping.size);
-        break;
-    }
-
-    if (slot >= MAX_SLOTS) {
+    slot_idx = VirtioGpuSlotIndexAllocFreeSlot(&vr->slot_index, mblob.resource_id);
+    if (slot_idx < 0) {
         result = gfxstream_resource_unmap(vr->gfxstream, mblob.resource_id);
         CHECK(!result, cmd);
+        CHECK_ERR(false, cmd, VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
     }
 
-    CHECK_ERR(slot < MAX_SLOTS, cmd, VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+    gfxstream_map_slot(vr, &vr->memory_regions[slot_idx], mblob.resource_id, mblob.offset,
+                       mapping.ptr, mapping.size);
 
     resp.hdr.type = VIRTIO_GPU_RESP_OK_MAP_INFO;
     virtio_gpu_ctrl_response(g, cmd, &resp.hdr, sizeof(resp));
@@ -1491,6 +1482,7 @@ static void virtio_gpu_gfxstream_realize(DeviceState* qdev, Error** errp) {
     return;
 #endif
 
+    VirtioGpuSlotIndexInit(&vr->slot_index);
     QSLIST_INIT(&vr->async_signaled_fenceq);
     /*
      * The fence BH must live on the main AioContext, not the iohandler
@@ -1929,12 +1921,32 @@ static void gfxstream_verify_memory_slots(VirtIOGPU* g, VirtIOGPUGfxstream* vgr,
 
     for (int i = 0; i < MAX_SLOTS; i++) {
         struct MemoryRegionInfo* s1 = &vgr->memory_regions[i];
+        bool mr_attached = (s1->mr.container == &vb->hostmem);
+        bool bitmap_used = VirtioGpuSlotIndexIsSlotUsed(&vgr->slot_index, (uint32_t)i);
+
+        if (bitmap_used != mr_attached) {
+            gfxstream_report_violation(
+                    phase, violations, "SLOT-INDEX-SYNC",
+                    "slot %d bitmap_used=%d disagrees with hostmem_attached=%d (res=%u)", i,
+                    bitmap_used, mr_attached, s1->resource_id);
+        }
         if (s1->resource_id == 0) {
             if (s1->mr.container != NULL) {
                 gfxstream_report_violation(phase, violations, "SLOT-UNUSED-CLEAN",
                                            "unused slot %d still attached to container", i);
             }
             continue;
+        }
+        if (mr_attached) {
+            int32_t indexed_slot = VirtioGpuSlotIndexFind(&vgr->slot_index, s1->resource_id);
+
+            if (indexed_slot != i) {
+                gfxstream_report_violation(
+                        phase, violations, "SLOT-INDEX-SYNC",
+                        "resource %u missing or misrouted in slot_index (got %" PRIi32
+                        ", expected %d)",
+                        s1->resource_id, indexed_slot, i);
+            }
         }
         counted_slots++;
         if (check_empty) {
@@ -1972,6 +1984,17 @@ static void gfxstream_verify_memory_slots(VirtIOGPU* g, VirtIOGPUGfxstream* vgr,
         gfxstream_report_violation(phase, violations, "SLOT-USED-VALID",
                                    "num_mapped_slots (%u) != active slots (%u)",
                                    vgr->num_mapped_slots, counted_slots);
+    }
+    if (vgr->slot_index.num_mapped != vgr->num_mapped_slots) {
+        gfxstream_report_violation(phase, violations, "SLOT-INDEX-SYNC",
+                                   "slot_index.num_mapped (%u) != num_mapped_slots (%u)",
+                                   vgr->slot_index.num_mapped, vgr->num_mapped_slots);
+    }
+    if (!VirtioGpuSlotIndexVerify(&vgr->slot_index)) {
+        gfxstream_report_violation(phase, violations, "SLOT-INDEX-SYNC",
+                                   "slot_index fails VirtioGpuSlotIndexVerify(): its hash table, "
+                                   "bitmap and active-slot table disagree (num_mapped=%u)",
+                                   vgr->slot_index.num_mapped);
     }
 }
 
@@ -2683,13 +2706,12 @@ static int virtio_gpu_gfxstream_restore_mappings(VirtIOGPU* g) {
             return -EINVAL;
         }
 
-        for (int prev = 0; prev < slot; prev++) {
-            if (vr->memory_regions[prev].resource_id == resource_id) {
-                error_report("Duplicate mapped resource ID %u in slots %d and %d.", resource_id,
-                             prev, slot);
-                memory_region_transaction_commit();
-                return -EINVAL;
-            }
+        int32_t prev_slot = VirtioGpuSlotIndexFind(&vr->slot_index, resource_id);
+        if (prev_slot >= 0) {
+            error_report("Duplicate mapped resource ID %u in slots %d and %d.", resource_id,
+                         prev_slot, slot);
+            memory_region_transaction_commit();
+            return -EINVAL;
         }
 
         hwaddr saved_offset = vr->memory_regions[slot].offset;
@@ -3253,11 +3275,7 @@ static void hmp_info_virtio_gpu_gfxstream(Monitor* mon, const QDict* qdict) {
          af = af->next.sle_next) {
         num_async++;
     }
-    for (int i = 0; i < MAX_SLOTS; i++) {
-        if (vgr->memory_regions[i].resource_id != 0) {
-            num_slots++;
-        }
-    }
+    num_slots = vgr->num_mapped_slots;
 
     gfxstream_verify_lifetime(vgr, GFXSTREAM_VERIFY_PRE_RESET, &violations);
     gfxstream_verify_queues_and_fences(g, vgr, GFXSTREAM_VERIFY_PRE_RESET, &violations);

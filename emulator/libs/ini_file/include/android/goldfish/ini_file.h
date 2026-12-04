@@ -21,6 +21,7 @@
 #include "absl/container/linked_hash_map.h"
 
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 
@@ -111,13 +112,11 @@ class IniFile final {
     bool GetBool(std::string_view key, const char* default_value) const {
         return GetBool(key, std::string_view(default_value));
     }
-    // Parses a string as disk size. The serialized format is [0-9]+[kKmMgG].
-    // The
-    // suffixes correspond to KiB, MiB and GiB multipliers.
-    // Note: We consider 1K = 1024, not 1000.
-    base::StorageCapacity GetDiskSize(std::string_view key,
-                                      base::StorageCapacity default_value) const;
-    base::StorageCapacity GetDiskSize(std::string_view key, std::string_view default_value) const;
+    // Parses a string as disk size. Supported suffixes are B, K/KB/KiB,
+    // M/MB/MiB, G/GB/GiB, and T/TB/TiB (case-insensitive, using binary 1024
+    // multiples). Bare numbers without a suffix are interpreted in `default_unit`.
+    base::StorageCapacity GetDiskSize(std::string_view key, base::StorageCapacity default_value,
+                                      base::StorageCapacity::Unit default_unit) const;
 
     // ///////////////////// Value Setters
     // //////////////////////////////////////
@@ -155,7 +154,7 @@ class IniFile final {
         } else if constexpr (std::is_same_v<T, bool>) {
             return GetBool(key, def);
         } else if constexpr (std::is_same_v<T, base::StorageCapacity>) {
-            return GetDiskSize(key, def);
+            return GetDiskSize(key, def, base::StorageCapacity::Unit::kB);
         } else {
             static_assert(
                     "Unsupported type for Avd::get. Supported types are: "

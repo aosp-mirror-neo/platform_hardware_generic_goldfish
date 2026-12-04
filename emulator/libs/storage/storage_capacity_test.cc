@@ -246,5 +246,82 @@ TEST(StorageCapacityTest, UnknownLabelErrorMessage) {
     EXPECT_EQ(result.status().message(), "Unknown label in: 123X");
 }
 
+TEST(StorageCapacityTest, ParseWithDefaultUnit) {
+    absl::StatusOr<StorageCapacity> bare_mib =
+            StorageCapacity::Parse("2048", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(bare_mib.ok());
+    EXPECT_EQ(*bare_mib, 2048_MiB);
+
+    absl::StatusOr<StorageCapacity> zero_mib =
+            StorageCapacity::Parse("0", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(zero_mib.ok());
+    EXPECT_EQ(*zero_mib, 0_B);
+
+    absl::StatusOr<StorageCapacity> bare_kib =
+            StorageCapacity::Parse("64", StorageCapacity::Unit::kKiB);
+    ASSERT_TRUE(bare_kib.ok());
+    EXPECT_EQ(*bare_kib, 64_KiB);
+
+    absl::StatusOr<StorageCapacity> bare_gib =
+            StorageCapacity::Parse("4", StorageCapacity::Unit::kGiB);
+    ASSERT_TRUE(bare_gib.ok());
+    EXPECT_EQ(*bare_gib, 4_GiB);
+
+    absl::StatusOr<StorageCapacity> bare_tib =
+            StorageCapacity::Parse("2", StorageCapacity::Unit::kTiB);
+    ASSERT_TRUE(bare_tib.ok());
+    EXPECT_EQ(*bare_tib, 2_TiB);
+
+    // Explicit suffixes override default_unit.
+    absl::StatusOr<StorageCapacity> explicit_b =
+            StorageCapacity::Parse("1024B", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_b.ok());
+    EXPECT_EQ(*explicit_b, 1024_B);
+
+    absl::StatusOr<StorageCapacity> explicit_k =
+            StorageCapacity::Parse("512K", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_k.ok());
+    EXPECT_EQ(*explicit_k, 512_KiB);
+
+    absl::StatusOr<StorageCapacity> explicit_m =
+            StorageCapacity::Parse("256m", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_m.ok());
+    EXPECT_EQ(*explicit_m, 256_MiB);
+
+    absl::StatusOr<StorageCapacity> explicit_g =
+            StorageCapacity::Parse("4G", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_g.ok());
+    EXPECT_EQ(*explicit_g, 4_GiB);
+
+    absl::StatusOr<StorageCapacity> explicit_gib =
+            StorageCapacity::Parse("4GiB", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_gib.ok());
+    EXPECT_EQ(*explicit_gib, 4_GiB);
+
+    absl::StatusOr<StorageCapacity> explicit_t =
+            StorageCapacity::Parse("1T", StorageCapacity::Unit::kMiB);
+    ASSERT_TRUE(explicit_t.ok());
+    EXPECT_EQ(*explicit_t, 1_TiB);
+}
+
+TEST(StorageCapacityTest, ParseWithDefaultUnitRejectsOverflowAndInvalidInput) {
+    absl::StatusOr<StorageCapacity> overflow =
+            StorageCapacity::Parse("16777216", StorageCapacity::Unit::kTiB);
+    ASSERT_FALSE(overflow.ok());
+    EXPECT_EQ(overflow.status().code(), absl::StatusCode::kInvalidArgument);
+
+    absl::StatusOr<StorageCapacity> max_tib =
+            StorageCapacity::Parse("16777215", StorageCapacity::Unit::kTiB);
+    ASSERT_TRUE(max_tib.ok());
+    EXPECT_EQ(max_tib->TiB(), 16777215ULL);
+
+    for (const std::string_view input : {"", "-512", "1.5G", "2048MBx"}) {
+        absl::StatusOr<StorageCapacity> result =
+                StorageCapacity::Parse(input, StorageCapacity::Unit::kMiB);
+        ASSERT_FALSE(result.ok()) << "Expected failure for input: " << input;
+        EXPECT_EQ(result.status().code(), absl::StatusCode::kInvalidArgument);
+    }
+}
+
 }  // namespace
 }  // namespace android::base

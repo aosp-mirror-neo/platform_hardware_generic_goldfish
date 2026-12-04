@@ -63,6 +63,7 @@ typedef struct CameraImageProviderStreamCaptureInfo {
     const void* bufOpaque; /* sink specific buffer argument */
 } CameraImageProviderStreamCaptureInfo;
 
+/* Returns 0 on success, or non-zero on error to abort capture. */
 typedef int (*CameraImageProviderStreamCaptureSink)(void* sinkOpaque,
                                                     const CameraImageProviderStreamCaptureInfo* sci,
                                                     const void* framebuffer,

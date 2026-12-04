@@ -279,7 +279,7 @@ static void help_sysdir(stralloc_t* out) {
     PRINTF("  use '-sysdir <dir>' to specify a directory where system read-only\n"
            "  image files will be searched. on this system, the default directory is:\n\n"
            "      %s\n\n",
-           android::goldfish::ConfigDirs::GetSdkRootDirectoryByEnv().c_str());
+           android::goldfish::ConfigDirs::GetSdkRootDirectoryByEnv().string().c_str());
 
     PRINTF("  see '-help-disk-images' for more information about disk image files\n\n");
 }
@@ -288,7 +288,7 @@ static void help_datadir(stralloc_t* out) {
     PRINTF("  use '-datadir <dir>' to specify a directory where writable image files\n"
            "  will be searched. on this system, the default directory is:\n\n"
            "      %s\n\n",
-           android::goldfish::ConfigDirs::GetUserDirectory().c_str());
+           android::goldfish::ConfigDirs::GetUserDirectory().string().c_str());
 
     PRINTF("  see '-help-disk-images' for more information about disk image files\n\n");
 }
@@ -751,6 +751,15 @@ static void help_ports(stralloc_t* out) {
            "  If both ports aren't available on startup, the emulator will exit.\n\n");
 }
 
+static void help_ports_search_range(stralloc_t* out) {  // NOLINT(readability-identifier-naming)
+    PRINTF("  the '-ports-search-range <start>,<end>' option sets the half-open TCP port\n"
+           "  range [start, end) searched for a free console/ADB port pair when\n"
+           "  neither '-port' nor '-ports' is specified (default 5554,5585).\n"
+           "  The emulator tries console ports starting from <start> in increments of\n"
+           "  two while strictly less than <end>, reserving the chosen port (<console>)\n"
+           "  for the console and <console>+1 for ADB.\n\n");
+}
+
 static void help_modem_simulator_port(stralloc_t* out) {
     PRINTF("  by default the emulator tries to bind a free port for modem simulator.\n\n"
 
@@ -1140,15 +1149,13 @@ static void help_shared_net_id(stralloc_t* out) {
 }
 
 static void help_gpu(stralloc_t* out) {
-    PRINTF("  Use -gpu <mode> to override the mode of hardware OpenGL ES emulation\n"
+    PRINTF("  Use -gpu <mode> to override the mode of hardware graphics emulation\n"
            "  indicated by the AVD. The following <mode> values should cover most\n"
            "  use cases:\n\n"
 
            "     auto (default)       -> Auto-select the renderer.\n"
-           "     host                 -> Use the host system's OpenGL driver.\n"
-           "     lavapipe             -> Use Lavapipe software renderer.\n"
-           "     swiftshader          -> Use SwiftShader software renderer. (Deprecated)\n"
-           "     swangle              -> Use ANGLE with swiftshader. (Deprecated)\n"
+           "     host                 -> Use the host system's graphics driver.\n"
+           "     software             -> Use the default software renderer.\n"
            "\n");
 }
 
@@ -1418,12 +1425,20 @@ static void help_no_mouse_reposition(stralloc_t* out) {
            "  like VNC or Chrome remote desktop.\n");
 }
 
-static void help_no_guest_angle(stralloc_t* out) {
-    PRINTF(" Disables ANGLE as the guest system GLES driver.\n");
-}
-
 static void help_no_vulkan_composition(stralloc_t* out) {
     PRINTF(" Disables Vulkan host compositon.\n");
+}
+
+static void help_no_hw_video_decode(stralloc_t* out) {
+    PRINTF(" Decode and encode guest video (the\n"
+           " c2.goldfish.{h264,hevc,vp8,vp9,av1}.{decoder,encoder} components) on the host CPU\n"
+           " instead of the host GPU. By default the host codecs use the platform's video\n"
+           " engine when it is available (VideoToolbox on macOS, D3D11VA/Media Foundation or\n"
+           " NVDEC/NVENC on Windows, NVDEC/NVENC or VAAPI on Linux) and fall back to software\n"
+           " decoding/encoding otherwise. The environment variable\n"
+           " ANDROID_EMU_MEDIA_HW_DECODE=0 or =1 overrides this flag for both hardware video\n"
+           " decoders and encoders; ANDROID_EMU_VAAPI_DEVICE selects the VAAPI render node on\n"
+           " Linux.\n");
 }
 
 static void help_systemui_renderer(stralloc_t* out) {
@@ -1589,7 +1604,7 @@ static void help_android_serialno(stralloc_t* out) {
     PRINTF(" Set the customized android serial number. The value of this field "
            "must "
            " be encodable as 7-bit ASCII and match the regular expression "
-           "\"^[a-zA-Z0-9._-,]+$\". \n\n");
+           "\"^[a-zA-Z0-9._,-]+$\". \n\n");
 }
 
 static void help_vmodule(stralloc_t* out) {
@@ -1653,7 +1668,6 @@ static void help_vmodule(stralloc_t* out) {
 #define help_no_netsim_modem NULL         // NOLINT(readability-identifier-naming)
 #define help_netsim_stdout NULL           // NOLINT(readability-identifier-naming)
 #define help_netsim_startup_timeout NULL  // NOLINT(readability-identifier-naming)
-#define help_fishtank_stdout NULL         // NOLINT(readability-identifier-naming)
 #define help_verbose_grpc NULL            // NOLINT(readability-identifier-naming)
 #define help_strict_snapshot_load NULL    // NOLINT(readability-identifier-naming)
 #define help_V NULL                       // NOLINT(readability-identifier-naming)

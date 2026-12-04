@@ -41,18 +41,29 @@ constexpr bool IsGoldfishGpuVulkanSupported(uint32_t guest_api_level) {
            guest_api_level <= kMaxGoldfishGpuVulkanApiLevel;
 }
 
-// Maps the ANDROID_EMU_RENDERER value to the gfxstream backend. Every software
-// mode resolves to lavapipe (SwiftShader is being removed, b/570473107), and
-// host GPU is not wired up on the goldfish_pipe path below API 37 yet, so it
-// falls back to lavapipe with a warning instead of silently changing the mode.
-// An empty value selects lavapipe.
+// Maps the ANDROID_EMU_RENDERER value to the gfxstream backend. "host" and "on"
+// select SELECTED_RENDERER_HOST; deprecated SwiftShader values and empty or
+// unrecognized values resolve to lavapipe (SwiftShader is being removed,
+// b/570473107).
 SelectedRenderer ParseRendererBackend(std::string_view env_value);
 
-// Fills `features` with the goldfish_pipe defaults (host GLES + host Vulkan on
-// API 31..36, HostComposition, BAR 1 DMA through goldfish_address_space) and
-// then applies `renderer_features`, a ','/';'-separated list of
-// "<FeatureName>:enabled|disabled" entries.
-// `egl_on_egl` is the ANDROID_EGL_ON_EGL=1 switch.
+/// Fills `features` with the goldfish_pipe defaults (host GLES + host Vulkan on
+/// API 31..36, HostComposition, BAR 1 DMA through goldfish_address_space) and
+/// then applies `renderer_features`, a ','/';'-separated list of
+/// `"<FeatureName>:enabled|disabled"` entries.
+///
+/// On API 31..36 with Vulkan enabled, `GuestVulkanOnly`,
+/// `VulkanNativeSwapchain`, and `VulkanSnapshots` may be enabled via
+/// `renderer_features`. Requesting any of them while `Vulkan` is disabled
+/// (either via API-level gating or `Vulkan:disabled`) logs a warning and forces
+/// them off, returning `absl::OkStatus()` rather than an error.
+///
+/// @param renderer_features Optional ','/';'-separated feature override string.
+/// @param egl_on_egl Whether the `ANDROID_EGL_ON_EGL=1` switch is set.
+/// @param features Output feature set populated by this function.
+/// @param guest_api_level Guest Android API level used to gate host Vulkan.
+/// @return `absl::OkStatus()` on success, or an error status if a feature
+///     entry in `renderer_features` is malformed or unrecognized.
 absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl,
                              gfxstream::host::FeatureSet* features, uint32_t guest_api_level);
 

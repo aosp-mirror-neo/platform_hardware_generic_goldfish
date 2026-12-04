@@ -440,4 +440,57 @@ TEST_F(FoldableSensorServiceTest, SetPostureRejectsPostureMissingFromHingeConfig
               ::goldfish::sensors::FoldablePostures::kOpened);
 }
 
+TEST_F(SensorServiceTest, SetPhysicalModelRejectsFoldableTargetsOnNonFoldable) {
+    for (const auto target :
+         {PhysicalModelValue::POSTURE, PhysicalModelValue::HINGE_ANGLE0}) {
+        PhysicalModelValue request;
+        request.set_target(target);
+        request.mutable_value()->add_data(1.0F);
+        Empty reply;
+        auto context = getContextWithTimeout();
+        const Status status = mStub->setPhysicalModel(context.get(), request, &reply);
+        EXPECT_EQ(status.error_code(), StatusCode::FAILED_PRECONDITION);
+        EXPECT_THAT(status.error_message(), HasSubstr("Device is not foldable"));
+    }
+}
+
+class ResizableSensorServiceTest : public FoldableSensorServiceTest {
+  protected:
+    void ConfigureHardware(android::goldfish::HardwareConfig& hw) override {
+        FoldableSensorServiceTest::ConfigureHardware(hw);
+        hw.hw_resizable_configs =
+                "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+        hw.hw_sensor_hinge_resizable_config = 1;
+    }
+};
+
+TEST_F(ResizableSensorServiceTest, GatesPostureAndPhysicalModelByDisplayMode) {
+    ASSERT_TRUE(physical_model_->HasFoldableModel());
+    ASSERT_FALSE(physical_model_->IsFoldableActive());
+
+    // Inactive in PHONE mode (0).
+    const Status inactive_posture = SetPosture(Posture::POSTURE_CLOSED);
+    EXPECT_EQ(inactive_posture.error_code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_THAT(inactive_posture.error_message(), HasSubstr("inactive in the current display mode"));
+
+    PhysicalModelValue req;
+    req.set_target(PhysicalModelValue::HINGE_ANGLE0);
+    req.mutable_value()->add_data(45.0F);
+    Empty reply;
+    auto ctx1 = getContextWithTimeout();
+    const Status inactive_hinge = mStub->setPhysicalModel(ctx1.get(), req, &reply);
+    EXPECT_EQ(inactive_hinge.error_code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_THAT(inactive_hinge.error_message(), HasSubstr("inactive in the current display mode"));
+
+    // Active in FOLDABLE mode (1).
+    physical_model_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable);
+    EXPECT_TRUE(SetPosture(Posture::POSTURE_CLOSED).ok());
+    auto ctx2 = getContextWithTimeout();
+    EXPECT_TRUE(mStub->setPhysicalModel(ctx2.get(), req, &reply).ok());
+
+    // Inactive again in TABLET mode (2).
+    physical_model_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
+    EXPECT_EQ(SetPosture(Posture::POSTURE_OPENED).error_code(), StatusCode::FAILED_PRECONDITION);
+}
+
 }  // namespace android::emulation::control

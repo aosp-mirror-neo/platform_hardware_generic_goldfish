@@ -1,4 +1,17 @@
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+py_library(
+    name = "windows_pe_deps",
+    srcs = ["windows_pe_deps.py"],
+    deps = ["@pypi_aemu//pefile"],
+)
+
+py_test(
+    name = "windows_pe_deps_test",
+    size = "small",
+    srcs = ["windows_pe_deps_test.py"],
+    deps = [":windows_pe_deps"],
+)
 
 filegroup(
     name = "expected_contents",
@@ -15,16 +28,6 @@ filegroup(
     }),
 )
 
-filegroup(
-    name = "expected_contents_internal",
-    srcs = select({
-        "@platforms//os:linux": [
-            "testdata/release_zip_emulator_linux_internal_x64.txt",
-        ],
-        "//conditions:default": [],
-    }),
-)
-
 py_test(
     name = "release_zip_test",
     size = "medium",
@@ -34,13 +37,19 @@ py_test(
         "$(rlocationpath //emulator:release)",
         "--expected_path",
         "$(rlocationpath :expected_contents)",
-    ],
+    ] + select({
+        "//emulator/tools:dbg": ["--allow_debug_crt"],
+        "//conditions:default": [],
+    }),
     data = [
         ":expected_contents",
         "//emulator:release",
     ],
     tags = ["manual"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":windows_pe_deps",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 py_test(
@@ -51,14 +60,17 @@ py_test(
         "--release_zip_path",
         "$(rlocationpath //emulator:release_internal)",
         "--expected_path",
-        "$(rlocationpath :expected_contents_internal)",
+        "$(rlocationpath :expected_contents)",
     ],
     data = [
-        ":expected_contents_internal",
+        ":expected_contents",
         "//emulator:release_internal",
     ],
     main = "release_zip_test.py",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":windows_pe_deps",
+        "@rules_python//python/runfiles",
+    ],
 )

@@ -90,8 +90,8 @@ class FakeMultiDisplay : public IMultiDisplay {
     absl::Status SetActive(DisplayId display_id, bool active) override { return absl::OkStatus(); }
     void SetFolded(bool folded) override {}
     bool IsFolded() const override { return false; }
-    void SetDisplayMode(uint32_t mode, uint32_t width, uint32_t height, uint32_t /*dpi*/,
-                        uint32_t /*guest_mode_id*/) override {
+    void SetDisplayMode(sensors::PhysicalModel::DisplayMode mode, uint32_t width, uint32_t height,
+                        uint32_t /*dpi*/, uint32_t /*guest_mode_id*/) override {
         SharedDisplay d0;
         {
             const absl::MutexLock lock(&mutex_);
@@ -104,7 +104,7 @@ class FakeMultiDisplay : public IMultiDisplay {
             d0->SetDimensions(width, height);
         }
     }
-    uint32_t GetDisplayMode() const override {
+    sensors::PhysicalModel::DisplayMode GetDisplayMode() const override {
         const absl::MutexLock lock(&mutex_);
         return display_mode_;
     }
@@ -121,7 +121,8 @@ class FakeMultiDisplay : public IMultiDisplay {
   private:
     mutable absl::Mutex mutex_;
     std::unordered_map<uint8_t, SharedDisplay> displays_ ABSL_GUARDED_BY(mutex_);
-    uint32_t display_mode_ ABSL_GUARDED_BY(mutex_) = 0;
+    sensors::PhysicalModel::DisplayMode display_mode_ ABSL_GUARDED_BY(mutex_) =
+            sensors::PhysicalModel::DisplayMode::kPhone;
     static FakeMultiDisplay* s_instance;
     bool enabled_{true};
 };

@@ -17,7 +17,6 @@ cc_library(
     deps = [
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/synchronization",
-        "@abseil-cpp//absl/time",
         "@gfxstream//host:gfxstream_backend_headers",
     ],
 )

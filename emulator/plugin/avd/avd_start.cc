@@ -77,11 +77,7 @@ struct AvdInfoDev {
 void UniverseBuildComplete() {
     auto* u = static_cast<AvdExtendedUniverse*>(GetNullableAvd());
     DCHECK(u);
-    u->GetConnectorRegistry().Listen(5000);
-    u->test_tools_connector_registry.Listen(5002);
-    // `avdend` is realized after the display devices, so console 0 exists.
-    u->InstallKeyboard();
-    u->CreateConfiguredSecondaryDisplays();
+    u->OnUniverseBuildComplete();
 }
 
 namespace {
@@ -239,6 +235,17 @@ void avd_info_set_avd_dir(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).avd_content_path = dir;
 }
 
+void avd_info_set_tmp_dir(Object* obj, const char* value, Error** errp) {
+    fs::path dir(value != nullptr ? value : "");
+    if (dir.empty() || !android::base::file::is_dir(dir)) {
+        error_setg(errp, "tmp_dir specified is not a valid directory: %s",
+                   value != nullptr ? value : "");
+        return;
+    }
+
+    toMutableAvdProperties(obj).tmp_dir = std::move(dir);
+}
+
 void avd_info_set_build_sdk(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).build_sdk = value;
 }
@@ -265,6 +272,22 @@ void avd_info_set_snapshot_update_time(Object* obj, bool value, Error** errp) {
 
 void avd_info_set_snapshots_enabled(Object* obj, bool value, Error** errp) {
     toMutableAvdProperties(obj).snapshots_enabled = value;
+}
+
+void avd_info_set_minigbm(Object* obj, bool value, Error** errp) {
+    toMutableAvdProperties(obj).minigbm = value;
+}
+
+void avd_info_set_hw_video_decode(Object* obj, bool value, Error** errp) {
+    toMutableAvdProperties(obj).hw_video_decode = value;
+}
+
+void avd_info_set_vaapi_device(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).vaapi_device = value ? value : "";
+}
+
+void avd_info_set_device_skin_overlay(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).device_skin_overlay = value ? value : "";
 }
 
 void avd_info_set_snapshot_version(Object* obj, Visitor* v, const char* name, void* opaque,
@@ -337,8 +360,21 @@ void avd_info_set_icc_profile(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).icc_profile = std::filesystem::path(value);
 }
 
+void avd_info_set_logcat_output(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).logcat_output =
+            (value != nullptr && *value != '\0') ? fs::path(value) : fs::path();
+}
+
+void avd_info_set_phone_number(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).phone_number = value ? value : "";
+}
+
 void avd_info_set_timezone(Object* obj, const char* value, Error** errp) {
     toMutableAvdProperties(obj).timezone = value;
+}
+
+void avd_info_set_host_timezone(Object* obj, const char* value, Error** errp) {
+    toMutableAvdProperties(obj).host_timezone = value ? value : "";
 }
 
 void avd_info_unrealize(DeviceState* dev) {
@@ -400,7 +436,7 @@ int avd_info_post_save(void* opaque) {
 }
 
 const VMStateInfo avd_info_vmstate_impl = {
-    .name = "virtio_snd_device_remaining",
+    .name = "avd_info_vmstate_impl",
     .get = avd_info_vmstate_impl_get,
     .put = avd_info_vmstate_impl_put,
 };
@@ -436,6 +472,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add(oc, "avd_type", "int", nullptr, avd_info_set_avd_type, nullptr,
                               nullptr);
     object_class_property_add_str(oc, "avd_dir", nullptr, avd_info_set_avd_dir);
+    object_class_property_add_str(oc, "tmp_dir", nullptr, avd_info_set_tmp_dir);
 
     object_class_property_add_str(oc, "build_sdk", nullptr, avd_info_set_build_sdk);
     object_class_property_add_str(oc, "build_id", nullptr, avd_info_set_build_id);
@@ -463,7 +500,15 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add_str(oc, "dump_perf_stat_path", nullptr,
                                   avd_info_set_dump_perf_stat_path);
     object_class_property_add_str(oc, "icc_profile", nullptr, avd_info_set_icc_profile);
+    object_class_property_add_str(oc, "logcat_output", nullptr, avd_info_set_logcat_output);
+    object_class_property_add_str(oc, "phone_number", nullptr, avd_info_set_phone_number);
     object_class_property_add_str(oc, "timezone", nullptr, avd_info_set_timezone);
+    object_class_property_add_str(oc, "host_timezone", nullptr, avd_info_set_host_timezone);
+    object_class_property_add_bool(oc, "minigbm", nullptr, avd_info_set_minigbm);
+    object_class_property_add_bool(oc, "hw_video_decode", nullptr, avd_info_set_hw_video_decode);
+    object_class_property_add_str(oc, "vaapi_device", nullptr, avd_info_set_vaapi_device);
+    object_class_property_add_str(oc, "device_skin_overlay", nullptr,
+                                  avd_info_set_device_skin_overlay);
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = avd_info_realize;

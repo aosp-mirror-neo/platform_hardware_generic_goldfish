@@ -15,6 +15,7 @@
 #include "audio/audio_service_impl.h"
 
 #include <grpcpp/grpcpp.h>
+#include <grpcpp/support/server_interceptor.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -336,12 +337,34 @@ class AudioServiceTest : public ::testing::Test {
 
     void RecreateService(AudioServiceImpl::Options opts) {
         ShutdownServer();
+        active_server_context_.store(nullptr, std::memory_order_release);
         service_ = std::make_unique<AudioServiceImpl>(std::move(opts));
         ServerBuilder builder;
         builder.RegisterService(service_.get());
+        std::vector<std::unique_ptr<::grpc::experimental::ServerInterceptorFactoryInterface>>
+                interceptors;
+        interceptors.push_back(
+                std::make_unique<ActiveServerContextTrackerFactory>(&active_server_context_));
+        builder.experimental().SetInterceptorCreators(std::move(interceptors));
         server_ = builder.BuildAndStart();
         ASSERT_NE(server_, nullptr);
         stub_ = AudioService::NewStub(server_->InProcessChannel(::grpc::ChannelArguments()));
+    }
+
+    bool WaitForActiveServerCancellation(absl::Duration timeout) const {
+        constexpr absl::Duration kPollInterval = absl::Milliseconds(1);
+        const absl::Time deadline = absl::Now() + timeout;
+        while (absl::Now() < deadline) {
+            const ::grpc::ServerContextBase* server_ctx =
+                    active_server_context_.load(std::memory_order_acquire);
+            if (server_ctx != nullptr && server_ctx->IsCancelled()) {
+                return true;
+            }
+            absl::SleepFor(kPollInterval);
+        }
+        const ::grpc::ServerContextBase* server_ctx =
+                active_server_context_.load(std::memory_order_acquire);
+        return server_ctx != nullptr && server_ctx->IsCancelled();
     }
 
     void ShutdownServer() {
@@ -379,6 +402,46 @@ class AudioServiceTest : public ::testing::Test {
     std::shared_ptr<AudioInputMux> mux_;
     VmLockedMux guest_mux_{&mux_};
 
+    class ActiveServerContextInterceptor final : public ::grpc::experimental::Interceptor {
+      public:
+        ActiveServerContextInterceptor(::grpc::experimental::ServerRpcInfo* info,
+                                       std::atomic<const ::grpc::ServerContextBase*>* slot)
+                : info_(info), slot_(slot) {}
+
+        void Intercept(::grpc::experimental::InterceptorBatchMethods* methods) override {
+            if (methods->QueryInterceptionHookPoint(
+                        ::grpc::experimental::InterceptionHookPoints::POST_RECV_INITIAL_METADATA)) {
+                slot_->store(info_->server_context(), std::memory_order_release);
+            }
+            if (methods->QueryInterceptionHookPoint(
+                        ::grpc::experimental::InterceptionHookPoints::PRE_SEND_STATUS)) {
+                slot_->store(nullptr, std::memory_order_release);
+            }
+            methods->Proceed();
+        }
+
+      private:
+        ::grpc::experimental::ServerRpcInfo* const info_;
+        std::atomic<const ::grpc::ServerContextBase*>* const slot_;
+    };
+
+    class ActiveServerContextTrackerFactory final
+            : public ::grpc::experimental::ServerInterceptorFactoryInterface {
+      public:
+        explicit ActiveServerContextTrackerFactory(
+                std::atomic<const ::grpc::ServerContextBase*>* slot)
+                : slot_(slot) {}
+
+        ::grpc::experimental::Interceptor* CreateServerInterceptor(
+                ::grpc::experimental::ServerRpcInfo* info) override {
+            return new ActiveServerContextInterceptor(info, slot_);
+        }
+
+      private:
+        std::atomic<const ::grpc::ServerContextBase*>* const slot_;
+    };
+
+    std::atomic<const ::grpc::ServerContextBase*> active_server_context_{nullptr};
     std::unique_ptr<AudioServiceImpl> service_;
     std::unique_ptr<Server> server_;
     std::unique_ptr<AudioService::Stub> stub_;
@@ -470,6 +533,109 @@ TEST_F(AudioServiceTest, SpeakerWriterBoundsQueueUnderClientBackpressure) {
     std::memcpy(last_samples, writer->written_messages.back().pcm_data().data(),
                 sizeof(last_samples));
     EXPECT_EQ(last_samples[0], 149);
+
+    writer->OnDone();
+}
+
+TEST_F(AudioServiceTest, SpeakerWriterRecyclesChunkBuffersAcrossPcm16AndFloat32Writes) {
+    constexpr size_t kLargeSamples = 960U;  // 10 ms at 48 kHz stereo (exceeds std::string SSO).
+    constexpr size_t kSmallSamples = 480U;  // 5 ms at 48 kHz stereo.
+    constexpr int kIterations = 32;
+
+    for (SampleFormat format :
+         {SampleFormat::SAMPLE_FORMAT_PCM16_BIT, SampleFormat::SAMPLE_FORMAT_F32_BIT}) {
+        test_reset_audio_stubs();
+        clock_.Set(absl::Nanoseconds(1'000'000'000LL));
+
+        auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+                AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+                AudioServiceImpl::kDefaultSpeakerChannelCount, format);
+
+        const size_t bytes_per_sample =
+                (format == SampleFormat::SAMPLE_FORMAT_F32_BIT) ? sizeof(float) : sizeof(int16_t);
+        const size_t large_payload_bytes = kLargeSamples * bytes_per_sample;
+
+        // Seed a recycled message carrying a stale Unicode source_id and pre-sized pcm_data buffer
+        // to verify both buffer reuse and field sanitization on AcquireMessage().
+        AudioChunk seeded;
+        seeded.set_source_id("stale-source_测试_🚀_é");
+        seeded.mutable_pcm_data()->assign(large_payload_bytes, 'x');
+        const char* expected_buf_ptr = seeded.pcm_data().data();
+        const size_t expected_capacity = seeded.pcm_data().capacity();
+        writer->RecycleMessage(std::move(seeded));
+        ASSERT_EQ(writer->RecycleQueueSize(), 1U);
+
+        std::vector<int16_t> samples(kLargeSamples);
+        for (int iter = 0; iter < kIterations; ++iter) {
+            const size_t count = ((iter % 2) == 0) ? kLargeSamples : kSmallSamples;
+            const auto marker = static_cast<int16_t>(100 + iter);
+            std::fill_n(samples.begin(), count, marker);
+
+            test_simulate_qemu_audio_output(samples.data(),
+                                            static_cast<int>(count * sizeof(int16_t)));
+
+            ASSERT_NE(writer->last_write_msg, nullptr) << "at iter " << iter;
+            EXPECT_FALSE(writer->last_write_msg->has_source_id()) << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().size(), count * bytes_per_sample)
+                    << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().data(), expected_buf_ptr)
+                    << "at iter " << iter;
+            EXPECT_EQ(writer->last_write_msg->pcm_data().capacity(), expected_capacity)
+                    << "at iter " << iter;
+
+            if (format == SampleFormat::SAMPLE_FORMAT_PCM16_BIT) {
+                int16_t first_sample = 0;
+                std::memcpy(&first_sample, writer->last_write_msg->pcm_data().data(),
+                            sizeof(first_sample));
+                EXPECT_EQ(first_sample, marker) << "at iter " << iter;
+            } else {
+                float first_sample = 0.0F;
+                std::memcpy(&first_sample, writer->last_write_msg->pcm_data().data(),
+                            sizeof(first_sample));
+                EXPECT_FLOAT_EQ(first_sample, static_cast<float>(marker) / 32768.0F)
+                        << "at iter " << iter;
+            }
+
+            writer->OnWriteDone(true);
+            EXPECT_EQ(writer->RecycleQueueSize(), 1U) << "at iter " << iter;
+            AdvanceClock(absl::Milliseconds(10));
+        }
+
+        writer->OnDone();
+    }
+}
+
+TEST_F(AudioServiceTest, SpeakerWriterRecyclesEvictedChunksUnderClientBackpressure) {
+    constexpr size_t kSamplesPerChunk = 960U;  // 1,920 B PCM16 payload.
+    constexpr size_t kTotalBursts = AudioServiceImpl::kMaxPendingSpeakerChunks + 20U;
+
+    auto* writer = service_->CreateSpeakerAudioWriter<test::FakeWriteReactor<AudioChunk>>(
+            AudioServiceImpl::kDefaultSpeakerSampleRateHz,
+            AudioServiceImpl::kDefaultSpeakerChannelCount, AudioServiceImpl::kDefaultSpeakerFormat);
+
+    std::vector<int16_t> samples(kSamplesPerChunk);
+    for (size_t i = 0; i < kTotalBursts; ++i) {
+        std::fill(samples.begin(), samples.end(), static_cast<int16_t>(i));
+        test_simulate_qemu_audio_output(samples.data(),
+                                        static_cast<int>(samples.size() * sizeof(int16_t)));
+        EXPECT_LE(writer->QueueSize(), AudioServiceImpl::kMaxPendingSpeakerChunks + 1U);
+        EXPECT_LE(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+    }
+
+    // Under backpressure, evicted tail chunks populate the recycle pool (1 stays recycled after
+    // the final AcquireMessage() + eviction pair) and draining fills up to
+    // kMaxRecycledSpeakerChunks.
+    EXPECT_GE(writer->RecycleQueueSize(), 1U);
+    while (writer->QueueSize() > 0U) {
+        writer->OnWriteDone(true);
+        EXPECT_LE(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+    }
+    EXPECT_EQ(writer->RecycleQueueSize(), AudioServiceImpl::kMaxRecycledSpeakerChunks);
+
+    int16_t tail_sample = 0;
+    std::memcpy(&tail_sample, writer->written_messages.back().pcm_data().data(),
+                sizeof(tail_sample));
+    EXPECT_EQ(tail_sample, static_cast<int16_t>(kTotalBursts - 1U));
 
     writer->OnDone();
 }
@@ -924,14 +1090,18 @@ TEST_F(AudioServiceTest, InjectAudioClipCancellationAbortsEarlyAndRestoresHostMi
         AdvanceClock(duration);
         host_input_.AdvanceVirtualTime(duration);
         guest_mux_.OnTimerTick();
-        // Cancel the RPC during the first 20 ms pacing slice of a 100 ms clip.
+        // Cancel the RPC during the first 50 ms pacing slice of a 100 ms clip and wait for
+        // InProcessChannel's asynchronous cancellation op to reach ServerContext::IsCancelled()
+        // before returning from the simulated sleep slice.
         if (sleep_slice_count == 1) {
+            constexpr absl::Duration kCancelTimeout = absl::Seconds(5);
             client_context.TryCancel();
+            EXPECT_TRUE(WaitForActiveServerCancellation(kCancelTimeout));
         }
     };
     RecreateService(std::move(opts));
 
-    // 1600 frames at 16000 Hz = 100 ms (5 slices of 20 ms).
+    // 1600 frames at 16000 Hz = 100 ms (two 50 ms pacing slices plus drain grace if uncancelled).
     AudioChunk clip;
     clip.set_sample_rate_hz(16000);
     clip.set_channel_count(1);

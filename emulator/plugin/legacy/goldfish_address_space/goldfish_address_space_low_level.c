@@ -439,6 +439,33 @@ static void goldfish_as_bar1_run_locked(void* opaque, void (*fn)(void*), void* f
 }
 
 /**
+ * @brief Executes `fn(fn_opaque)` without holding QEMU's Big QEMU Lock (BQL).
+ *
+ * Releases the BQL first if the calling thread (e.g. a vCPU executing a `kMedia` ping MMIO write)
+ * currently holds it, runs `fn(fn_opaque)`, and re-acquires the BQL before returning. Prevents
+ * ABBA deadlocks with `gfxstream` render threads that acquire `FrameBuffer::Impl::m_lock` before
+ * the BQL.
+ *
+ * @warning Deliberately ignores and never dereferences `opaque`.
+ *
+ * @param opaque Unused `GoldfishBar1Ops` pointer (must NOT be dereferenced).
+ * @param fn Callback function to invoke outside the BQL.
+ * @param fn_opaque Opaque argument forwarded to `fn`.
+ */
+static void goldfish_as_bar1_run_unlocked(void* opaque, void (*fn)(void*), void* fn_opaque) {
+    (void)opaque;
+    assert(fn != NULL);
+    const bool unlock_bql = bql_locked();
+    if (unlock_bql) {
+        bql_unlock();
+    }
+    fn(fn_opaque);
+    if (unlock_bql) {
+        bql_lock();
+    }
+}
+
+/**
  * @brief Force-unmaps any remaining BAR 1 subregions during PCI reset or unrealize.
  *
  * Normally the C++ core (`Reset()` / `destroy()`) has already unmapped every subregion; this acts
@@ -447,6 +474,10 @@ static void goldfish_as_bar1_run_locked(void* opaque, void (*fn)(void*), void* f
  * @param s Owning `GoldfishAddressSpacePciState` (caller must hold the BQL).
  */
 static void goldfish_as_unmap_all_subregions(GoldfishAddressSpacePciState* s) {
+    if (QTAILQ_EMPTY(&s->subregions)) {
+        return;
+    }
+    memory_region_transaction_begin();
     Bar1Subregion* node = NULL;
     Bar1Subregion* tmp = NULL;
     QTAILQ_FOREACH_SAFE(node, &s->subregions, next, tmp) {
@@ -454,6 +485,7 @@ static void goldfish_as_unmap_all_subregions(GoldfishAddressSpacePciState* s) {
         QTAILQ_REMOVE(&s->subregions, node, next);
         object_unref(OBJECT(node));
     }
+    memory_region_transaction_commit();
 }
 
 /**
@@ -543,6 +575,7 @@ static void goldfish_address_space_realize(PCIDevice* pci_dev, Error** errp) {
     env.bar1.unmap = &goldfish_as_bar1_unmap;
     env.bar1.unmap_and_retire = &goldfish_as_bar1_unmap_and_retire;
     env.bar1.run_locked = &goldfish_as_bar1_run_locked;
+    env.bar1.run_unlocked = &goldfish_as_bar1_run_unlocked;
     env.bar1.size = s->bar1_size;
     env.bar1.host_page_size = GoldfishAddressSpaceHostPageSize();
 
@@ -561,9 +594,11 @@ static void goldfish_address_space_realize(PCIDevice* pci_dev, Error** errp) {
 static void goldfish_address_space_exit(PCIDevice* pci_dev) {
     GoldfishAddressSpacePciState* s = GOLDFISH_ADDRESS_SPACE_PCI(pci_dev);
     assert(s->core.destroy != NULL);
+    memory_region_transaction_begin();
     s->core.destroy(s->core.core);
     s->core.core = NULL;
     goldfish_as_unmap_all_subregions(s);
+    memory_region_transaction_commit();
 }
 
 /**
@@ -581,8 +616,10 @@ static void goldfish_address_space_reset_hold(Object* obj, ResetType type) {
     }
     GoldfishAddressSpacePciState* s = GOLDFISH_ADDRESS_SPACE_PCI(obj);
     assert(s->core.reset != NULL);
+    memory_region_transaction_begin();
     s->core.reset(s->core.core);
     goldfish_as_unmap_all_subregions(s);
+    memory_region_transaction_commit();
 }
 
 /**
@@ -609,7 +646,10 @@ static int goldfish_address_space_vmstate_get(QEMUFile* f, void* pv, size_t size
     (void)size;
     (void)field;
     GoldfishAddressSpacePciState* s = (GoldfishAddressSpacePciState*)pv;
-    return GoldfishAddressSpaceCoreLoad(s->core.core, f) ? 0 : -1;
+    memory_region_transaction_begin();
+    const bool ok = GoldfishAddressSpaceCoreLoad(s->core.core, f);
+    memory_region_transaction_commit();
+    return ok ? 0 : -1;
 }
 
 static const VMStateInfo goldfish_address_space_vmstate_info = {

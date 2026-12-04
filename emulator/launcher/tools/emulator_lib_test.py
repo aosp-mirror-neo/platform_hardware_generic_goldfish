@@ -144,6 +144,28 @@ class EmulatorLocatorTest(unittest.TestCase):
         )
 
     @patch("platform.system", return_value="Linux")
+    @patch("os.access", return_value=True)
+    @patch.object(Path, "is_file", return_value=True)
+    @patch.object(Path, "is_dir", return_value=False)
+    @patch.object(Path, "exists", return_value=True)
+    def test_locate_device_hub_use_zip_uses_runfiles(
+        self, mock_exists, mock_is_dir, mock_is_file, mock_access, mock_system
+    ):
+        self.mock_runfiles.Rlocation.return_value = "/mock/android-device-hub"
+        zip_locator = EmulatorLocator(
+            "x86_64", True, "/tmp", None, android_device_hub=True
+        )
+        zip_locator.goldfish_exec = Path("/tmp/goldfish/emulator/emulator")
+        zip_locator._locate_device_hub()
+        self.mock_runfiles.Rlocation.assert_called_once_with(
+            "goldfish+/emulator/launcher/android-device-hub/android-device-hub"
+        )
+        self.assertEqual(
+            zip_locator.device_hub_exec,
+            Path("/mock/android-device-hub"),
+        )
+
+    @patch("platform.system", return_value="Linux")
     def test_locate_device_hub_not_in_runfiles(self, mock_system):
         self.mock_runfiles.Rlocation.return_value = None
         with self.assertRaises(FileNotFoundError) as ctx:
@@ -385,9 +407,13 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
                 "--emulator",
                 "--protocol",
                 "v1",
-                "-s",
-                "emulator-12344",
+                "--emulator-serial-port",
+                "12344",
             ],
+        )
+        self.assertNotIn(
+            "AEMU_EXTENDED_CONTROLS",
+            mock_subprocess.call_args.kwargs["env"],
         )
         self.assertIsNotNone(runner.device_hub)
 
@@ -421,8 +447,8 @@ class EmulatorLibTest(unittest.IsolatedAsyncioTestCase):
                 "--emulator",
                 "--protocol",
                 "v2",
-                "-s",
-                "emulator-12344",
+                "--emulator-serial-port",
+                "12344",
             ],
         )
         self.assertIsNotNone(runner.device_hub)
@@ -515,32 +541,34 @@ deadline = time.monotonic() + 10.0
 while not ready_file.exists() and child.poll() is None and time.monotonic() < deadline:
     time.sleep(0.01)
 
+sigterm_count = 0
 if platform.system() != "Windows":
-    shutdown_requested = False
-
     def on_term(signum, frame):
-        global shutdown_requested
-        if mode == "launcher_escalates":
-            if shutdown_requested:
-                print(
-                    "Signal 15 received while already shutting down; "
-                    "sending SIGKILL to emulator",
-                    flush=True,
-                )
-                child.kill()
-                child.wait()
-                sys.exit(0)
-            print(
-                "Signal received, sending shutdown command to emulator: 15",
-                flush=True,
-            )
-            shutdown_requested = True
+        global sigterm_count
+        sigterm_count += 1
 
     signal.signal(signal.SIGTERM, on_term)
 
 print("Boot completed in 100 ms", flush=True)
+logged_first_sigterm = False
 while True:
-    time.sleep(0.05)
+    if mode == "launcher_escalates":
+        if sigterm_count >= 1 and not logged_first_sigterm:
+            logged_first_sigterm = True
+            print(
+                "Signal received, sending shutdown command to emulator: 15",
+                flush=True,
+            )
+        if sigterm_count >= 2:
+            print(
+                "Signal 15 received while already shutting down; "
+                "sending SIGKILL to emulator",
+                flush=True,
+            )
+            child.kill()
+            child.wait()
+            sys.exit(0)
+    time.sleep(0.01)
 """
 
 _VERBOSE_SHUTDOWN_CODE = """
@@ -548,16 +576,21 @@ import signal
 import sys
 import time
 
+shutdown_requested = False
+
 def on_term(signum, frame):
-    # Write >64 KB to stdout during shutdown to verify teardown drains the pipe.
-    for i in range(2048):
-        print(f"shutdown-log-line-{i:04d}-" + ("x" * 100), flush=True)
-    sys.exit(0)
+    global shutdown_requested
+    shutdown_requested = True
 
 signal.signal(signal.SIGTERM, on_term)
 print("Boot completed in 100 ms", flush=True)
-while True:
-    time.sleep(0.05)
+while not shutdown_requested:
+    time.sleep(0.01)
+
+# Write >64 KB to stdout during shutdown to verify teardown drains the pipe.
+for i in range(2048):
+    print(f"shutdown-log-line-{i:04d}-" + ("x" * 100), flush=True)
+sys.exit(0)
 """
 
 
@@ -715,7 +748,7 @@ class EmulatorRunnerTeardownTest(unittest.IsolatedAsyncioTestCase):
                 terminate_timeout=0.3,
                 escalate_timeout=5.0,
             )
-        self.assertEqual(returncode, 0)
+        self.assertEqual(returncode, 0, "\n".join(logs.output[-20:]))
         joined = "\n".join(logs.output)
         self.assertIn("sending second SIGTERM", joined)
         self.assertIn("Signal 15 received while already shutting down", joined)
@@ -754,7 +787,9 @@ class EmulatorRunnerTeardownTest(unittest.IsolatedAsyncioTestCase):
                 timeout=15, target_log="Boot completed in"
             )
         self.assertTrue(status)
-        self.assertEqual(runner.process.returncode, 0)
+        self.assertEqual(
+            runner.process.returncode, 0, "\n".join(logs.output[-20:])
+        )
         self.assertIn("shutdown-log-line-2047", "\n".join(logs.output))
 
 

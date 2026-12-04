@@ -133,6 +133,7 @@ cc_library(
     includes = ["test"],
     visibility = [
         "//emulator/libs/async:__pkg__",
+        "//emulator/plugin/avd:__pkg__",
         "//emulator/plugin/netsim:__pkg__",
         "//emulator/plugin/vsock_goldfish:__pkg__",
     ],
@@ -316,11 +317,19 @@ cc_library(
         ":libuv_event_loop",
         ":uv_to_absl",
         "//emulator/libs/system:fd_util",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
         "@libuv",
-    ],
+    ] + select({
+        "@platforms//os:windows": ["@abseil-cpp//absl/container:flat_hash_set"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(
@@ -339,12 +348,14 @@ cc_test(
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
+        "@libuv",
     ],
 )
 

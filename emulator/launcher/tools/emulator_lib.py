@@ -146,6 +146,8 @@ class EmulatorLocator:
             if platform.system() == "Windows"
             else "android-device-hub"
         )
+        # Release zips no longer bundle the prebuilt Android Device Hub; local
+        # dev/test runs via `--android-device-hub` always resolve it from runfiles.
         device_hub_rlocation = (
             f"goldfish+/emulator/launcher/android-device-hub/{binary_name}"
         )
@@ -666,7 +668,7 @@ class EmulatorRunner:
             self.device_hub_protocol,
         ]
         if serial_port is not None:
-            device_hub_cmd.extend(["-s", f"emulator-{serial_port}"])
+            device_hub_cmd.extend(["--emulator-serial-port", str(serial_port)])
 
         logging.info("Launching: %s", " ".join(device_hub_cmd))
         try:
@@ -839,9 +841,13 @@ async def launch_and_monitor_emulator(
             grpc_port = random.randint(10000, 20000)
             command_builder.set_ports(serial_port, grpc_port)
             if device_hub_protocol and (
-                not extra_qemu_args or "-qt-hide-window" not in extra_qemu_args
+                not extra_qemu_args
+                or (
+                    "-no-window" not in extra_qemu_args
+                    and "-qt-hide-window" not in extra_qemu_args
+                )
             ):
-                command_builder.add_arg("-qt-hide-window")
+                command_builder.add_arg("-no-window")
             command_builder.add_extra_args(extra_qemu_args)
 
             command = command_builder.get_command()

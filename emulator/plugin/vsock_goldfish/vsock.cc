@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <deque>
 #include <set>
 #include <string>
@@ -74,6 +75,14 @@ using goldfish::vsock::HostPortListener;
 constexpr uint32_t kDynamicPortsStart = 1U << 31;
 constexpr uint32_t kMaxReturnedHostPortsSize = 1024;
 constexpr uint32_t kTicksPerHostPort = 1024;
+constexpr uint32_t kHostBufAllocSize = 1024U * 1024U;
+// Send explicit VIRTIO_VSOCK_OP_CREDIT_UPDATE once unadvertised RX bytes reach
+// 25% of the effective guest TX window min(kHostBufAllocSize, guestBufAlloc)
+// (Android Common Kernels cap guest TX credit to min(peer_buf_alloc, buf_alloc)
+// under CVE-2026-23086 and never emit OP_CREDIT_REQUEST on TX stall). Streaming
+// guest writers keep >= 75% of their effective TX credit open, while small
+// control/ACK packets coalesce or piggyback on outgoing OP_RW.
+constexpr uint32_t kHostCreditUpdateDivisor = 4U;
 
 bool is_host_ahead(const uint32_t host_tx, const uint32_t guest_rx) {
     return static_cast<int32_t>(host_tx - guest_rx) >= 0;
@@ -101,10 +110,32 @@ struct VsockStream : public goldfish::devices::cable::ISocket {
     uint32_t guestFwdCnt = 0;    // how much the guest received
     uint32_t hostSentCnt = 0;    // how much the host sent
     uint32_t hostFwdCnt = 0;     // how much the host received
+    // Last hostFwdCnt advertised to the guest in an outgoing packet header.
+    uint32_t last_advertised_fwd_cnt = 0;
     uint8_t sendOpMask = 0;  // bitmask of OPs to send
     bool isConnected = false;
     bool producerEnabled = true;
     bool in_pending_list = false;
+    bool credit_window_advertised = false;
+
+    uint32_t CreditUpdateThreshold() const {
+        const uint32_t effective_window = (guestBufAlloc > 0)
+                                                  ? std::min(kHostBufAllocSize, guestBufAlloc)
+                                                  : kHostBufAllocSize;
+        return std::max<uint32_t>(1U, effective_window / kHostCreditUpdateDivisor);
+    }
+
+    bool ShouldSendCreditUpdate() const {
+        if (!credit_window_advertised) {
+            return true;
+        }
+        return (hostFwdCnt - last_advertised_fwd_cnt) >= CreditUpdateThreshold();
+    }
+
+    void RecordPacketSentToGuest() {
+        last_advertised_fwd_cnt = hostFwdCnt;
+        credit_window_advertised = true;
+    }
 
     void SetOnFlowControlEvent(OnFlowControlEvent fce) override;
 
@@ -327,7 +358,14 @@ struct GoldfishVirtioVsockDevice {
 
     void unplugFromDevice(VsockStream& stream) {
         const absl::MutexLock lock(mStateMutex);
-        recycleStreamLocked(stream, false, VIRTIO_VSOCK_OP_SHUTDOWN);
+        // If OP_REQUEST was never transmitted (e.g. before DRIVER_OK or while
+        // the host-to-guest virtqueue was full), the guest never learned about
+        // this stream, so skip queuing an orphan OP_SHUTDOWN.
+        const enum virtio_vsock_op shutdownOp =
+                (stream.sendOpMask & (1U << VIRTIO_VSOCK_OP_REQUEST)) != 0
+                        ? VIRTIO_VSOCK_OP_INVALID
+                        : VIRTIO_VSOCK_OP_SHUTDOWN;
+        recycleStreamLocked(stream, false, shutdownOp);
         EraseStreamLocked(stream);
         sendPacketsAndNotifyLocked();
     }
@@ -421,8 +459,6 @@ struct GoldfishVirtioVsockDevice {
                                                        const enum virtio_vsock_op op,
                                                        const uint32_t hostFwdCnt,
                                                        const uint32_t len) {
-        constexpr uint32_t kHostBufAllocSize = 1024 * 1024;
-
         // the rest of fields are set in virtio_vsock_send_packet_host_to_guest
         struct virtio_vsock_hdr hdr = {
             .src_port = srcPort,
@@ -556,7 +592,12 @@ struct GoldfishVirtioVsockDevice {
                     break;
 
                 case VIRTIO_VSOCK_OP_CREDIT_UPDATE:
-                    // we already updated guest counters (guestBufAlloc and guestFwdCnt)
+                    // We already updated guest counters (guestBufAlloc and guestFwdCnt).
+                    // If guestBufAlloc shrank, unadvertised RX bytes may now exceed the
+                    // scaled credit-update threshold.
+                    if (stream.isConnected && stream.ShouldSendCreditUpdate()) {
+                        QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                    }
                     break;
 
                 case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
@@ -628,7 +669,9 @@ struct GoldfishVirtioVsockDevice {
 
             if (keepOpen) {
                 stream.hostFwdCnt += size;
-                QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                if (stream.ShouldSendCreditUpdate()) {
+                    QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                }
                 return 0;
             }
         }
@@ -685,6 +728,7 @@ struct GoldfishVirtioVsockDevice {
                                     in_flight_size);
             }
 
+            const bool will_send_rw = guestAvailSize > 0 && stream.hostToGuestBuf.Peek().second > 0;
             if (sendOpMask) {
                 static const enum virtio_vsock_op ops[] = {
                     VIRTIO_VSOCK_OP_REQUEST,
@@ -695,6 +739,10 @@ struct GoldfishVirtioVsockDevice {
 
                 for (const auto op : ops) {
                     if (sendOpMask & (1U << op)) {
+                        if (op == VIRTIO_VSOCK_OP_CREDIT_UPDATE && will_send_rw) {
+                            // Outgoing OP_RW below piggybacks buf_alloc and fwd_cnt.
+                            continue;
+                        }
                         auto hdr = preparePacketHeader(stream, op, 0);
                         sendResult = (*NOT_NULL(sendPacketHostToGuest))(NOT_NULL(mQemuDev), &hdr,
                                                                         nullptr);
@@ -705,12 +753,13 @@ struct GoldfishVirtioVsockDevice {
                             stream.sendOpMask = sendOpMask;
                             return needNotify;
                         } else {
+                            stream.RecordPacketSentToGuest();
                             sendOpMask &= ~(1U << op);
                         }
                     }
                 }
 
-                stream.sendOpMask = 0;
+                stream.sendOpMask = sendOpMask;
             }
 
             while (guestAvailSize > 0) {
@@ -724,6 +773,11 @@ struct GoldfishVirtioVsockDevice {
                 sendResult = (*NOT_NULL(sendPacketHostToGuest))(NOT_NULL(mQemuDev), &hdr, data);
 
                 const size_t sentSize = VirtIOVSockSentSize(sendResult);
+                if (sentSize > 0) {
+                    stream.RecordPacketSentToGuest();
+                    sendOpMask &= ~(1U << VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                    stream.sendOpMask = sendOpMask;
+                }
                 const size_t remaining_buf = stream.hostToGuestBuf.Consume(sentSize);
                 TRACE_COUNTER("qemu", "vsock_host_to_guest_buf_bytes",
                               static_cast<int64_t>(remaining_buf));
@@ -740,7 +794,7 @@ struct GoldfishVirtioVsockDevice {
                     needNotify = true;
                 }
                 if (VirtIOVSockSendIsVqFull(sendResult)) {
-                    if (remaining_buf == 0) {
+                    if (remaining_buf == 0 && stream.sendOpMask == 0) {
                         RemovePendingStreamLocked(stream);
                     }
                     return needNotify;

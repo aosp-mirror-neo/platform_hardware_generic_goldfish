@@ -55,6 +55,8 @@ extern "C" {
 // Remove leaked shutdown redefinition from external/qemu/include/sysemu/os-win32.h
 #undef shutdown
 
+#include "emulator/plugin/vminterface/qemu_vm_operations_internal.h"
+#include "emulator/plugin/vminterface/snapshot_thp_guard.h"
 #include "qemu_machine_info.h"
 #include "vm_lock.h"
 
@@ -250,14 +252,16 @@ class QemuVmOperations : public VmOperations {
     // both the QEMU main thread as well as external threads during startup/teardown.
     QemuVmOperations(::goldfish::async::EventLoop* event_loop,
                      ::goldfish::async::EventLoop* qemu_loop, QemuSnapshotConfig snapshot_config,
-                     ::android::crashreport::HangDetector* hang_detector, absl::Clock& clock)
+                     ::android::crashreport::HangDetector* hang_detector, absl::Clock& clock,
+                     SnapshotThpOps thp_ops)
             : VmOperations(event_loop)
             , event_loop_(event_loop)
             , qemu_loop_(qemu_loop)
             , snapshot_store_(std::move(snapshot_config.store))
             , snapshots_enabled_(snapshot_config.enabled)
             , hang_detector_(hang_detector)
-            , clock_(clock) {
+            , clock_(clock)
+            , thp_guard_(std::move(thp_ops)) {
         DCHECK(event_loop_ != nullptr);
         DCHECK(qemu_loop_ != nullptr);
         DCHECK(event_loop_ != qemu_loop_)
@@ -282,14 +286,17 @@ class QemuVmOperations : public VmOperations {
                 del_snapshot_progress_handler(snapshot_progress_entry_);
             }
         }
-        // No progress report can register the watchdog any more. Drop one left by a
-        // snapshot that is still in flight: its predicate captures `this`.
+        // No progress report can enter OnSnapshotProgress anymore. Drop any watchdog or THP
+        // guard left by a snapshot that is still in flight: the watchdog predicate captures
+        // `this`, and THP should not remain disabled after teardown.
         bool watchdog_registered = false;
         {
             absl::MutexLock lock(&progress_mutex_);
             watchdog_registered = snapshot_watchdog_owner_ != SnapshotWatchdogOwner::kNone;
             snapshot_watchdog_owner_ = SnapshotWatchdogOwner::kNone;
+            snapshot_thp_in_flight_ = false;
         }
+        thp_guard_.End();
         if (watchdog_registered) {
             hang_detector_->RemovePredicate(kSnapshotWatchdogName);
         }
@@ -447,10 +454,12 @@ class QemuVmOperations : public VmOperations {
 
     // Snapshot operations are split in three: validation and SnapshotStore
     // preparation on the calling thread, the QEMU call alone on the QEMU main
-    // thread (RunOnQemuLoop, BQL held), and the SnapshotStore commit or cleanup
-    // back on the calling thread. QEMU's save_snapshot()/load_snapshot() drive
-    // the migration state machine and the device save/load hooks, so they must
-    // never run anywhere else; the file system work does not need the BQL.
+    // thread (RunOnQemuLoop, BQL held), and the SnapshotStore verification or
+    // failure cleanup back on the calling thread. QEMU's save_snapshot() /
+    // load_snapshot() drive the migration state machine and the device save/load
+    // hooks, so they must never run anywhere else; only the two save-lifecycle
+    // hooks in OnSnapshotProgress() touch SnapshotStore under the BQL so they
+    // also cover exit-time -savevm and HMP savevm.
     //
     // `vmstate` is deliberately nullptr in every call below: the launcher
     // names the VM-state node once with -vmstate-node (<avd>/snapshots.qcow2,
@@ -756,12 +765,18 @@ class QemuVmOperations : public VmOperations {
                 << "Snapshot progress reported on the event loop thread";
 
         const SnapshotProgress progress = ToSnapshotProgress(*qprog);
+        if (progress.operation == SnapshotOperationType::Save &&
+            progress.phase == SnapshotPhase::Preparing) {
+            self->RemoveIncompatibleSnapshotsBeforeSave(progress.snapshot_id);
+        }
         self->RecordCompletedSave(progress);
         bool should_forward = true;
         absl::Duration flush_delay = absl::ZeroDuration();
         bool should_schedule_flush = false;
         bool register_watchdog = false;
         bool unregister_watchdog = false;
+        bool begin_thp_guard = false;
+        bool end_thp_guard = false;
         {
             absl::MutexLock lock(&self->progress_mutex_);
             self->cached_progress_ = progress;
@@ -802,6 +817,24 @@ class QemuVmOperations : public VmOperations {
                 self->snapshot_watchdog_owner_ = SnapshotWatchdogOwner::kNone;
                 unregister_watchdog = true;
             }
+
+            const bool thp_relevant =
+                    in_flight && (progress.operation == SnapshotOperationType::Load ||
+                                  progress.operation == SnapshotOperationType::Save);
+            if (thp_relevant && !self->snapshot_thp_in_flight_) {
+                self->snapshot_thp_in_flight_ = true;
+                begin_thp_guard = true;
+            } else if (!thp_relevant && self->snapshot_thp_in_flight_) {
+                self->snapshot_thp_in_flight_ = false;
+                end_thp_guard = true;
+            }
+        }
+
+        // Synchronously disable/restore THP before returning to QEMU's snapshot loop.
+        if (begin_thp_guard) {
+            self->thp_guard_.Begin();
+        } else if (end_thp_guard) {
+            self->thp_guard_.End();
         }
 
         // Outside progress_mutex_: RemovePredicate() waits for a CheckSnapshotWatchdog()
@@ -865,11 +898,44 @@ class QemuVmOperations : public VmOperations {
         }
     }
 
+    // Removes incompatible snapshot directories (legacy QEMU-now snapshots
+    // lacking version.txt and QEMU-next snapshots whose version does not match
+    // Version()) before QEMU starts saving a new snapshot. Runs on the QEMU
+    // main thread with the BQL held from snapshot_progress_start() (before RAM
+    // transfer and before any device pre_save hook, including MIG_PRI_IOMMU
+    // goldfish_gpu_begin), so it covers runtime SaveSnapshot(), exit-time
+    // -savevm, and HMP savevm without wiping renderer files just written for
+    // the in-flight snapshot. If the target snapshot directory already existed
+    // (for example from SaveSnapshot() or SnapshotDevice::initialize()
+    // Prepare()) and was removed, recreates an empty directory for device
+    // writers.
+    void RemoveIncompatibleSnapshotsBeforeSave(std::string_view snapshot_id) {
+        const bool target_existed = !snapshot_id.empty() && snapshot_store_->Exists(snapshot_id);
+        if (const absl::Status s = snapshot_store_->RemoveIncompatibleSnapshots(); !s.ok()) {
+            const std::string_view name =
+                    snapshot_id.empty() ? std::string_view("<unnamed>") : snapshot_id;
+            LOG(WARNING) << "Failed to remove incompatible snapshot directories before saving "
+                            "snapshot '"
+                         << name << "': " << s
+                         << ". Continuing snapshot save; delete old snapshot directories manually "
+                            "to reclaim disk space.";
+        }
+        if (target_existed && !snapshot_store_->Exists(snapshot_id)) {
+            if (const absl::Status s = snapshot_store_->Prepare(snapshot_id); !s.ok()) {
+                LOG(WARNING) << "Failed to recreate snapshot directory for '" << snapshot_id
+                             << "' after cleanup: " << s
+                             << ". Continuing snapshot save; verify the AVD snapshots directory is "
+                                "writable and has free space.";
+            }
+        }
+    }
+
     // Records the snapshot version of every save QEMU completes: the runtime saves
     // of SaveSnapshot() and the exit-time save of the launcher's -savevm, which
     // does not go through VmOperations. Runs on the QEMU main thread with the BQL
     // held, the only thread still available at exit; writing version.txt is a
-    // few bytes, the one SnapshotStore operation done under the BQL. Writing it
+    // few bytes. Together with RemoveIncompatibleSnapshotsBeforeSave(), these
+    // are the only SnapshotStore operations done under the BQL. Writing it
     // only now, rather than when the launcher starts, means a crash before the
     // save cannot leave a version file next to stale or missing qcow2 state.
     void RecordCompletedSave(const SnapshotProgress& progress) {
@@ -934,14 +1000,24 @@ class QemuVmOperations : public VmOperations {
         SnapshotWatchdogOwner::kNone};
     absl::Time last_forwarded_transfer_time_ ABSL_GUARDED_BY(progress_mutex_){absl::InfinitePast()};
     bool transfer_flush_pending_ ABSL_GUARDED_BY(progress_mutex_){false};
+    bool snapshot_thp_in_flight_ ABSL_GUARDED_BY(progress_mutex_){false};
+    SnapshotThpGuard thp_guard_;
 };
+
+std::unique_ptr<VmOperations> CreateQemuVmOperationsWithThpOps(
+        ::goldfish::async::EventLoop* event_loop, ::goldfish::async::EventLoop* qemu_loop,
+        QemuSnapshotConfig snapshot_config, ::android::crashreport::HangDetector* hang_detector,
+        absl::Clock& clock, SnapshotThpOps thp_ops) {
+    return std::make_unique<QemuVmOperations>(event_loop, qemu_loop, std::move(snapshot_config),
+                                              hang_detector, clock, std::move(thp_ops));
+}
 
 std::unique_ptr<VmOperations> CreateQemuVmOperations(
         ::goldfish::async::EventLoop* event_loop, ::goldfish::async::EventLoop* qemu_loop,
         QemuSnapshotConfig snapshot_config, ::android::crashreport::HangDetector* hang_detector,
         absl::Clock& clock) {
-    return std::make_unique<QemuVmOperations>(event_loop, qemu_loop, std::move(snapshot_config),
-                                              hang_detector, clock);
+    return CreateQemuVmOperationsWithThpOps(event_loop, qemu_loop, std::move(snapshot_config),
+                                            hang_detector, clock, DefaultSnapshotThpOps());
 }
 
 }  // namespace goldfish

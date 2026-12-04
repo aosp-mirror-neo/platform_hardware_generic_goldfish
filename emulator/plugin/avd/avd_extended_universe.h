@@ -15,6 +15,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <string_view>
 
 #include "absl/status/statusor.h"
 
@@ -37,12 +39,14 @@
 #include "goldfish/devices/unix_pipe/unix_pipe.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/logcat_pipe_plug.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/perf_stat_reporter.h"
 #include "goldfish/metrics/snapshot_metrics.h"
 #include "vcpu_event_loop.h"
 
 extern "C" {
+typedef struct Notifier Notifier;
 typedef struct VMChangeStateEntry VMChangeStateEntry;
 }
 
@@ -55,7 +59,19 @@ struct AvdExtendedUniverse : public AvdUniverse {
   public:
     static absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> Create(
             std::unique_ptr<AvdProperties> props);
+    static int32_t ResolveAdbSerialNumber(const AvdProperties& props);
+    static std::unique_ptr<AvdExtendedUniverse> CreateForTesting(
+            std::unique_ptr<AvdProperties> props,
+            std::unique_ptr<display::IMultiDisplay> multi_display,
+            std::unique_ptr<async::EventLoop> qemu_loop);
+    static std::unique_ptr<AvdExtendedUniverse> CreateForTesting(
+            std::unique_ptr<AvdProperties> props,
+            std::unique_ptr<display::IMultiDisplay> multi_display,
+            std::unique_ptr<async::EventLoop> qemu_loop,
+            std::unique_ptr<adb::AdbShellRunner> adb_shell);
     AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props);
+    AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props,
+                        std::unique_ptr<adb::AdbShellRunner> adb_shell);
 
     ~AvdExtendedUniverse() override;
 
@@ -84,6 +100,12 @@ struct AvdExtendedUniverse : public AvdUniverse {
      * Call once QEMU has created all `virtio-input-android` devices.
      */
     void CreateConfiguredSecondaryDisplays();
+
+    /**
+     * @brief Finalizes universe wiring after all QEMU display and input devices
+     *        are realized (`avdend`).
+     */
+    void OnUniverseBuildComplete();
 
     void OnPreSave() override;
     absl::Status OnSave(archive::IWriter&) const override;
@@ -114,6 +136,10 @@ struct AvdExtendedUniverse : public AvdUniverse {
                                                                          display::DisplayEvent>>;
 
     absl::Status Initialize();
+    void RegisterBootCompletedSubscription();
+    void RegisterShutdownNotifier();
+    void UpdateSnapshotsCrashAnnotation(std::string_view last_op, std::optional<bool> last_op_ok,
+                                        std::optional<bool> config_mismatch) const;
 
     void OnSaveProps(archive::IWriter&) const;
     void OnSavePhysicalState(archive::IWriter&) const;
@@ -132,6 +158,16 @@ struct AvdExtendedUniverse : public AvdUniverse {
     // boot complete (also re-fired after a snapshot load).
     void StartGuestMultiDisplayService();
 
+    // Enables `com.android.*.emulation.<device>` runtime resource overlays over
+    // ADB on boot complete (and after snapshot load) for Pixel/Automotive
+    // profiles with DeviceSkinOverlay enabled.
+    void EnableDeviceSkinOverlay();
+
+    // Publishes `Settings.Global` `display_features` over ADB on boot complete
+    // (and after snapshot load) for standalone hinge-based foldable AVDs so
+    // Jetpack WindowManager exposes the configured FoldingFeature.
+    void PublishFoldableDisplayFeatures();
+
     template <typename State>
     static void OnVmStateChanged(void* opaque, bool running, State state);
 
@@ -149,7 +185,14 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::shared_ptr<::goldfish::grpc::v2::InputDispatcher> input_dispatcher_;
     DisplayEventSubscription input_display_subscription_;
     std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
+    std::shared_ptr<legacy::LogcatPipeSink> logcat_pipe_sink_;
+    struct ShutdownNotifierDeleter {
+        void operator()(Notifier* notifier) const;
+    };
+
     VMChangeStateEntry* vm_state_entry_ = nullptr;
+    std::unique_ptr<Notifier, ShutdownNotifierDeleter> shutdown_notifier_;
+    bool registered_with_hang_detector_ = false;
     bool snapshot_loaded_ = false;
     // Created with the universe (before any boot-complete or snapshot-load
     // event can use it) and destroyed last, after everything that queues work.

@@ -14,54 +14,56 @@
 #pragma once
 #include <grpcpp/grpcpp.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <memory>
+
+#include "absl/base/thread_annotations.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/clock_interface.h"
+#include "absl/time/time.h"
 
 #include "goldfish/async/event_loop.h"
 
 namespace android::control::interceptor {
 
-using ::goldfish::async::EventLoop;
-using grpc::experimental::Interceptor;
-using grpc::experimental::InterceptorBatchMethods;
-using grpc::experimental::ServerInterceptorFactoryInterface;
-using grpc::experimental::ServerRpcInfo;
+class IdleInterceptorFactory;
 
 // An IdleInterceptor can be installed if you wish to terminate the emulator
 // when there is no gRPC activity within the given timeout.
-class IdleInterceptor : public Interceptor {
+class IdleInterceptor : public ::grpc::experimental::Interceptor {
   public:
-    IdleInterceptor(std::chrono::seconds timeout, std::atomic<uint64_t>* termination_unix_time,
-                    std::atomic<uint64_t>* active_requests);
+    explicit IdleInterceptor(IdleInterceptorFactory& factory);
     ~IdleInterceptor() override;
-    void Intercept(InterceptorBatchMethods* methods) override;
+    void Intercept(::grpc::experimental::InterceptorBatchMethods* methods) override;
 
   private:
-    std::chrono::seconds timeout_;
-    std::atomic<uint64_t>* termination_unix_time_;
-    std::atomic<uint64_t>* active_requests_;
+    IdleInterceptorFactory& factory_;
 };
 
 // The factory class that needs to be registered with the gRPC server/client.
 //
-// The interceptor will schedule a check every timeout seconds to see if any
-// gRPC activity took place. If no activity took place the emulator will be
-// shutdown in an orderly fashion.
-class IdleInterceptorFactory : public ServerInterceptorFactoryInterface {
+// The interceptor schedules a repeating check every timeout seconds to see if
+// any gRPC activity took place. After two consecutive idle checks past the
+// deadline, the emulator process terminates immediately with
+// kExitCodeTerminatedByRpc.
+class IdleInterceptorFactory : public ::grpc::experimental::ServerInterceptorFactoryInterface {
   public:
-    IdleInterceptorFactory(std::chrono::seconds timeout, EventLoop* event_loop);
+    IdleInterceptorFactory(std::chrono::seconds timeout, ::goldfish::async::EventLoop* event_loop,
+                           absl::Clock& clock = absl::Clock::GetRealClock());
     ~IdleInterceptorFactory() override = default;
-    Interceptor* CreateServerInterceptor(ServerRpcInfo* info) override;
+    ::grpc::experimental::Interceptor* CreateServerInterceptor(
+            ::grpc::experimental::ServerRpcInfo* info) override;
     bool CheckIdleTimeout();
+    void OnRpcFinished();
 
   private:
-    int shutdown_attempt_{0};
-    std::chrono::seconds timeout_;
-    std::atomic<uint64_t> termination_unix_time_;
-    std::atomic<uint64_t> active_requests_;
-    EventLoop::ScopedTimer timeout_checker_;
+    absl::Duration timeout_;
+    absl::Clock& clock_;
+    absl::Mutex mutex_;
+    int shutdown_attempt_ ABSL_GUARDED_BY(mutex_) = 0;
+    absl::Time termination_deadline_ ABSL_GUARDED_BY(mutex_);
+    int64_t active_requests_ ABSL_GUARDED_BY(mutex_) = 0;
+    ::goldfish::async::EventLoop::ScopedTimer timeout_checker_;
 };
 
 }  // namespace android::control::interceptor

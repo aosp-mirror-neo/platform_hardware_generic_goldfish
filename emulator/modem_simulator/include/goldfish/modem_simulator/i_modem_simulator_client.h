@@ -18,8 +18,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
@@ -170,6 +172,13 @@ struct IModemSimulatorClient {
         bool operator==(const Call&) const = default;
     };
 
+    /**
+     * @brief Completion callback of `ListCallsAsync()`.
+     *
+     * Receives the active calls, or the error that prevented listing them.
+     */
+    using ListCallsCallback = absl::AnyInvocable<void(absl::StatusOr<std::vector<Call>>) &&>;
+
     virtual ~IModemSimulatorClient() = default;
 
     virtual absl::StatusOr<CellInfo> SetCellInfo(const CellInfo&) = 0;
@@ -178,6 +187,50 @@ struct IModemSimulatorClient {
     virtual absl::StatusOr<Call> UpdateCall(const Call&) = 0;
     virtual absl::Status DeleteCall(const Call&) = 0;
     virtual absl::StatusOr<std::vector<Call>> ListCalls() = 0;
+
+    /**
+     * @brief Lists the active calls and passes them to `callback`.
+     *
+     * An implementation whose backend can be slow returns without waiting for it and invokes
+     * `callback` later. The default implementation calls `ListCalls()` and invokes `callback`
+     * before it returns.
+     *
+     * Every implementation honors this contract. `ModemServiceImpl` relies on it, because its
+     * destructor waits for `callback`:
+     * - `callback` is invoked exactly once on every path, including errors and cancellation by
+     *   `CancelPendingCalls()`. It is never dropped.
+     * - `callback` runs either on the calling thread before this method returns, or on another
+     *   thread (for example a gRPC callback thread), possibly before this method returns. Do not
+     *   assume that it runs on the caller's event loop, and do not call this method while holding
+     *   a lock that `callback` acquires.
+     * - The implementation holds none of its own locks while it invokes `callback`, so
+     *   `callback` may call other methods of this client. It must not destroy the client.
+     *
+     * @param callback Invoked exactly once with the active calls or an error.
+     */
+    virtual void ListCallsAsync(ListCallsCallback callback) {
+        std::move(callback)(ListCalls());
+    }
+
+    /**
+     * @brief Cancels asynchronous calls so that the owner of this client can shut down.
+     *
+     * Every `ListCallsAsync()` that is still pending completes promptly instead of waiting for
+     * the backend, with `absl::StatusCode::kCancelled` unless it already has a result or another
+     * error to report. Each `callback` is still invoked exactly once, possibly before this
+     * method returns, so do not call it while holding a lock that a pending `callback` acquires.
+     *
+     * Cancellation is permanent. Do not expect results from a `ListCallsAsync()` issued
+     * afterwards: an implementation may complete it with `absl::StatusCode::kCancelled` without
+     * contacting the backend. The synchronous methods are not affected.
+     *
+     * Thread-safe, and safe to call more than once. Does not wait for callbacks that run on
+     * other threads.
+     *
+     * The default implementation does nothing, which is correct for an implementation whose
+     * `ListCallsAsync()` invokes `callback` before it returns: it never has a pending call.
+     */
+    virtual void CancelPendingCalls() {}
     virtual absl::Status ReceiveSmsUtf8(std::string_view sender, std::string_view message) = 0;
     virtual absl::Status ReceiveSmsEncoded(std::vector<uint8_t> binary) = 0;
     virtual absl::Status UpdateClock() = 0;

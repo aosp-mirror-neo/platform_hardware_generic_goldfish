@@ -17,6 +17,7 @@
 
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -255,6 +256,206 @@ class SimpleClientLambdaReader : public WithSimpleReader<Base> {
     ReadCallback read_fn_;
     OnDoneCallback done_fn_;
 };
+
+/**
+ * @class SimpleClientLambdaUnary
+ * @brief A simple client unary reactor that owns the request, response, and shared ClientContext
+ * for the duration of an asynchronous unary RPC and invokes a move-only callback on completion.
+ *
+ * @details Automatically deletes itself upon completion (`OnDone()`). `context_`, `request_`, and
+ * `response_` remain alive for the entire duration of the RPC and are destroyed during
+ * `delete this` after `done_fn_` returns.
+ *
+ * @par Cancellation
+ * The reactor deletes itself on a gRPC thread as soon as the RPC completes, so do not keep a
+ * pointer to it after `StartCall()`. To cancel the RPC, keep a copy of the
+ * `std::shared_ptr<::grpc::ClientContext>` passed to the constructor and call `TryCancel()` on
+ * that context. The context outlives the reactor, and the completion callback receives
+ * `::grpc::StatusCode::CANCELLED` unless the RPC had already completed.
+ *
+ * Example usage:
+ * @code
+ * auto context = std::make_shared<::grpc::ClientContext>();
+ * auto* reactor = new SimpleClientLambdaUnary<GetCellRequest, Cell>(
+ *     context, request,
+ *     [](const ::grpc::Status& status, Cell&& response) {
+ *         if (status.ok()) {
+ *             // Process response...
+ *         }
+ *     });
+ * stub->async()->Get(reactor->context(), reactor->request(), reactor->response(), reactor);
+ * reactor->StartCall();
+ * @endcode
+ *
+ * @tparam Request The type of outgoing request message.
+ * @tparam Response The type of incoming response message.
+ * @tparam Base The underlying gRPC client unary reactor base class.
+ */
+template <typename Request, typename Response, typename Base = ::grpc::ClientUnaryReactor>
+class SimpleClientLambdaUnary : public Base {
+  public:
+    /**
+     * @brief Single-use completion callback receiving the final gRPC status and the response.
+     *
+     * The response is only meaningful when the status is OK. The callback runs inside the gRPC
+     * `OnDone()` reaction, which must not block (no blocking I/O, synchronous RPCs, or waits on
+     * condition variables).
+     */
+    using OnDoneCallback = absl::AnyInvocable<void(const ::grpc::Status&, Response&&) &&>;
+
+    /**
+     * @brief Constructs a `SimpleClientLambdaUnary` with a shared context, a request, and a
+     * completion callback.
+     *
+     * @param context Shared pointer to the gRPC client context of the RPC; a context serves one
+     * RPC only. If null, the reactor creates and owns a default `::grpc::ClientContext`.
+     * @param request Request message, kept alive until the reactor deletes itself.
+     * @param doneFn Callback invoked once from `OnDone()` with the final gRPC status and the
+     * response, before the reactor deletes itself. May be empty.
+     */
+    SimpleClientLambdaUnary(std::shared_ptr<::grpc::ClientContext> context, Request request,
+                            OnDoneCallback doneFn)
+            : context_(context ? std::move(context) : std::make_shared<::grpc::ClientContext>())
+            , request_(std::move(request))
+            , done_fn_(std::move(doneFn)) {}
+
+    /**
+     * @brief Returns the client context to pass to the generated `async()` stub method.
+     *
+     * @return Pointer to the context held by this reactor; never null.
+     */
+    ::grpc::ClientContext* context() { return context_.get(); }
+
+    /**
+     * @brief Returns the request to pass to the generated `async()` stub method.
+     *
+     * @return Pointer to the request owned by this reactor.
+     */
+    const Request* request() const { return &request_; }
+
+    /**
+     * @brief Returns the response to pass to the generated `async()` stub method.
+     *
+     * @return Pointer to the response owned by this reactor; gRPC fills it in before `OnDone()`.
+     */
+    Response* response() { return &response_; }
+
+    /**
+     * @brief Called by gRPC when the RPC completes: invokes the completion callback and then
+     * deletes this reactor.
+     *
+     * @param status Final status of the RPC.
+     */
+    void OnDone(const ::grpc::Status& status) override {
+        if (done_fn_) {
+            // OnDoneCallback is an rvalue-qualified absl::AnyInvocable<void(...) &&> (single-use
+            // callback, see http://go/totw/191), so done_fn_ must be std::move'd to invoke it.
+            // We also std::move(response_) because the reactor self-deletes immediately after
+            // this callback returns, transferring ownership of the populated protobuf message
+            // to the caller without copying.
+            std::move(done_fn_)(status, std::move(response_));
+        }
+        delete this;
+    }
+
+  private:
+    // Members are destroyed in reverse order: the callback and everything it captures (such as
+    // the stub owned by SimpleClientUnaryCall) go first, and the context is released last.
+    std::shared_ptr<::grpc::ClientContext> context_;  ///< Context of the RPC; never null.
+    Request request_;                                 ///< Request sent to the server.
+    Response response_{};                             ///< Response filled in by gRPC.
+    OnDoneCallback done_fn_;                          ///< Completion callback; may be empty.
+};
+
+/**
+ * @brief Executes an asynchronous client unary RPC using `SimpleClientLambdaUnary`.
+ *
+ * @details Takes ownership of `stub` and keeps it alive, together with the request, the response,
+ * and `context`, until `on_done` has returned. Unless it is empty, `on_done` is invoked exactly
+ * once:
+ * - If `stub`, `stub->async()`, or `async_method` is null, no RPC is started and `on_done` runs
+ *   synchronously on the calling thread, before this function returns, with
+ *   `::grpc::StatusCode::INVALID_ARGUMENT`. Do not call this function while holding a lock that
+ *   `on_done` acquires.
+ * - Otherwise `on_done` runs on a gRPC thread when the RPC completes, which can happen before
+ *   this function returns.
+ *
+ * To cancel the RPC, keep a copy of `context` and call `TryCancel()` on it (see
+ * `SimpleClientLambdaUnary`).
+ *
+ * Example usage:
+ * @code
+ * void (CellService::StubInterface::async_interface::*get_rpc)(
+ *     ::grpc::ClientContext*, const GetCellRequest*, Cell*, ::grpc::ClientUnaryReactor*) =
+ *     &CellService::StubInterface::async_interface::Get;
+ * SimpleClientUnaryCall(
+ *     std::move(stub), std::make_shared<::grpc::ClientContext>(), request, get_rpc,
+ *     [](const ::grpc::Status& status, Cell&& response) {
+ *         if (status.ok()) {
+ *             // Process response...
+ *         }
+ *     });
+ * @endcode
+ *
+ * @tparam StubInterfaceT The generated gRPC `Service::StubInterface` type.
+ * @tparam Request The protobuf request type.
+ * @tparam Response The protobuf response type.
+ * @tparam ReactorBase The underlying gRPC client unary reactor base class.
+ *
+ * @param stub Stub that issues the RPC. It is destroyed after `on_done` has returned.
+ * @param context Shared pointer to the gRPC client context of the RPC; a context serves one RPC
+ * only. If null, a default `::grpc::ClientContext` is created.
+ * @param request Request message; it is moved into the reactor.
+ * @param async_method Pointer to the reactor overload of the RPC in the stub's `async_interface`.
+ * @param on_done Callback receiving the final gRPC status and the response. It runs on the
+ * calling thread when an argument is null and on a gRPC thread otherwise (see above). May be
+ * empty.
+ */
+template <typename StubInterfaceT, typename Request, typename Response,
+          typename ReactorBase = ::grpc::ClientUnaryReactor>
+void SimpleClientUnaryCall(
+        std::unique_ptr<StubInterfaceT> stub, std::shared_ptr<::grpc::ClientContext> context,
+        Request request,
+        void (StubInterfaceT::async_interface::*async_method)(
+                ::grpc::ClientContext*, const Request*, Response*, ReactorBase*),
+        typename SimpleClientLambdaUnary<Request, Response, ReactorBase>::OnDoneCallback on_done) {
+    auto* async_stub = stub ? stub->async() : nullptr;
+    const char* invalid_argument = nullptr;
+    if (!stub) {
+        invalid_argument =
+                "Failed to start async unary RPC because stub is null. Pass a stub created with "
+                "the service's NewStub().";
+    } else if (async_stub == nullptr) {
+        invalid_argument =
+                "Failed to start async unary RPC because stub->async() returned null. Pass a stub "
+                "that implements async_interface, such as one created with the service's "
+                "NewStub().";
+    } else if (async_method == nullptr) {
+        invalid_argument =
+                "Failed to start async unary RPC because async_method is null. Pass a pointer to "
+                "the reactor overload of the RPC in the stub's async_interface.";
+    }
+    if (invalid_argument != nullptr) {
+        if (on_done) {
+            std::move(on_done)(
+                    ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, invalid_argument),
+                    Response{});
+        }
+        return;
+    }
+    auto* reactor = new SimpleClientLambdaUnary<Request, Response, ReactorBase>(
+            std::move(context), std::move(request),
+            [owned_stub = std::move(stub), done = std::move(on_done)](
+                    const ::grpc::Status& status, Response&& resp) mutable {
+                (void)owned_stub;
+                if (done) {
+                    std::move(done)(status, std::move(resp));
+                }
+            });
+    (async_stub->*async_method)(reactor->context(), reactor->request(), reactor->response(),
+                                reactor);
+    reactor->StartCall();
+}
 
 /**
  * @class WithSimpleQueueWriter

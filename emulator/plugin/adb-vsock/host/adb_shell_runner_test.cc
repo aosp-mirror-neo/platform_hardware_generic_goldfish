@@ -134,6 +134,17 @@ TEST_F(AdbShellRunnerTest, UnauthorizedAbortsWithoutRetrying) {
     EXPECT_THAT(Commands(), ElementsAre("a"));
 }
 
+TEST_F(AdbShellRunnerTest, DeadlineExceededAbortsWithoutRetrying) {
+    FailNext(1, absl::DeadlineExceededError("timed out draining shell output"));
+    absl::Status status;
+    absl::Notification done;
+    runner_->Run({"a", "b"}, kRetry, "", Capture(&status, &done));
+
+    ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    EXPECT_TRUE(absl::IsDeadlineExceeded(status)) << status;
+    EXPECT_THAT(Commands(), ElementsAre("a"));
+}
+
 TEST_F(AdbShellRunnerTest, CoalesceKeyKeepsOnlyTheLatestQueuedJob) {
     // Block the worker on the first job's retries so the next jobs queue up behind it.
     FailNext(2, absl::UnavailableError("adbd not up"));

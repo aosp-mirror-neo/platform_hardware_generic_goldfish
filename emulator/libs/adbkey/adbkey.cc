@@ -209,6 +209,64 @@ fs::path FindAdbExecutable(const fs::path& sdk_directory) {
     return {};
 }
 
+absl::Status ValidateAndroidUserDir(const fs::path& android_user_dir) {
+    if (android_user_dir.empty()) {
+        return absl::InvalidArgumentError(
+                "android_user_dir must not be empty; specify a valid Android user directory (for "
+                "example via ANDROID_EMULATOR_HOME, ANDROID_PREFS_ROOT, or the user home "
+                "directory)");
+    }
+    return absl::OkStatus();
+}
+
+absl::Status CheckUnreadableExistingKey(const fs::path& privkey_path) {
+    if (android::base::file::exists(privkey_path) || android::base::file::is_link(privkey_path)) {
+        return absl::PermissionDeniedError(absl::StrCat(
+                privkey_path.string(),
+                " exists but is not readable; fix its permissions or ownership instead of "
+                "regenerating"));
+    }
+    return absl::OkStatus();
+}
+
+// Called when the ADB key is already known to be missing from the shared user directory, to check
+// whether it is reasonable to restart the host ADB server so that it loads a newly generated key.
+// Returns the port of the server to restart, or an error if ANDROID_ADB_SERVER_PORT is invalid or
+// names a non-default port. `android_user_dir` is used only in the error text, to tell the user
+// where to create a key by hand.
+//
+// b/588362771: all-or-nothing in the shared user directory. Do not generate a new key without
+// restarting the host ADB server, and leave a non-default-port server alone because an
+// automatic restart would ignore ANDROID_ADB_SERVER_PORT and revert to default ports.
+absl::StatusOr<int> GetAdbClientPortWhenKeyIsMissing(const fs::path& android_user_dir) {
+    const int default_port = AdbHostServer::getDefaultClientPort();
+    const int client_port = AdbHostServer::getClientPort();
+    if (client_port == default_port && client_port > 0) {
+        return client_port;
+    }
+
+    const std::string_view port_env_var = AdbHostServer::kClientPortEnvVar;
+    const std::string port_value = android::base::System::Get()->EnvGet(port_env_var);
+    if (client_port <= 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+                "The emulator skipped generating a new ADB key and stopping any running host ADB "
+                "server because ",
+                port_env_var, " is set to '", port_value,
+                "', which is not a valid port in 1..65535. Unset ", port_env_var,
+                " or set it to a valid port in 1..65535."));
+    }
+
+    return absl::FailedPreconditionError(absl::StrCat(
+            "The emulator skipped generating a new ADB key and stopping any running host ADB "
+            "server because ",
+            port_env_var, " is set to '", port_value, "' rather than the default port ",
+            default_port, ", and an automatic restart would ignore ", port_env_var,
+            " and revert to default ports. Generate a key with 'adb keygen ",
+            (android_user_dir / kPrivateKeyFileName).string(),
+            "' and restart the host ADB server with ", port_env_var,
+            " set to that server's port, or unset ", port_env_var, "."));
+}
+
 }  // namespace
 
 bool AndroidPubkeyDecode(const uint8_t* key_buffer, size_t size, RSA** key) {
@@ -351,29 +409,14 @@ fs::path GetPrivateAdbKeyPath(const fs::path& android_user_dir) {
 
 absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_dir,
                                                  const fs::path& sdk_directory) {
-    if (android_user_dir.empty()) {
-        return absl::InvalidArgumentError(
-                "android_user_dir must not be empty; specify a valid Android user directory (for "
-                "example via ANDROID_EMULATOR_HOME, ANDROID_PREFS_ROOT, or the user home "
-                "directory)");
-    }
+    RETURN_IF_ERROR(internal::ValidateAndroidUserDir(android_user_dir));
 
     if (fs::path existing = GetPrivateAdbKeyPath(android_user_dir); !existing.empty()) {
         return AdbKeyResult{.private_key_path = std::move(existing), .newly_created = false};
     }
 
     const fs::path privkey_path = android_user_dir / internal::kPrivateKeyFileName;
-    auto check_unreadable_existing_key = [&privkey_path]() -> absl::Status {
-        if (android::base::file::exists(privkey_path) ||
-            android::base::file::is_link(privkey_path)) {
-            return absl::PermissionDeniedError(absl::StrCat(
-                    privkey_path.string(),
-                    " exists but is not readable; fix its permissions or ownership instead of "
-                    "regenerating"));
-        }
-        return absl::OkStatus();
-    };
-    RETURN_IF_ERROR(check_unreadable_existing_key());
+    RETURN_IF_ERROR(internal::CheckUnreadableExistingKey(privkey_path));
 
     const fs::path adb_exe = internal::FindAdbExecutable(sdk_directory);
     if (adb_exe.empty()) {
@@ -396,7 +439,7 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_di
     if (fs::path existing = GetPrivateAdbKeyPath(android_user_dir); !existing.empty()) {
         return AdbKeyResult{.private_key_path = std::move(existing), .newly_created = false};
     }
-    RETURN_IF_ERROR(check_unreadable_existing_key());
+    RETURN_IF_ERROR(internal::CheckUnreadableExistingKey(privkey_path));
 
     const fs::path tmp_privkey =
             internal::NextTempKeyPath(android_user_dir, internal::kPrivateKeyFileName);
@@ -434,11 +477,25 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_di
 absl::StatusOr<std::string> ResolveHostAdbPublicKey(const fs::path& android_user_dir,
                                                     const fs::path& sdk_directory,
                                                     bool is_shared_user_directory) {
+    RETURN_IF_ERROR(internal::ValidateAndroidUserDir(android_user_dir));
+
+    if (const fs::path existing = GetPrivateAdbKeyPath(android_user_dir); !existing.empty()) {
+        return internal::DerivePublicKeyFromPrivateKeyFile(existing);
+    }
+    RETURN_IF_ERROR(
+            internal::CheckUnreadableExistingKey(android_user_dir / internal::kPrivateKeyFileName));
+
+    int client_port = -1;
+    if (is_shared_user_directory) {
+        ASSIGN_OR_RETURN(client_port, internal::GetAdbClientPortWhenKeyIsMissing(android_user_dir));
+    }
+
     ASSIGN_OR_RETURN(const AdbKeyResult private_key,
                      EnsurePrivateAdbKey(android_user_dir, sdk_directory));
 
     if (private_key.newly_created && is_shared_user_directory) {
-        if (const absl::Status kill_status = AdbHostServer::killServer(); kill_status.ok()) {
+        if (const absl::Status kill_status = AdbHostServer::killServer(client_port);
+            kill_status.ok()) {
             LOG(INFO) << "Generated new ADB key in " << android_user_dir.string()
                       << "; stopped running host ADB server so it reloads the new key.";
         } else if (!absl::IsUnavailable(kill_status)) {

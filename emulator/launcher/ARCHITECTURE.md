@@ -22,7 +22,7 @@
     5.  Configures QEMU arguments (`LaunchQemu`) based on the AVD and options.
     6.  Launches the QEMU process.
 * **Process Management:** Uses `goldfish::async::UvProcessLauncher` (libuv) to spawn and monitor child processes (`qemu`, `netsimd`).
-* **Port Management:** Finds a free TCP port (e.g., 5554) to establish the **Emulator Serial Number** (Identity).
+* **Port Management:** Finds a free TCP port in `[start, end)` (default `[5554, 5585)`, configurable via `-ports-search-range <start>,<end>`) to establish the **Emulator Serial Number** (Identity).
     *   **Serial Port (e.g., 5554):** Reserved by the launcher with a dummy server to prevent ID conflicts. It is **not** a functional Telnet console.
     *   **ADB Port (e.g., 5555):** Assigned to the internal ADB bridge.
     *   **gRPC Port:** Derived from the serial port (Serial + 3000, e.g., 8554) or configured explicitly.

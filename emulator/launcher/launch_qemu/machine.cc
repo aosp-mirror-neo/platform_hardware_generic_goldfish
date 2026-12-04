@@ -21,6 +21,7 @@
 
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
+#include "android/goldfish/feature_flags.h"
 #include "android/goldfish/hardware_config.h"
 
 namespace android::goldfish {
@@ -105,10 +106,17 @@ absl::StatusOr<std::string> machine(const EmulatorConfig& emulator) {
         return absl::UnimplementedError(absl::StrCat("Machine type not supported: ", arch));
     }
 
+    using S = android_studio::EmulatorFeatureFlagState;
     const int api_level = avd.ApiLevel();
-    if (api_level < kVirtioReadyApiLevel) {
+    const bool use_virtio_gpu =
+            UseVirtioGpu(api_level, emulator.feature_flags().IsEnabled(S::MINIGBM));
+    if (!use_virtio_gpu) {
         absl::StrAppend(&machine_arg, ",goldfish-pipe=on");
         absl::StrAppend(&machine_arg, ",goldfish-sync=on");
+    } else if (api_level > 0 && api_level < kVirtioVsockMinApiLevel) {
+        // Below API 31, virtio-vsock is disabled so non-GPU HALs, ADB, and
+        // logcat still require goldfish-pipe even when virtio-gpu is enabled.
+        absl::StrAppend(&machine_arg, ",goldfish-pipe=on");
     }
     if (api_level > 0 && api_level < kVirtioInputMinApiLevel) {
         absl::StrAppend(&machine_arg, ",goldfish-events=on");

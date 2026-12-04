@@ -311,28 +311,52 @@ class RemoteAudioTest : public ::testing::Test {
     void TearDown() override { board_.Disconnect(kSessionId); }
 
     // Speaks a tone (or silence) and pulls in real time for @p blocks 10 ms periods, as a guest
-    // recording 10 ms periods would; returns the second half, by when NetEq has settled.
+    // recording 10 ms periods would.
     std::vector<int16_t> Talk(Client& client, bool tone_on, int blocks) {
         std::vector<int16_t> tone(kBlock);
         std::vector<int16_t> block(kBlock);
         std::vector<int16_t> played;
+        played.reserve(static_cast<size_t>(blocks) * kBlock);
         absl::Time next = absl::Now();
         for (int i = 0; i < blocks; ++i) {
-            for (int16_t& sample : tone) {
-                sample = static_cast<int16_t>(
-                        8000 * std::sin(2 * std::numbers::pi * kToneHz * phase_++ / kRateHz));
-            }
+            FillNextToneBlock(tone);
             if (tone_on) {
                 client.Speak(tone);
             }
             EXPECT_EQ(audio_device_->PullPlayout(block), kBlock);
-            if (i >= blocks / 2) {
-                played.insert(played.end(), block.begin(), block.end());
-            }
-            next += absl::Milliseconds(10);
-            absl::SleepFor(next - absl::Now());
+            played.insert(played.end(), block.begin(), block.end());
+            PacePeriod(&next);
         }
         return played;
+    }
+
+    // Speaks a 1 kHz tone and pulls 10 ms playout periods in real time until @p tone_blocks
+    // consecutive periods carry the tone (at least within 20 dB of full power and 20 dB above
+    // off-tone power), or kBudget elapses.
+    bool SpeakUntilTone(Client& client, int tone_blocks) {
+        constexpr double kMaxCodecAttenuation = 100.0;
+        constexpr double kMinToneToNoiseRatio = 100.0;
+        const double min_block_power = FullTonePower(kBlock) / kMaxCodecAttenuation;
+        std::vector<int16_t> tone(kBlock);
+        std::vector<int16_t> block(kBlock);
+        int consecutive_tone = 0;
+        absl::Time next = absl::Now();
+        const absl::Time deadline = next + kBudget;
+        while (absl::Now() < deadline) {
+            FillNextToneBlock(tone);
+            client.Speak(tone);
+            EXPECT_EQ(audio_device_->PullPlayout(block), kBlock);
+            const double block_tone_power = PowerAt(block, kToneHz);
+            const bool has_tone =
+                    block_tone_power > min_block_power &&
+                    block_tone_power > kMinToneToNoiseRatio * PowerAt(block, kOtherHz);
+            consecutive_tone = has_tone ? consecutive_tone + 1 : 0;
+            if (consecutive_tone >= tone_blocks) {
+                return true;
+            }
+            PacePeriod(&next);
+        }
+        return false;
     }
 
     // Pulls 10 ms playout periods in real time until @p quiet_blocks consecutive periods are at
@@ -346,17 +370,34 @@ class RemoteAudioTest : public ::testing::Test {
         const absl::Time deadline = next + kBudget;
         while (absl::Now() < deadline) {
             EXPECT_EQ(audio_device_->PullPlayout(block), kBlock);
-            if (PowerAt(block, kToneHz) < max_block_power) {
-                if (++consecutive_quiet >= quiet_blocks) {
-                    return true;
-                }
-            } else {
-                consecutive_quiet = 0;
+            const bool is_quiet = PowerAt(block, kToneHz) < max_block_power;
+            consecutive_quiet = is_quiet ? consecutive_quiet + 1 : 0;
+            if (consecutive_quiet >= quiet_blocks) {
+                return true;
             }
-            next += absl::Milliseconds(10);
-            absl::SleepFor(next - absl::Now());
+            PacePeriod(&next);
         }
         return false;
+    }
+
+    void FillNextToneBlock(std::vector<int16_t>& tone) {
+        for (int16_t& sample : tone) {
+            sample = static_cast<int16_t>(
+                    8000 * std::sin(2 * std::numbers::pi * kToneHz * phase_++ / kRateHz));
+        }
+    }
+
+    static void PacePeriod(absl::Time* next) {
+        constexpr absl::Duration kPeriod = absl::Milliseconds(10);
+        *next += kPeriod;
+        const absl::Time now = absl::Now();
+        if (*next > now) {
+            absl::SleepFor(*next - now);
+        } else {
+            // Avoid a zero-sleep catch-up burst after a scheduler stall under ASan/TSAN, which
+            // would drain NetEq faster than worker/network threads can deliver encoded packets.
+            *next = now;
+        }
     }
 
     ::webrtc::scoped_refptr<GoldfishAudioDeviceModule> audio_device_ =
@@ -386,12 +427,15 @@ TEST_F(RemoteAudioTest, RecvonlyClientNeverStartsPlayout) {
 }
 
 TEST_F(RemoteAudioTest, MicrophoneToneComesOutOfPlayoutAfterReplaceTrack) {
+    constexpr int kSettledToneBlocks = 5;
+    constexpr int kMeasuredToneBlocks = 75;
     Client client(board_, RtpTransceiverDirection::kSendRecv);
     ASSERT_TRUE(client.Connect());
     ASSERT_EQ(playout_.Await(1), std::vector<bool>({true}));
 
     client.SetMicrophone(true);
-    const std::vector<int16_t> played = Talk(client, /*tone_on=*/true, 150);
+    ASSERT_TRUE(SpeakUntilTone(client, kSettledToneBlocks));
+    const std::vector<int16_t> played = Talk(client, /*tone_on=*/true, kMeasuredToneBlocks);
 
     const double tone_power = PowerAt(played, kToneHz);
     EXPECT_GT(tone_power, 100 * PowerAt(played, kOtherHz));
@@ -400,6 +444,7 @@ TEST_F(RemoteAudioTest, MicrophoneToneComesOutOfPlayoutAfterReplaceTrack) {
 }
 
 TEST_F(RemoteAudioTest, RemovingTheTrackKeepsPlayoutUntilTheSessionCloses) {
+    constexpr int kSettledToneBlocks = 5;
     constexpr int kSettledQuietBlocks = 5;
     constexpr int kPostDetachBlocks = 30;
     {
@@ -407,7 +452,7 @@ TEST_F(RemoteAudioTest, RemovingTheTrackKeepsPlayoutUntilTheSessionCloses) {
         ASSERT_TRUE(client.Connect());
         ASSERT_EQ(playout_.Await(1), std::vector<bool>({true}));
         client.SetMicrophone(true);
-        Talk(client, /*tone_on=*/true, 20);
+        ASSERT_TRUE(SpeakUntilTone(client, kSettledToneBlocks));
 
         client.SetMicrophone(false);
         ASSERT_TRUE(PullUntilQuiet(kSettledQuietBlocks));

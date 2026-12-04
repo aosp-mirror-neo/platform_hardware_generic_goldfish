@@ -18,7 +18,6 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
-#include <fstream>
 #include <memory>
 
 #include "absl/status/status.h"
@@ -28,144 +27,32 @@
 #include "android/goldfish/mock_avd.h"
 
 using android::base::TestSystem;
-using android::goldfish::FeatureFlags;
 using android::goldfish::MockAvd;
 using android::goldfish::ShouldTrampolineToQemu2;
 using ::testing::Return;
 
-namespace {
-
-absl::StatusOr<FeatureFlags> CreateTestFeatureFlags(TestSystem& sys, bool has_required_features) {
-    fs::path temp_file = sys.GetTempRoot()->Path() / "advancedFeatures.ini";
-    std::ofstream out(temp_file);
-    if (has_required_features) {
-        out << "mac80211hwsimUserspaceManaged=on\n";
-        out << "DynamicPartition=on\n";
-    } else {
-        out << "# Empty features\n";
-    }
-    out.close();
-    return FeatureFlags::Create({.guest_ini_path = temp_file});
-}
-
-}  // namespace
-
-TEST(TrampolineTest, shouldTrampolineIfApiLevelIsLessThan37) {
+TEST(TrampolineTest, shouldTrampolineIfApiLevelIsLessThan24) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
-
     auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(35));
+    EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
+    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(23));
 
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
+    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd)));
 }
 
-TEST(TrampolineTest, shouldNotTrampolineIfApiLevelIs37OrGreaterAndHasRequiredFeatures) {
+TEST(TrampolineTest, shouldNotTrampolinePhoneDevicesForSupportedApiLevels) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
-
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
-
-    auto avd_high = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd_high, ApiLevel()).WillRepeatedly(Return(38));
-
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd_high), flags, /*wipe_data=*/false));
-}
-
-TEST(TrampolineTest, shouldTrampolineIfRequiredFeatureIsMissing) {
-    TestSystem sys("bin", "myhome");
-    sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/false);
-
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
-
-    auto avd_high = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd_high, ApiLevel()).WillRepeatedly(Return(38));
-
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd_high), flags, /*wipe_data=*/false));
-}
-
-TEST(TrampolineTest, shouldTrampolineIfFeatureFlagsFailedToParse) {
-    TestSystem sys("bin", "myhome");
-    sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-    auto flags = FeatureFlags::Create({
-        .guest_ini_path = sys.GetTempRoot()->Path() / "nonexistent_advancedFeatures.ini",
-    });
-    ASSERT_FALSE(flags.ok());
-
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
-}
-
-// A required feature that is listed but not "on" (explicitly off, or an unrecognized value)
-// must not count as supported. Previously only the key's presence was checked.
-TEST(TrampolineTest, shouldTrampolineIfRequiredFeatureIsNotOn) {
-    for (const char* value : {"off", "OFF", "foo", "1", "yes"}) {
-        TestSystem sys("bin", "myhome");
-        sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-        fs::path feature_file = sys.GetTempRoot()->Path() / "advancedFeatures.ini";
-        std::ofstream(feature_file) << "mac80211hwsimUserspaceManaged = " << value << "\n"
-                                    << "DynamicPartition = on\n";
-        auto flags = FeatureFlags::Create({.guest_ini_path = feature_file});
-
+    for (int api : {24, 28, 29, 30, 34, 36, 37, 38}) {
         auto avd = std::make_unique<MockAvd>();
-        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-        EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false))
-                << "value=" << value;
-    }
-
-    for (const char* value : {"off", "OFF", "foo", "1", "yes"}) {
-        TestSystem sys("bin", "myhome");
-        sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-        fs::path feature_file = sys.GetTempRoot()->Path() / "advancedFeatures.ini";
-        std::ofstream(feature_file) << "mac80211hwsimUserspaceManaged = on\n"
-                                    << "DynamicPartition = " << value << "\n";
-        auto flags = FeatureFlags::Create({.guest_ini_path = feature_file});
-
-        auto avd = std::make_unique<MockAvd>();
-        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-        EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false))
-                << "value=" << value;
-    }
-}
-
-TEST(TrampolineTest, shouldNotTrampolineIfRequiredFeatureIsOnInAnyCase) {
-    for (const char* value : {"on", "ON", "On"}) {
-        TestSystem sys("bin", "myhome");
-        sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-        fs::path feature_file = sys.GetTempRoot()->Path() / "advancedFeatures.ini";
-        std::ofstream(feature_file) << "Mac80211hwsimUserspaceManaged = " << value << "\n"
-                                    << "DynamicPartition = " << value << "\n";
-        auto flags = FeatureFlags::Create({.guest_ini_path = feature_file});
-
-        auto avd = std::make_unique<MockAvd>();
-        EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-        EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(1)));
-        EXPECT_CALL(*avd, GetDeviceType())
+        EXPECT_CALL(*avd, DeviceType())
                 .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
-        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(api));
 
-        EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false))
-                << "value=" << value;
+        EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd))) << "api=" << api;
     }
 }
 
@@ -176,7 +63,7 @@ TEST(TrampolineTest, shouldNotTrampolineIfEnvVarIsSet) {
     auto avd = std::make_unique<MockAvd>();
     EXPECT_CALL(*avd, ApiLevel()).Times(0);
 
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), FeatureFlags{}, /*wipe_data=*/false));
+    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd)));
 }
 
 TEST(TrampolineTest, shouldTrampolineIfForcedVersionIs2) {
@@ -186,7 +73,7 @@ TEST(TrampolineTest, shouldTrampolineIfForcedVersionIs2) {
     auto avd = std::make_unique<MockAvd>();
     EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(2));
 
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), FeatureFlags{}, /*wipe_data=*/false));
+    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd)));
 }
 
 TEST(TrampolineTest, shouldNotTrampolineIfForcedVersionIs10OrGreater) {
@@ -196,101 +83,65 @@ TEST(TrampolineTest, shouldNotTrampolineIfForcedVersionIs10OrGreater) {
     auto avd = std::make_unique<MockAvd>();
     EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(10));
 
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), FeatureFlags{}, /*wipe_data=*/false));
+    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd)));
 }
 
-TEST(TrampolineTest, shouldTrampolineIfLastRunVersionIs2) {
+TEST(TrampolineTest, shouldNotTrampolineIfLastRunVersionIs2) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
-
     auto avd = std::make_unique<MockAvd>();
     EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
+    EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
     EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-    EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(2)));
+    EXPECT_CALL(*avd, GetLastRunQemuVersion()).Times(0);
 
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
-}
-
-TEST(TrampolineTest, shouldNotTrampolineIfLastRunVersionIs2WhenWipeDataIsTrue) {
-    TestSystem sys("bin", "myhome");
-    sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
-
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-    EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(2)));
-
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/true));
+    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd)));
 }
 
 TEST(TrampolineTest, shouldTrampolineIfDeviceIsNotPhone) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
+    for (auto device_type :
+         {android::goldfish::DeviceType::kTv, android::goldfish::DeviceType::kWear,
+          android::goldfish::DeviceType::kAndroidAuto, android::goldfish::DeviceType::kDesktop,
+          android::goldfish::DeviceType::kXr, android::goldfish::DeviceType::kGlasses}) {
+        auto avd = std::make_unique<MockAvd>();
+        EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
+        EXPECT_CALL(*avd, DeviceType()).WillRepeatedly(Return(device_type));
 
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(1)));
-    EXPECT_CALL(*avd, GetDeviceType()).WillRepeatedly(Return(android::goldfish::DeviceType::kTv));
-
-    EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
+        EXPECT_TRUE(ShouldTrampolineToQemu2(std::move(avd)));
+    }
 }
 
-TEST(TrampolineTest, shouldNotTrampolineIfDeviceIsPhoneAndApi37OrGreater) {
+TEST(TrampolineTest, shouldNotTrampolineIfDeviceIsUnknownAndSupportedApi) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
+    for (int api : {24, 37}) {
+        auto avd = std::make_unique<MockAvd>();
+        EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
+        EXPECT_CALL(*avd, DeviceType())
+                .WillRepeatedly(Return(android::goldfish::DeviceType::kUnknown));
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(api));
 
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(1)));
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kPhone));
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
-}
-
-TEST(TrampolineTest, shouldNotTrampolineIfDeviceIsUnknownAndApi37OrGreater) {
-    TestSystem sys("bin", "myhome");
-    sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
-
-    auto flags = CreateTestFeatureFlags(sys, /*has_required_features=*/true);
-
-    auto avd = std::make_unique<MockAvd>();
-    EXPECT_CALL(*avd, ForcedTrampolineVersion()).WillRepeatedly(Return(0));
-    EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(1)));
-    EXPECT_CALL(*avd, GetDeviceType())
-            .WillRepeatedly(Return(android::goldfish::DeviceType::kUnknown));
-    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(37));
-
-    EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd), flags, /*wipe_data=*/false));
+        EXPECT_FALSE(ShouldTrampolineToQemu2(std::move(avd))) << "api=" << api;
+    }
 }
 
 TEST(TrampolineTest, shouldTrampolineIfAvdFailedToLoad) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "");
 
-    EXPECT_TRUE(ShouldTrampolineToQemu2(absl::InvalidArgumentError("Sysimg file error"),
-                                        FeatureFlags{}, /*wipe_data=*/false));
+    EXPECT_TRUE(ShouldTrampolineToQemu2(absl::InvalidArgumentError("Sysimg file error")));
 }
 
 TEST(TrampolineTest, shouldNotTrampolineIfAvdFailedToLoadAndEnvVarIsSet) {
     TestSystem sys("bin", "myhome");
     sys.EnvSet("AEMU_NO_TRAMPOLINE", "1");
 
-    EXPECT_FALSE(ShouldTrampolineToQemu2(absl::InvalidArgumentError("Sysimg file error"),
-                                         FeatureFlags{}, /*wipe_data=*/false));
+    EXPECT_FALSE(ShouldTrampolineToQemu2(absl::InvalidArgumentError("Sysimg file error")));
 }
 
 #ifdef _WIN32

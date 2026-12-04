@@ -1,0 +1,70 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "logcat_pipe",
+    srcs = ["logcat_pipe_plug.cc"],
+    hdrs = ["include/goldfish/legacy/logcat_pipe_plug.h"],
+    includes = ["include"],
+    deps = [
+        "//emulator/libs/archive",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/file",
+        "//emulator/plugin/hal/connector:connector_registry",
+        "//emulator/plugin/hal/plug:hal_plug",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "logcat_pipe_plug_test",
+    size = "small",
+    srcs = ["logcat_pipe_plug_test.cc"],
+    deps = [
+        ":logcat_pipe",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
+        "//emulator/libs/file",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/hal/connector:connector_registry_impl",
+        "//emulator/plugin/hal/plug:fake_vsock",
+        "//emulator/plugin/legacy/common:fake_guest_memory",
+        "//emulator/plugin/legacy/common:fake_qemu_file",
+        "//emulator/plugin/legacy/goldfish_gpu:fake_goldfish_gpu",
+        "//emulator/plugin/legacy/goldfish_pipe",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@googletest//:gtest",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":logcat_pipe",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)
+
+clang_tidy_test(
+    name = "tidy_tests",
+    targets = [
+        ":logcat_pipe_plug_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)

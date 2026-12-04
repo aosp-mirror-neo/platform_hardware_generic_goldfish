@@ -19,7 +19,6 @@
 #include <string_view>
 #include <vector>
 
-#include "absl/strings/str_format.h"
 #include "absl/time/time.h"
 
 #include "android/goldfish/fake_hardware_config.h"
@@ -103,18 +102,42 @@ TEST_F(SensorDeviceTest, canListSensors) {
     EXPECT_THAT(test_socket_->storage, Eq("0006133119"));
 }
 
+TEST_F(SensorDeviceTest, noSensorsEnabledByDefault) {
+    clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set-delay:10");
+    client_loop_->AdvanceClock(absl::Seconds(2));
+    EXPECT_THAT(test_socket_->storage, Eq(""));
+}
+
 TEST_F(SensorDeviceTest, canSetSensors) {
-    Receive("set:acceleration:0");
-    Receive("set:gyroscope:0");
+    Receive("set:acceleration:1");
+    EXPECT_THAT(test_socket_->storage, HasSubstr("acceleration:"));
+    EXPECT_THAT(test_socket_->storage, Not(HasSubstr("gyroscope:")));
     Clear();
 
-    // The active set should have changed.
+    Receive("set:gyroscope:1");
+    EXPECT_THAT(test_socket_->storage, HasSubstr("acceleration:"));
+    EXPECT_THAT(test_socket_->storage, HasSubstr("gyroscope:"));
+    Clear();
+
+    Receive("set:acceleration:0");
+    EXPECT_THAT(test_socket_->storage, Not(HasSubstr("acceleration:")));
+    EXPECT_THAT(test_socket_->storage, HasSubstr("gyroscope:"));
+    Clear();
+
+    // Unavailable sensors in the AVD configuration are ignored.
+    Receive("set:wrist-tilt:1");
+    EXPECT_THAT(test_socket_->storage, Eq(""));
+
+    // list-sensors reports available hardware sensors, unaffected by set:.
     Receive("list-sensors");
-    EXPECT_THAT(test_socket_->storage, Eq("0006133116"));
+    EXPECT_THAT(test_socket_->storage, Eq("0006133119"));
 }
 
 TEST_F(SensorDeviceTest, setDelayCausesATick) {
     clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set:acceleration:1");
+    Clear();
     Receive("set-delay:10");
     // The looper keeps ticking so just check for the first few digits.
     EXPECT_THAT(test_socket_->storage, HasSubstr("0015guest-sync:1234"));
@@ -122,6 +145,8 @@ TEST_F(SensorDeviceTest, setDelayCausesATick) {
 
 TEST_F(SensorDeviceTest, setTimeOffset) {
     clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set:acceleration:1");
+    Clear();
     Receive("time:100");
     Receive("set-delay:1");
     EXPECT_THAT(test_socket_->storage, HasSubstr("000Eguest-sync:10"));
@@ -129,6 +154,7 @@ TEST_F(SensorDeviceTest, setTimeOffset) {
 
 TEST_F(SensorDeviceTest, timeKeepsOnRolling) {
     clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set:acceleration:1");
     Receive("set-delay:1");
     Clear();
     EXPECT_THAT(test_socket_->storage, Eq(""));
@@ -140,14 +166,17 @@ TEST_F(SensorDeviceTest, timeKeepsOnRolling) {
 
 TEST_F(SensorDeviceTest, disablingAllSensorsDisarmsRepeatingTimer) {
     clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set:acceleration:1");
+    Receive("set:gyroscope:1");
     Receive("set-delay:10");
-    for (const char* sensor :
-         {"acceleration", "gyroscope", "magnetic-field", "orientation", "temperature", "proximity",
-          "light", "pressure", "humidity", "magnetic-field-uncalibrated", "gyroscope-uncalibrated",
-          "hinge-angle0", "hinge-angle1", "hinge-angle2", "heart-rate", "rgbc-light", "wrist-tilt",
-          "acceleration-uncalibrated"}) {
-        Receive(absl::StrFormat("set:%s:0", sensor));
-    }
+    Clear();
+
+    // Confirm the repeating timer is actively firing before disabling.
+    client_loop_->AdvanceClock(absl::Milliseconds(10));
+    EXPECT_THAT(CountOccurrences(test_socket_->storage, "acceleration:"), Eq(1));
+
+    Receive("set:acceleration:0");
+    Receive("set:gyroscope:0");
     Clear();
 
     // Advance well past multiple 10ms intervals: the timer must disarm without sending sync ticks.
@@ -210,6 +239,9 @@ TEST_F(SensorDeviceSnapshotTest, supportsSnapshots) {
 
 TEST_F(SensorDeviceSnapshotTest, roundTripRestoresNegotiatedStateAndResumesTicks) {
     clock_.Set(absl::Nanoseconds(1234567890));
+    Receive("set:acceleration:1");
+    Receive("set:gyroscope:1");
+    Receive("set:light:1");
     Receive("set:gyroscope:0");
     Receive("set-delay:50");
     Receive("time:100");  // guest time offset: guest-sync == vm time + (100 - 1234567890)
@@ -227,6 +259,7 @@ TEST_F(SensorDeviceSnapshotTest, roundTripRestoresNegotiatedStateAndResumesTicks
 
     // OnRestore() ticks right away with the restored mask and time offset...
     EXPECT_THAT(restored_socket_->storage, HasSubstr("acceleration:"));
+    EXPECT_THAT(restored_socket_->storage, HasSubstr("light:"));
     EXPECT_THAT(restored_socket_->storage, Not(HasSubstr("gyroscope:")));
     EXPECT_THAT(restored_socket_->storage, HasSubstr("guest-sync:100"));
     // ... and re-arms the timer with the restored 50ms delay.
@@ -235,29 +268,20 @@ TEST_F(SensorDeviceSnapshotTest, roundTripRestoresNegotiatedStateAndResumesTicks
     EXPECT_THAT(restored_socket_->storage, Eq(""));
     client_loop_->AdvanceClock(absl::Milliseconds(1));
     EXPECT_THAT(CountOccurrences(restored_socket_->storage, "guest-sync:"), Eq(1));
+    EXPECT_THAT(restored_socket_->storage, HasSubstr("light:"));
 
     // The rest of the half-sent packet completes the command on the restored device.
     restored_socket_->storage.clear();
     ReceiveRestored("ght:0");
-    ReceiveRestored(qemud::EncodeQemudPacket("list-sensors"));
-    // 6133119 without gyroscope (bit 1) and light (bit 6).
-    EXPECT_THAT(restored_socket_->storage, HasSubstr("0006133053"));
+    EXPECT_THAT(restored_socket_->storage, HasSubstr("acceleration:"));
+    EXPECT_THAT(restored_socket_->storage, Not(HasSubstr("light:")));
+    EXPECT_THAT(restored_socket_->storage, Not(HasSubstr("gyroscope:")));
 }
 
 TEST_F(SensorDeviceSnapshotTest, restoreWithNoEnabledSensorsDoesNotTick) {
-    // Disable every sensor the fake AVD has.
-    Receive("list-sensors");
-    EXPECT_THAT(test_socket_->storage, Eq("0006133119"));
-    for (const char* sensor :
-         {"acceleration", "gyroscope", "magnetic-field", "orientation", "temperature", "proximity",
-          "light", "pressure", "humidity", "magnetic-field-uncalibrated", "gyroscope-uncalibrated",
-          "hinge-angle0", "hinge-angle1", "hinge-angle2", "heart-rate", "rgbc-light", "wrist-tilt",
-          "acceleration-uncalibrated"}) {
-        Receive(absl::StrFormat("set:%s:0", sensor));
-    }
-    Clear();
-    Receive("list-sensors");
-    ASSERT_THAT(test_socket_->storage, Eq("00010"));
+    Receive("set:acceleration:1");
+    Receive("set-delay:10");
+    Receive("set:acceleration:0");
 
     archive::DequeArchive archive;
     ASSERT_TRUE(device_->SaveToSnapshot(archive));
@@ -274,17 +298,17 @@ TEST_F(SensorDeviceSnapshotTest, restoreWithNoEnabledSensorsDoesNotTick) {
     EXPECT_THAT(restored_socket_->storage, HasSubstr("acceleration:"));
 }
 
-TEST_F(SensorDeviceSnapshotTest, restoreDropsSensorsTheAvdDoesNotHave) {
+TEST_F(SensorDeviceSnapshotTest, restoreRejectsSensorsTheAvdDoesNotHave) {
     // Wrist tilt (bit 16) is not part of the fake AVD; a snapshot claiming it
-    // is enabled must not make the restored device report it.
+    // is enabled must be rejected.
     archive::DequeArchive archive;
     archive << uint32_t{1} << uint32_t{(1U << 16) | 1U} << int64_t{800'000'000} << int64_t{0};
     archive << std::vector<uint8_t>{};  // empty qemud parser buffer
     ConstructRestoredDevice();
-    ASSERT_TRUE(Restore(archive));
     restored_socket_->storage.clear();
-    ReceiveRestored(qemud::EncodeQemudPacket("list-sensors"));
-    EXPECT_THAT(restored_socket_->storage, Eq("00011"));
+    EXPECT_FALSE(Restore(archive));
+    client_loop_->AdvanceClock(absl::Seconds(2));
+    EXPECT_THAT(restored_socket_->storage, Eq(""));
 }
 
 TEST_F(SensorDeviceSnapshotTest, rejectsCorruptSnapshot) {

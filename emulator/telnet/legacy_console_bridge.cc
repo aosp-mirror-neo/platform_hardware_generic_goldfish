@@ -852,27 +852,30 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
         std::vector<std::string> aliases;
         int sensor_id;
         size_t value_count;
+        std::optional<android::emulation::control::PhysicalModelValue::PhysicalType>
+                physical_target;
     };
 
+    using PhysicalModelValue = android::emulation::control::PhysicalModelValue;
     static const std::vector<SensorDefinition> kSupportedSensors = {
-        {"acceleration", {"accelerometer"}, 0, 3},
-        {"gyroscope", {"gyro"}, 1, 3},
-        {"magnetic-field", {"magnetic", "magnetometer"}, 2, 3},
-        {"orientation", {}, 3, 3},
-        {"temperature", {}, 4, 1},
-        {"proximity", {}, 5, 1},
-        {"light", {"lux"}, 6, 1},
-        {"pressure", {"barometer"}, 7, 1},
-        {"humidity", {}, 8, 1},
-        {"magnetic-field-uncalibrated", {}, 9, 6},
-        {"gyroscope-uncalibrated", {}, 10, 6},
-        {"hinge-angle0", {}, 11, 1},
-        {"hinge-angle1", {}, 12, 1},
-        {"hinge-angle2", {}, 13, 1},
-        {"heart-rate", {}, 14, 1},
-        {"rgbc-light", {}, 15, 4},
-        {"wrist-tilt", {}, 16, 1},
-        {"acceleration-uncalibrated", {}, 17, 6},
+        {"acceleration", {"accelerometer"}, 0, 3, std::nullopt},
+        {"gyroscope", {"gyro"}, 1, 3, std::nullopt},
+        {"magnetic-field", {"magnetic", "magnetometer"}, 2, 3, std::nullopt},
+        {"orientation", {}, 3, 3, std::nullopt},
+        {"temperature", {}, 4, 1, std::nullopt},
+        {"proximity", {}, 5, 1, std::nullopt},
+        {"light", {"lux"}, 6, 1, std::nullopt},
+        {"pressure", {"barometer"}, 7, 1, std::nullopt},
+        {"humidity", {}, 8, 1, std::nullopt},
+        {"magnetic-field-uncalibrated", {}, 9, 6, std::nullopt},
+        {"gyroscope-uncalibrated", {}, 10, 6, std::nullopt},
+        {"hinge-angle0", {}, 11, 1, PhysicalModelValue::HINGE_ANGLE0},
+        {"hinge-angle1", {}, 12, 1, PhysicalModelValue::HINGE_ANGLE1},
+        {"hinge-angle2", {}, 13, 1, PhysicalModelValue::HINGE_ANGLE2},
+        {"heart-rate", {}, 14, 1, std::nullopt},
+        {"rgbc-light", {}, 15, 4, std::nullopt},
+        {"wrist-tilt", {}, 16, 1, PhysicalModelValue::WRIST_TILT},
+        {"acceleration-uncalibrated", {}, 17, 6, std::nullopt},
     };
 
     auto find_sensor_or_error =
@@ -906,9 +909,17 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
                   std::string out;
                   for (const auto& def : kSupportedSensors) {
                       ASSIGN_OR_RETURN(auto context, ctx.NewContext());
-                      auto request = make_sensor_request(def.sensor_id);
-                      android::emulation::control::SensorValue reply;
-                      auto status = stub->getSensor(context.get(), request, &reply);
+                      grpc::Status status;
+                      if (def.physical_target.has_value()) {
+                          android::emulation::control::PhysicalModelValue request;
+                          request.set_target(*def.physical_target);
+                          android::emulation::control::PhysicalModelValue reply;
+                          status = stub->getPhysicalModel(context.get(), request, &reply);
+                      } else {
+                          auto request = make_sensor_request(def.sensor_id);
+                          android::emulation::control::SensorValue reply;
+                          status = stub->getSensor(context.get(), request, &reply);
+                      }
                       absl::StrAppendFormat(&out, "%s: %s.\r\n", def.name,
                                             status.ok() ? "enabled" : "disabled");
                   }
@@ -926,15 +937,26 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
                   ASSIGN_OR_RETURN(const auto* def, find_sensor_or_error(*sensor_name));
                   ASSIGN_OR_RETURN(auto stub, ctx.EmulatorControllerStub());
                   ASSIGN_OR_RETURN(auto context, ctx.NewContext());
-                  auto request = make_sensor_request(def->sensor_id);
-                  android::emulation::control::SensorValue reply;
-                  RETURN_IF_ERROR(
-                          GrpcStatusToAbslStatus(stub->getSensor(context.get(), request, &reply)));
+                  android::emulation::control::ParameterValue value;
+                  if (def->physical_target.has_value()) {
+                      android::emulation::control::PhysicalModelValue request;
+                      request.set_target(*def->physical_target);
+                      android::emulation::control::PhysicalModelValue reply;
+                      RETURN_IF_ERROR(GrpcStatusToAbslStatus(
+                              stub->getPhysicalModel(context.get(), request, &reply)));
+                      value = reply.value();
+                  } else {
+                      auto request = make_sensor_request(def->sensor_id);
+                      android::emulation::control::SensorValue reply;
+                      RETURN_IF_ERROR(GrpcStatusToAbslStatus(
+                              stub->getSensor(context.get(), request, &reply)));
+                      value = reply.value();
+                  }
 
                   std::string out = absl::StrCat(*sensor_name, " = ");
-                  const auto& data = reply.value().data();
+                  const auto& data = value.data();
                   for (size_t i = 0; i < def->value_count; ++i) {
-                      float val = i < static_cast<size_t>(data.size()) ? data[i] : 0.0f;
+                      float val = i < static_cast<size_t>(data.size()) ? data[i] : 0.0F;
                       absl::StrAppendFormat(&out, "%g%s", val,
                                             (i == def->value_count - 1) ? "" : ":");
                   }
@@ -958,12 +980,21 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
                 ASSIGN_OR_RETURN(auto stub, ctx.EmulatorControllerStub());
                 ASSIGN_OR_RETURN(auto context, ctx.NewContext());
 
+                google::protobuf::Empty response;
+                if (def->physical_target.has_value()) {
+                    android::emulation::control::PhysicalModelValue request;
+                    request.set_target(*def->physical_target);
+                    for (float v : parsed_values->data) {
+                        request.mutable_value()->add_data(v);
+                    }
+                    return GrpcStatusToAbslStatus(
+                            stub->setPhysicalModel(context.get(), request, &response));
+                }
+
                 auto request = make_sensor_request(def->sensor_id);
                 for (float v : parsed_values->data) {
                     request.mutable_value()->add_data(v);
                 }
-
-                google::protobuf::Empty response;
                 return GrpcStatusToAbslStatus(stub->setSensor(context.get(), request, &response));
             });
     // --- Physics Commands ---

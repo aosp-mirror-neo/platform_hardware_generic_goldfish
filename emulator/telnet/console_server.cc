@@ -216,11 +216,15 @@ absl::Status ConsoleServer::Stop(absl::Duration timeout) {
     }
 
     // Do not early return if server_to_close is null; concurrent Stop() calls must still wait for
-    // active_sessions_ to drain.
+    // active_sessions_ to drain. Destroy pending ThreadedEventLoops outside mutex_ so any in-flight
+    // handoff entering OnClientConnected() cannot deadlock on mutex_.
+    PendingLoops pending_to_destroy;
     {
         const absl::MutexLock lock(mutex_);
+        pending_to_destroy = std::move(pending_loops_);
         pending_loops_.clear();
     }
+    pending_to_destroy.clear();
 
     StopActiveConnections();
 
@@ -300,61 +304,64 @@ EventLoop* ConsoleServer::ProvideLoopForConnection(Endpoint remote) {
 }
 
 bool ConsoleServer::OnClientConnected(std::shared_ptr<AsyncSocket> socket) {
-    std::unique_ptr<ThreadedEventLoop> thread_loop;
+    auto* loop = socket->GetLoop();
     Endpoint remote;
     {
         const absl::MutexLock lock(mutex_);
-        auto* loop = socket->GetLoop();
         auto it = pending_loops_.find(loop);
         if (it == pending_loops_.end()) {
             // Concurrency corner case where we are shutting down while half way
             // in a connect. i.e. we handed out a loop and someone stopped us.
             return false;
         }
-
-        thread_loop = std::move(it->second.loop);
-        remote = std::move(it->second.remote);
-        pending_loops_.erase(it);
+        remote = it->second.remote;
     }
 
     const uint64_t session_id = next_session_id_.fetch_add(1, std::memory_order_relaxed);
-    LOG(INFO) << "New console session " << session_id << " established from "
-              << goldfish::network::ToString(remote);
-
     auto context = handler_->CreateContext();
     auto conn = std::make_shared<Connection>(std::move(socket), handler_, std::move(context),
-                                             weak_from_this(), session_id, std::move(remote));
+                                             weak_from_this(), session_id, remote);
 
     {
+        // Move the loop from pending_loops_ to active_sessions_ under one lock, so a concurrent
+        // Stop() either reclaims the loop first (we bail out) or finds the session to close.
         const absl::MutexLock lock(mutex_);
-        auto [it, inserted] = active_sessions_.try_emplace(
-                session_id, Session{.connection = conn, .loop = std::move(thread_loop)});
+        auto it = pending_loops_.find(loop);
+        if (it == pending_loops_.end()) {
+            return false;
+        }
+        auto [session_it, inserted] = active_sessions_.try_emplace(
+                session_id,
+                Session{.loop = std::shared_ptr<ThreadedEventLoop>(std::move(it->second.loop)),
+                        .connection = conn});
         DCHECK(inserted) << "Duplicate session ID in active_sessions_: " << session_id;
+        pending_loops_.erase(it);
     }
 
+    LOG(INFO) << "New console session " << session_id << " established from "
+              << goldfish::network::ToString(remote);
     conn->Start();
     return true;
 }
 
 void ConsoleServer::StopActiveConnections() {
-    std::vector<std::shared_ptr<Connection>> conns;
+    std::vector<Session> sessions;
     {
         const absl::MutexLock lock(mutex_);
         if (active_sessions_.empty()) return;
         VLOG(1) << "Stopping " << active_sessions_.size() << " active console connections.";
+        sessions.reserve(active_sessions_.size());
         for (const auto& [id, session] : active_sessions_) {
-            // We cannot move the connection as StopActiveConnections can be called multiple times
-            // (e.g. multiple Stop() calls, or Stop() followed by dtor), so we collect shared_ptrs
-            // to all connections first, then call Close on them without holding the lock.
-            conns.push_back(session.connection);
+            // Pin both connection and its ThreadedEventLoop so a concurrent RemoveConnection() on
+            // main_loop_ cannot destroy socket_->GetLoop() while Close() posts to it.
+            sessions.push_back(session);
         }
     }
 
-    // Next we are going to request all connections to stop.
-    // This will trigger the connection's Close method, which will in turn trigger the
-    // OnClose callback that removes the connection from active_sessions_.
-    for (auto& conn : conns) {
-        conn->Close();
+    // Request all connections to close on their respective session loops, triggering OnClose ->
+    // RequestTeardown -> RemoveConnection on main_loop_.
+    for (const auto& session : sessions) {
+        session.connection->Close();
     }
 }
 
@@ -370,6 +377,9 @@ void ConsoleServer::RemoveConnection(uint64_t id) {
             << "RemoveConnection must be called on the main loop thread, otherwise we risk "
                "deadlocking on ThreadedEventLoop destruction";
 
+    // Erase under mutex_ so a drained session count means the session thread has been joined and
+    // its Connection destroyed. A concurrent StopActiveConnections() snapshot keeps the loop alive
+    // until that snapshot is released.
     const absl::MutexLock lock(mutex_);
     active_sessions_.erase(id);
 }

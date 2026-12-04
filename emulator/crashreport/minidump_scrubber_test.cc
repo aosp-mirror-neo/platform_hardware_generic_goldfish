@@ -54,6 +54,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -1827,15 +1828,47 @@ TEST(MinidumpScrubberTest, HandlesNullAndMalformedMinidumpBoundariesSafely) {
              static_cast<uint32_t>(crashpad::kMinidumpStreamTypeModuleList),
              static_cast<uint32_t>(crashpad::kMinidumpStreamTypeUnloadedModuleList),
              static_cast<uint32_t>(crashpad::kMinidumpStreamTypeThreadList),
+             static_cast<uint32_t>(crashpad::kMinidumpStreamTypeMemoryList),
          }) {
         std::vector<RawStreamSpec> specs;
-        if (truncated_stream == crashpad::kMinidumpStreamTypeThreadList) {
+        if (truncated_stream == crashpad::kMinidumpStreamTypeThreadList ||
+            truncated_stream == crashpad::kMinidumpStreamTypeMemoryList) {
             specs.push_back(valid_sys_spec);
         }
         specs.push_back({truncated_stream, "xx", std::nullopt, 2U});
         crashpad::StringFile f;
         f.SetString(make_minidump_from_specs(specs));
         EXPECT_FALSE(ScrubMinidumpPii(&f, &scrubbed)) << "stream_type=" << truncated_stream;
+    }
+
+    // MemoryListStream header past EOF or descriptor count exceeding stream/file bounds must fail
+    // closed.
+    {
+        crashpad::StringFile oob_mem_hdr;
+        oob_mem_hdr.SetString(make_minidump_from_specs({
+            valid_sys_spec,
+            {crashpad::kMinidumpStreamTypeMemoryList,
+             std::string(reinterpret_cast<const char*>(&zero_count), 4U), 0xFFFFFF00U, 20U},
+        }));
+        EXPECT_FALSE(ScrubMinidumpPii(&oob_mem_hdr, &scrubbed));
+
+        const uint32_t oversized_count = 4U;
+        crashpad::StringFile count_exceeds_stream;
+        count_exceeds_stream.SetString(make_minidump_from_specs({
+            valid_sys_spec,
+            {crashpad::kMinidumpStreamTypeMemoryList,
+             std::string(reinterpret_cast<const char*>(&oversized_count), 4U), std::nullopt, 4U},
+        }));
+        EXPECT_FALSE(ScrubMinidumpPii(&count_exceeds_stream, &scrubbed));
+
+        crashpad::StringFile count_exceeds_file;
+        count_exceeds_file.SetString(make_minidump_from_specs({
+            valid_sys_spec,
+            {crashpad::kMinidumpStreamTypeMemoryList,
+             std::string(reinterpret_cast<const char*>(&oversized_count), 4U), std::nullopt,
+             static_cast<uint32_t>(4U + oversized_count * sizeof(MINIDUMP_MEMORY_DESCRIPTOR))},
+        }));
+        EXPECT_FALSE(ScrubMinidumpPii(&count_exceeds_file, &scrubbed));
     }
 
     // Out-of-bounds simple_annotations RVA inside CrashpadInfoStream must also fail closed.
@@ -2028,6 +2061,91 @@ TEST(MinidumpScrubberTest, RejectsNestedMalformedRecordsAndHandlesExpandedSaniti
         t.Stack.Memory.Rva = 0xFFFFFF00U;
         std::memcpy(d->data() + th0_off, &t, sizeof(t));
     });
+
+    // 6. Malformed MINIDUMP_MEMORY_DESCRIPTOR entries: Rva == 0 (with DataSize > 0), Rva past EOF,
+    //    DataSize exceeding file bounds, and StartOfMemoryRange + DataSize uint64 overflow.
+    const auto mem_loc =
+            FindStreamLocation(valid_base, crashpad::kMinidumpStreamTypeMemoryList, nullptr);
+    ASSERT_TRUE(mem_loc.has_value());
+    const size_t desc0_off = mem_loc->Rva + sizeof(uint32_t);
+    expect_mutation_rejected([&](std::string* d) {
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        std::memcpy(&desc, d->data() + desc0_off, sizeof(desc));
+        desc.Memory.Rva = 0U;
+        std::memcpy(d->data() + desc0_off, &desc, sizeof(desc));
+    });
+    expect_mutation_rejected([&](std::string* d) {
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        std::memcpy(&desc, d->data() + desc0_off, sizeof(desc));
+        desc.Memory.Rva = 0xFFFFFF00U;
+        std::memcpy(d->data() + desc0_off, &desc, sizeof(desc));
+    });
+    expect_mutation_rejected([&](std::string* d) {
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        std::memcpy(&desc, d->data() + desc0_off, sizeof(desc));
+        desc.Memory.DataSize = static_cast<uint32_t>(d->size() + 64U);
+        std::memcpy(d->data() + desc0_off, &desc, sizeof(desc));
+    });
+    expect_mutation_rejected([&](std::string* d) {
+        MINIDUMP_MEMORY_DESCRIPTOR desc{};
+        std::memcpy(&desc, d->data() + desc0_off, sizeof(desc));
+        desc.StartOfMemoryRange = std::numeric_limits<uint64_t>::max() - 4ULL;
+        desc.Memory.DataSize = 16U;
+        std::memcpy(d->data() + desc0_off, &desc, sizeof(desc));
+    });
+
+    // 7. DataSize == 0 descriptors in MemoryListStream are skipped and compacted cleanly so
+    //    Breakpad's MinidumpMemoryList::Read() accepts the scrubbed minidump (both 4-byte and
+    //    8-byte aligned MemoryList headers).
+    for (const size_t hdr_bytes : {size_t{4}, size_t{8}}) {
+        std::string with_empty_desc = valid_base;
+        size_t mem_dir_off = 0;
+        const auto cur_loc = FindStreamLocation(
+                with_empty_desc, crashpad::kMinidumpStreamTypeMemoryList, &mem_dir_off);
+        ASSERT_TRUE(cur_loc.has_value());
+        uint32_t orig_count = 0;
+        std::memcpy(&orig_count, with_empty_desc.data() + cur_loc->Rva, sizeof(orig_count));
+        ASSERT_EQ(orig_count, 1U);
+
+        MINIDUMP_MEMORY_DESCRIPTOR stack_desc{};
+        std::memcpy(&stack_desc, with_empty_desc.data() + cur_loc->Rva + sizeof(uint32_t),
+                    sizeof(stack_desc));
+        MINIDUMP_MEMORY_DESCRIPTOR zero_size_desc{};
+        zero_size_desc.StartOfMemoryRange = 0x60000000ULL;
+        zero_size_desc.Memory.DataSize = 0U;
+        zero_size_desc.Memory.Rva = 0U;
+
+        while ((with_empty_desc.size() & 7U) != 0) {
+            with_empty_desc.push_back('\0');
+        }
+        const auto new_rva = static_cast<RVA>(with_empty_desc.size());
+        const uint32_t new_count = 2U;
+        const uint32_t zero_pad = 0U;
+        with_empty_desc.append(reinterpret_cast<const char*>(&new_count), sizeof(new_count));
+        if (hdr_bytes == 8U) {
+            with_empty_desc.append(reinterpret_cast<const char*>(&zero_pad), sizeof(zero_pad));
+        }
+        with_empty_desc.append(reinterpret_cast<const char*>(&zero_size_desc),
+                               sizeof(zero_size_desc));
+        with_empty_desc.append(reinterpret_cast<const char*>(&stack_desc), sizeof(stack_desc));
+
+        MINIDUMP_DIRECTORY dir{};
+        std::memcpy(&dir, with_empty_desc.data() + mem_dir_off, sizeof(dir));
+        dir.Location.Rva = new_rva;
+        dir.Location.DataSize =
+                static_cast<uint32_t>(hdr_bytes + new_count * sizeof(MINIDUMP_MEMORY_DESCRIPTOR));
+        std::memcpy(with_empty_desc.data() + mem_dir_off, &dir, sizeof(dir));
+
+        crashpad::StringFile compacted;
+        ASSERT_TRUE(ScrubRawMinidumpString(with_empty_desc, &compacted))
+                << "hdr_bytes=" << hdr_bytes;
+        VerifyBreakpadAcceptsMinidump(compacted.string(), /*expected_memory_regions=*/1);
+
+        const auto out_loc = FindStreamLocation(compacted.string(),
+                                                crashpad::kMinidumpStreamTypeMemoryList, nullptr);
+        ASSERT_TRUE(out_loc.has_value());
+        EXPECT_EQ(out_loc->DataSize, hdr_bytes + sizeof(MINIDUMP_MEMORY_DESCRIPTOR));
+    }
 }
 
 }  // namespace

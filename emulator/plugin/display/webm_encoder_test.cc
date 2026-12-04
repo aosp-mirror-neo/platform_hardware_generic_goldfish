@@ -184,36 +184,81 @@ TEST(WebMEncoderTest, EncodesToUnicodeOutputPath) {
     android::base::file::rm(output_path).IgnoreError();
 }
 
-TEST(WebMEncoderTest, SizesYuvFrameBufferToDownscaledCodecResolution) {
-    constexpr int kWidth = 1280;
-    constexpr int kHeight = 720;
-    constexpr size_t kUnscaledYuv420Bytes = static_cast<size_t>(kWidth) * kHeight * 3 / 2;
-    constexpr size_t kScaledYuv420Bytes = static_cast<size_t>(kWidth / 2) * (kHeight / 2) * 3 / 2;
+struct VideoDimensions {
+    int width = 0;
+    int height = 0;
+};
 
-    const std::filesystem::path output_path =
-            GetTempOutputPath("webm_encoder_yuv_frame_size_test.webm");
+// Reads the coded video dimensions back from a finished WebM file.
+VideoDimensions ProbeVideoDimensions(const std::filesystem::path& path) {
+    VideoDimensions dims;
+    AVFormatContext* fmt_ctx = nullptr;
+    if (avformat_open_input(&fmt_ctx, PathToUtf8(path).c_str(), nullptr, nullptr) < 0) {
+        return dims;
+    }
+    if (avformat_find_stream_info(fmt_ctx, nullptr) >= 0) {
+        const int stream = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (stream >= 0) {
+            dims.width = fmt_ctx->streams[stream]->codecpar->width;
+            dims.height = fmt_ctx->streams[stream]->codecpar->height;
+        }
+    }
+    avformat_close_input(&fmt_ctx);
+    return dims;
+}
+
+// Encodes one synthetic frame at the given size and returns the dimensions
+// recorded in the output file.
+VideoDimensions EncodeOneFrameAndProbe(const std::string& filename, int width, int height,
+                                       size_t* yuv_frame_buffer_bytes = nullptr) {
+    const std::filesystem::path output_path = GetTempOutputPath(filename);
     android::base::file::rm(output_path).IgnoreError();
 
-    WebMEncoder encoder(output_path.string(), kWidth, kHeight, kDefaultFps, kDefaultBitrate);
+    WebMEncoder encoder(output_path.string(), width, height, kDefaultFps, kDefaultBitrate);
     EXPECT_EQ(encoder.YuvFrameBufferBytes(), 0U);
-    ASSERT_TRUE(encoder.Init());
-
+    if (!encoder.Init()) {
+        ADD_FAILURE() << "Failed to initialize encoder for " << width << "x" << height;
+        return {};
+    }
     const size_t allocated_yuv_bytes = encoder.YuvFrameBufferBytes();
-    EXPECT_GE(allocated_yuv_bytes, kScaledYuv420Bytes);
-    EXPECT_LT(allocated_yuv_bytes * 2, kUnscaledYuv420Bytes);
+    if (yuv_frame_buffer_bytes != nullptr) {
+        *yuv_frame_buffer_bytes = allocated_yuv_bytes;
+    }
 
-    const std::vector<uint8_t> frame = MakeSyntheticRgbFrame(kWidth, kHeight, 23U);
+    const std::vector<uint8_t> frame = MakeSyntheticRgbFrame(width, height, 23U);
     encoder.AddFrame(frame.data());
-    ASSERT_TRUE(WaitForEncodedFrames(encoder, 1U));
+    EXPECT_TRUE(WaitForEncodedFrames(encoder, 1U));
     EXPECT_EQ(encoder.YuvFrameBufferBytes(), allocated_yuv_bytes);
-
     encoder.Finish();
-    ASSERT_TRUE(android::base::file::exists(output_path));
-    const auto file_size = android::base::file::file_size(output_path);
-    ASSERT_TRUE(file_size.ok()) << file_size.status();
-    EXPECT_GT(file_size->Bytes(), 0U);
 
+    const VideoDimensions dims = ProbeVideoDimensions(output_path);
     android::base::file::rm(output_path).IgnoreError();
+    return dims;
+}
+
+TEST(WebMEncoderTest, EncodesAtInputResolution) {
+    constexpr int kWidth = 480;
+    constexpr int kHeight = 800;
+    constexpr size_t kYuv420Bytes = static_cast<size_t>(kWidth) * kHeight * 3 / 2;
+
+    size_t yuv_bytes = 0;
+    const VideoDimensions dims = EncodeOneFrameAndProbe("webm_encoder_input_resolution_test.webm",
+                                                        kWidth, kHeight, &yuv_bytes);
+
+    EXPECT_EQ(dims.width, kWidth);
+    EXPECT_EQ(dims.height, kHeight);
+    EXPECT_GE(yuv_bytes, kYuv420Bytes);
+}
+
+TEST(WebMEncoderTest, EncodesOddResolution) {
+    constexpr int kWidth = 241;
+    constexpr int kHeight = 401;
+
+    const VideoDimensions dims =
+            EncodeOneFrameAndProbe("webm_encoder_odd_resolution_test.webm", kWidth, kHeight);
+
+    EXPECT_EQ(dims.width, kWidth);
+    EXPECT_EQ(dims.height, kHeight);
 }
 
 }  // namespace

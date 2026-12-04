@@ -17,10 +17,12 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
 
 #include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
@@ -36,12 +38,14 @@ struct AvdWritableOptions {
     bool wipe_data = false;
     bool read_only = false;
     bool verbose = false;
+    fs::path tmp_directory;
 
-    static AvdWritableOptions From(const AndroidOptions& opts) {
+    static AvdWritableOptions From(const AndroidOptions& opts, fs::path tmp_directory) {
         return {
             .wipe_data = opts.wipe_data != 0,
             .read_only = opts.read_only != 0,
             .verbose = opts.verbose != 0,
+            .tmp_directory = std::move(tmp_directory),
         };
     }
 };
@@ -125,7 +129,7 @@ class Avd {
 
     // Type of the device this will be extracted for the build.prop
     // file associated with the system image used by this avd.
-    virtual DeviceType GetDeviceType() const = 0;
+    virtual android::goldfish::DeviceType DeviceType() const = 0;
 
     /**
      * @brief Returns the path to the AVD's content directory. Before
@@ -135,6 +139,12 @@ class Avd {
      * to an ephemeral shallow-copy session directory.
      */
     virtual fs::path GetContentPath() const = 0;
+
+    /**
+     * @brief Returns when the AVD was created, or `std::nullopt` when
+     * unavailable or when launched directly from an Android platform build.
+     */
+    virtual std::optional<absl::Time> CreationTime() const = 0;
 
     /**
      * @brief Performs post-lock writable preparation on the AVD content
@@ -294,10 +304,6 @@ class Avd {
   private:
     static absl::StatusOr<std::unique_ptr<Avd>> FromName(const Options& options);
     static absl::StatusOr<std::unique_ptr<Avd>> FromAndroidBuild(const Options& options);
-    static absl::StatusOr<std::unique_ptr<Avd>> FromSysDirs(
-            const AndroidOptions& opts, const android::goldfish::UserPaths& user_paths,
-            const std::string& name, IniFile config_ini, fs::path content_path,
-            SystemImagePaths system_image_paths);
 };
 
 }  // namespace android::goldfish

@@ -46,15 +46,48 @@ using android::crashreport::CrashSystem;
 
 class CrashTest : public ::testing::Test {
   protected:
+    static void SetUpTestSuite() {
+#ifndef _WIN32
+        absl::SetVLogLevel("*", 1);
+        sTempDir = std::make_unique<TestTempDir>("crash_test_db");
+        sDbPath = sTempDir->Path() / "测试_🚀_é" / "db";
+        std::filesystem::create_directories(sDbPath);
+        if (Bazel::InBazel()) {
+            const std::string crashpad_handler =
+                    Bazel::RunfilesPath("crashpad+/handler/crashpad_handler");
+            LOG(INFO) << "Using " << android::crashreport::kCrashpadHandlerEnvVar << ":"
+                      << crashpad_handler;
+            System::Get()->EnvSet(std::string(android::crashreport::kCrashpadHandlerEnvVar),
+                                  crashpad_handler);
+            System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar),
+                                  sDbPath.string());
+            const absl::Status status = CrashSystem::Get().Initialize({
+                .handler_path = crashpad_handler,
+                .database_directory = sDbPath,
+                .process_type = android::crashreport::ProcessType::kLauncher,
+            });
+            ASSERT_TRUE(status.ok()) << status;
+        }
+#endif
+    }
+
+    static void TearDownTestSuite() {
+#ifndef _WIN32
+        sTempDir.reset();
+        sDbPath.clear();
+        System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar), "");
+#endif
+    }
+
     void SetUp() override {
 #ifdef _WIN32
         // TODO(whollins,b/449212254): Fix this.
         GTEST_SKIP() << "crash report generation is currently broken on windows";
 #endif
-        absl::SetVLogLevel("*", 1);
-        mTempDir = std::make_unique<TestTempDir>("crash_test_db");
-        mDbPath = mTempDir->Path() / "测试_🚀_é" / "db";
-        std::filesystem::create_directories(mDbPath);
+        if (!Bazel::InBazel()) {
+            GTEST_SKIP() << "This test can only be run under Bazel";
+        }
+        mDbPath = sDbPath;
         System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar),
                               mDbPath.string());
         mCrashdatabase = InitializeCrashDatabase();
@@ -65,9 +98,8 @@ class CrashTest : public ::testing::Test {
     void TearDown() override {
         deleteReports();
         mCrashdatabase.reset();
-        mTempDir.reset();
-        System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar), "");
         System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), "");
+        System::Get()->EnvSet(std::string(android::crashreport::kUploadConsentEnvVar), "");
     }
 
     std::vector<CrashReportDatabase::Report> getAllReports() {
@@ -98,9 +130,8 @@ class CrashTest : public ::testing::Test {
                                   crashpad_handler);
         }
 
-        auto database_path = CrashSystem::DatabaseDirectory();
         auto crashDatabase =
-                crashpad::CrashReportDatabase::Initialize(base::FilePath(database_path));
+                crashpad::CrashReportDatabase::Initialize(base::FilePath(mDbPath.native()));
         if (crashDatabase && crashDatabase->GetSettings()) {
             crashDatabase->GetSettings()->SetUploadsEnabled(false);
         }
@@ -134,7 +165,8 @@ class CrashTest : public ::testing::Test {
         return false;
     }
 
-    std::unique_ptr<TestTempDir> mTempDir;
+    inline static std::unique_ptr<TestTempDir> sTempDir;
+    inline static fs::path sDbPath;
     fs::path mDbPath;
     std::unique_ptr<CrashReportDatabase> mCrashdatabase;
 };
@@ -212,4 +244,41 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_launcher_crashes_before_qemu_in_sam
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("session_phase"), "RUNNING_GENERAL");
     EXPECT_EQ(params->at("exit_started"), "true");
+}
+
+TEST_F(CrashTest, minidump_records_upload_consent_from_child_env) {
+    constexpr char kSessionId[] = "44444444-5555-6666-7777-888888888888";
+    System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), kSessionId);
+    System::Get()->EnvSet(std::string(android::crashreport::kUploadConsentEnvVar), "never");
+
+    const size_t before = getAllReports().size();
+    crash({"--process_type=qemu"});
+    ASSERT_TRUE(waitForNewReportCount(before));
+
+    const auto by_session = CrashSystem::Get().GetReportsBySession();
+    const auto session_it = by_session.find(kSessionId);
+    ASSERT_NE(session_it, by_session.end());
+
+    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    ASSERT_TRUE(params.ok()) << params.status();
+    EXPECT_EQ(params->at("upload_consent"), "never");
+}
+
+TEST_F(CrashTest, launcher_initialize_tags_minidump_from_config) {
+    constexpr char kSessionId[] = "55555555-6666-7777-8888-999999999999";
+
+    const size_t before = getAllReports().size();
+    crash({"--process_type=launcher", "--session_id", kSessionId, "--upload_consent=always"});
+    ASSERT_TRUE(waitForNewReportCount(before));
+
+    const auto by_session = CrashSystem::Get().GetReportsBySession();
+    const auto session_it = by_session.find(kSessionId);
+    ASSERT_NE(session_it, by_session.end());
+    EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kLauncher);
+
+    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    ASSERT_TRUE(params.ok()) << params.status();
+    EXPECT_EQ(params->at("process_type"), "launcher");
+    EXPECT_EQ(params->at("session_id"), kSessionId);
+    EXPECT_EQ(params->at("upload_consent"), "always");
 }

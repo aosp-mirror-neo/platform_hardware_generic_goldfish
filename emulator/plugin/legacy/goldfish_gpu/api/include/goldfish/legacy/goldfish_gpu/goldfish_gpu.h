@@ -47,8 +47,23 @@ using OpenglesWritableCallback = std::function<void()>;
 using MapUserMemoryCallback = std::function<bool(uint64_t gpa, void* hva, uint64_t size)>;
 using UnmapUserMemoryCallback = std::function<bool(uint64_t gpa, uint64_t size)>;
 using ResolveDmaHostAddrCallback = std::function<void*(uint64_t gpa)>;
+using IsBar1MappingValidCallback = std::function<bool(uint64_t bar_offset, uint64_t size)>;
+using WriteBar1MappingCallback =
+        std::function<bool(uint64_t bar_offset, const void* src, size_t size)>;
 using GoldfishPostCallback =
         std::function<void(uint32_t width, uint32_t height, const uint8_t* bgra_pixels)>;
+
+// Color aspects of a YUV frame handed to `UploadYuv420Frame()`, in the Android
+// ColorAspects numbering (the same values goldfish::media::MediaColorMetadata
+// carries and gfxstream's YUVConverter selects its conversion matrix by):
+//   primaries: 1 = BT.709, 4 = BT.601, 6 = BT.2020
+//   range:     1 = full, 2 = limited
+//   transfer:  3 = SMPTE 170M
+struct YuvColorAspects {
+    uint32_t primaries = 4;
+    uint32_t range = 2;
+    uint32_t transfer = 3;
+};
 
 // Controls how state-invariant verification in GoldfishGpu reacts to a
 // violation at snapshot and lifecycle boundaries (mirrors GfxstreamVerifyMode
@@ -130,6 +145,19 @@ class IGoldfishGpu {
     virtual void SetMemoryMappingCallbacks(MapUserMemoryCallback map_cb,
                                            UnmapUserMemoryCallback unmap_cb,
                                            ResolveDmaHostAddrCallback resolve_dma_cb) = 0;
+    // Registers thread-safe, bounds-checked BAR 1 accessors keyed by BAR 1-relative
+    // offset (not GPA), so host devices such as GasCameraClient can validate and write
+    // guest-shared BAR 1 memory without acquiring the QEMU BQL.
+    virtual void SetBar1AccessCallbacks(IsBar1MappingValidCallback is_valid_cb,
+                                        WriteBar1MappingCallback write_cb) = 0;
+    // True while a goldfish_address_space device has registered BAR 1 accessors.
+    virtual bool HasBar1Access() const = 0;
+    // Returns true iff [bar_offset, bar_offset + size) lies wholly within a single
+    // live BAR 1 mapping.
+    virtual bool IsBar1MappingValid(uint64_t bar_offset, uint64_t size) const = 0;
+    // Atomically validates [bar_offset, bar_offset + size) and copies `size` bytes
+    // from `src` into the mapped host buffer under the mapping-table lock.
+    virtual bool WriteBar1Mapping(uint64_t bar_offset, const void* src, size_t size) = 0;
     virtual absl::StatusOr<AsgBlob> CreateAsgBlob(uint64_t size) = 0;
     // Snapshot load: registers storage for a saved `context_handle` before
     // `Load()` recreates its gfxstream consumer.
@@ -176,6 +204,22 @@ class IGoldfishGpu {
                                   int* dpi_y) const = 0;
     // -1 until SetDisplayActiveConfig() was called.
     virtual int GetDisplayActiveConfig() const = 0;
+    // Host video decoding (goldfish_address_space kMedia subdevice): uploads an
+    // 8-bit planar I420 frame (Y of `width * height` bytes, then U and V of
+    // `(width / 2) * (height / 2)` bytes each, the YV21 layout gfxstream
+    // reads for FRAMEWORK_FORMAT_YUV_420_888) into the
+    // gfxstream ColorBuffer `handle`; gfxstream converts it to the buffer's
+    // RGBA texture on the host using `aspects`.
+    // Must never be called while holding the QEMU BQL: gfxstream's
+    // `update_color_buffer_from_framework_format` (`FrameBuffer::updateColorBuffer`)
+    // acquires `FrameBuffer::Impl::m_lock`, whereas gfxstream render threads
+    // acquire `m_lock` (and `VkEmulation::mMutex`) before the BQL.
+    // FAILED_PRECONDITION while the renderer is not running (before Start(),
+    // quiesced for a snapshot, or during a snapshot pre-load), INVALID_ARGUMENT
+    // when `size` does not match the dimensions or `handle` is 0.
+    virtual absl::Status UploadYuv420Frame(uint32_t handle, uint32_t width, uint32_t height,
+                                           const uint8_t* i420, size_t size,
+                                           const YuvColorAspects& aspects) = 0;
     virtual absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback on_host_data,
                                                         OpenglesWritableCallback on_writable) = 0;
     // Snapshot load: re-attaches the pipe's callbacks to a saved `id`. The
@@ -195,5 +239,7 @@ using RenderLibFactory = std::function<std::unique_ptr<gfxstream::RenderLib>()>;
 void SetRenderLibFactoryForTesting(RenderLibFactory factory);
 // Blocks until every DestroyProcessContext() cleanup queued so far has run.
 void WaitForProcessCleanupsForTesting();
+// Blocks until every runtime CloseAsg() consumer destroy queued so far has run.
+void WaitForAsgDestroysForTesting();
 
 }  // namespace goldfish::legacy

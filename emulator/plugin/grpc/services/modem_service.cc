@@ -20,6 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -381,7 +384,17 @@ ModemServiceImpl::ModemServiceImpl(
 }
 
 ModemServiceImpl::~ModemServiceImpl() {
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        shutting_down_ = true;
+    }
     poll_timer_.reset();
+    // IModemSimulatorClient guarantees that the callback of a pending ListCallsAsync() still runs
+    // exactly once after CancelPendingCalls(), so this wait ends when OnPollCallsCompleted() has.
+    client_->CancelPendingCalls();
+    const auto poll_done = +[](const bool* in_flight) { return !*in_flight; };
+    const absl::MutexLock lock(calls_mutex_);
+    calls_mutex_.Await(absl::Condition(poll_done, &poll_in_flight_));
 }
 
 ::grpc::Status ModemServiceImpl::setCellInfo(::grpc::ServerContext* /*context*/,
@@ -597,18 +610,35 @@ bool ModemServiceImpl::PollCallsIfSubscribed() {
     uint64_t epoch_before = 0;
     {
         const absl::MutexLock lock(calls_mutex_);
+        if (shutting_down_ || poll_in_flight_) {
+            return true;
+        }
+        poll_in_flight_ = true;
         epoch_before = calls_epoch_;
     }
-    auto calls = client_->ListCalls();
+    client_->ListCallsAsync(
+            [this, epoch_before](absl::StatusOr<std::vector<ClientType::Call>> calls) {
+                OnPollCallsCompleted(epoch_before, std::move(calls));
+            });
+    return true;
+}
+
+void ModemServiceImpl::OnPollCallsCompleted(const uint64_t epoch_before,
+                                            absl::StatusOr<std::vector<ClientType::Call>> calls) {
+    const auto clear_in_flight = absl::MakeCleanup([this]() {
+        const absl::MutexLock lock(calls_mutex_);
+        poll_in_flight_ = false;
+    });
     if (!calls.ok()) {
-        return true;
+        return;
     }
     bool changed = false;
     {
         const absl::MutexLock lock(calls_mutex_);
-        if (calls_epoch_ != epoch_before) {
-            // A concurrent RPC mutation already refreshed cached_calls_ with newer state.
-            return true;
+        if (shutting_down_ || calls_epoch_ != epoch_before) {
+            // Service is tearing down or a concurrent RPC mutation already refreshed cached_calls_
+            // with newer state.
+            return;
         }
         if (!CallsEqual(*calls, cached_calls_)) {
             cached_calls_ = *std::move(calls);
@@ -619,7 +649,6 @@ bool ModemServiceImpl::PollCallsIfSubscribed() {
     if (changed) {
         phone_events_.FireEvent(PhoneCallsChanged{});
     }
-    return true;
 }
 
 }  // namespace incubating
