@@ -100,48 +100,41 @@ void ConfigureAngleFeatureOverrides(std::string_view vulkan_icd,
 }
 
 #ifdef __linux__
-constexpr std::string_view kAngleDefaultPlatformEnv = "ANGLE_DEFAULT_PLATFORM";
-constexpr std::string_view kAnglePlatformVulkan = "vulkan";
 constexpr std::string_view kLdLibraryPathEnv = "LD_LIBRARY_PATH";
 constexpr std::string_view kGlesAngleSubdir = "gles_angle";
 constexpr std::string_view kVulkanSubdir = "vulkan";
 
-// On Linux, the default host GLES drivers in lib64/ are Mesa3D while source-built
-// ANGLE libraries live alongside them in lib64/gles_angle/. When the caller opts in
-// with ANGLE_DEFAULT_PLATFORM=vulkan, prepend lib64/gles_angle/ (and lib64/vulkan/
-// so ANGLE's dlopen("libvulkan.so") resolves the bundled Vulkan loader) to QEMU's
-// LD_LIBRARY_PATH without altering the launcher or Android Device Hub environment.
-void MaybeConfigureLinuxAngleLibraryPath(const EmulatorConfig& emulator,
-                                         absl::flat_hash_map<std::string, std::string>& env) {
-    if (System::Get()->EnvGet(kAngleDefaultPlatformEnv) != kAnglePlatformVulkan) {
-        return;
-    }
-
+// Configures QEMU's LD_LIBRARY_PATH on Linux to load the bundled ANGLE GLES
+// libraries from lib64/gles_angle/ (and lib64/vulkan/ so ANGLE's
+// dlopen("libvulkan.so") resolves the bundled Vulkan loader), without altering
+// the launcher or Android Device Hub environment.
+absl::Status ConfigureGLESLibraryPath(const EmulatorConfig& emulator,
+                                      absl::flat_hash_map<std::string, std::string>& env) {
     const fs::path& lib64_dir = emulator.emulator_paths().lib64_directory;
     if (lib64_dir.empty()) {
-        LOG(WARNING) << "ANGLE_DEFAULT_PLATFORM=vulkan requested, but emulator lib64 directory is "
-                        "not configured; cannot locate lib64/gles_angle and leaving "
-                        "LD_LIBRARY_PATH unchanged. Verify the emulator installation layout or "
-                        "unset ANGLE_DEFAULT_PLATFORM.";
-        return;
+        return absl::FailedPreconditionError(
+                "cannot locate lib64/gles_angle because emulator lib64 directory is not "
+                "configured; verify the emulator installation layout");
     }
 
     const fs::path gles_angle_dir = lib64_dir / kGlesAngleSubdir;
     std::error_code ec;
     const fs::file_status angle_status = fs::status(gles_angle_dir, ec);
-    if (ec || !fs::is_directory(angle_status)) {
-        const std::string reason =
-                angle_status.type() == fs::file_type::not_found
-                        ? (ec ? absl::StrCat("was not found (", ec.message(), ")")
-                              : "was not found")
-                        : (ec ? absl::StrCat("could not be accessed (", ec.message(), ")")
-                              : "is not a directory");
-        LOG(WARNING) << "ANGLE_DEFAULT_PLATFORM=vulkan requested, but ANGLE GLES directory '"
-                     << gles_angle_dir.string() << "' " << reason
-                     << "; falling back to default GLES libraries in '" << lib64_dir.string()
-                     << "'. Ensure lib64/gles_angle is packaged as an accessible directory or "
-                        "unset ANGLE_DEFAULT_PLATFORM.";
-        return;
+    if (angle_status.type() == fs::file_type::not_found) {
+        return absl::NotFoundError(absl::StrCat(
+                "ANGLE GLES directory '", gles_angle_dir.string(), "' ",
+                ec ? absl::StrCat("was not found (", ec.message(), ")") : "was not found",
+                "; ensure lib64/gles_angle is packaged in the emulator installation"));
+    }
+    if (ec) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "ANGLE GLES directory '", gles_angle_dir.string(), "' could not be accessed (",
+                ec.message(), "); verify directory permissions and emulator installation layout"));
+    }
+    if (!fs::is_directory(angle_status)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "ANGLE GLES path '", gles_angle_dir.string(),
+                "' is not a directory; ensure lib64/gles_angle is packaged as a directory"));
     }
 
     std::vector<std::string> ld_entries = {gles_angle_dir.string()};
@@ -154,8 +147,8 @@ void MaybeConfigureLinuxAngleLibraryPath(const EmulatorConfig& emulator,
         ld_entries.push_back(std::move(current_ld_path));
     }
     env[std::string(kLdLibraryPathEnv)] = absl::StrJoin(ld_entries, ":");
-    LOG(INFO) << "ANGLE_DEFAULT_PLATFORM=vulkan: using ANGLE GLES libraries from "
-              << gles_angle_dir.string();
+    LOG(INFO) << "Using ANGLE GLES libraries from " << gles_angle_dir.string();
+    return absl::OkStatus();
 }
 #endif
 
@@ -222,7 +215,10 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
     ConfigureAngleFeatureOverrides(mVulkanIcd, env);
 
 #ifdef __linux__
-    MaybeConfigureLinuxAngleLibraryPath(emulator, env);
+    if (const absl::Status status = ConfigureGLESLibraryPath(emulator, env); !status.ok()) {
+        LOG(ERROR) << "Failed to configure ANGLE GLES library path: " << status.message()
+                   << "; leaving LD_LIBRARY_PATH unchanged.";
+    }
 
     // The bundled Mesa libGLESv2.so/libEGL.so (used when the renderer needs
     // GLES, e.g. API < 37 guests) pull in lib64/libgallium_dri.so, which has a
@@ -463,11 +459,10 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     // that SnapshotStore writes to <snapshot_directory>/<snapshot name>/.
     std::optional<fs::path> snapshot_directory;
     if (mSnapshotDevice.snapshots_enabled()) {
-        snapshot_directory =
-                ::goldfish::snapshot::FileSnapshotStore(emulator.avd().GetContentPath(),
-                                                        kSnapshotVersion)
-                        .Root() /
-                "";
+        snapshot_directory = ::goldfish::snapshot::FileSnapshotStore(
+                                     emulator.avd().GetContentPath(), kSnapshotVersion)
+                                     .Root() /
+                             "";
     }
 
     const bool has_external_foldable_display =
