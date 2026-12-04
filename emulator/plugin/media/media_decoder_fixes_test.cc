@@ -172,7 +172,7 @@ class TestDecoderClient {
     TestDecoderClient(MediaCodecCore* core, MediaCodecType codec, uint32_t width = kSmallW,
                       uint32_t height = kSmallH, uint8_t h26x_pix_fmt = 0,
                       uint64_t vpx_session_id = 0x5a5a0001ULL,
-                      size_t region_size = MediaCodecCore::kRegionSize,
+                      size_t region_size = MediaCodecCore::kSlotSize,
                       size_t output_offset = kOutputOff)
             : core_(core)
             , codec_(codec)
@@ -538,7 +538,7 @@ TEST(MediaDecoderFixesTest, TenBitSnapshotRoundTripPreservesI42016Data) {
     //    then fetched with bpp=2 (kVpxImgFmtI42016).
     {
         MediaCodecCore enc_core(nullptr, MediaCodecOptions{.allow_hw_decode = false});
-        std::vector<uint8_t> region(MediaCodecCore::kRegionSize, 0);
+        std::vector<uint8_t> region(MediaCodecCore::kSlotSize, 0);
         uint8_t* slot = region.data();
         uint8_t* ret = slot + kReturnOff;
 
@@ -1279,7 +1279,7 @@ TEST(MediaDecoderFixesTest, H264AndHevcBitstreamVuiRangeReachesSinkWithoutSendMe
     for (const VuiCase& tc : kVuiCases) {
         SCOPED_TRACE(absl::StrCat("h264_", tc.label));
         MediaCodecCore enc_core(nullptr, MediaCodecOptions{.allow_hw_decode = false});
-        std::vector<uint8_t> region(MediaCodecCore::kRegionSize, 0);
+        std::vector<uint8_t> region(MediaCodecCore::kSlotSize, 0);
         uint8_t* slot = region.data();
         uint8_t* ret = slot + kReturnOff;
 
@@ -1352,7 +1352,7 @@ TEST(MediaDecoderFixesTest, H264AndHevcBitstreamVuiRangeReachesSinkWithoutSendMe
         SCOPED_TRACE(absl::StrCat("hevc_", tc.label));
         constexpr uint32_t kPcmDim = 32;
         MediaCodecCore enc_core(nullptr, MediaCodecOptions{.allow_hw_decode = false});
-        std::vector<uint8_t> region(MediaCodecCore::kRegionSize, 0);
+        std::vector<uint8_t> region(MediaCodecCore::kSlotSize, 0);
         uint8_t* slot = region.data();
         uint8_t* ret = slot + kReturnOff;
 
