@@ -80,6 +80,8 @@ TEST(GpuDeviceTest, DefaultSoftwareGpuEnv) {
                                      Pair("ANDROID_EMU_VK_ICD", "lavapipe"),
                                      Pair("ANDROID_EGL_ON_EGL", "1"),
                                      Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                                     Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                          "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                                      Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/default/launcher")));
 }
 
@@ -270,6 +272,57 @@ TEST(GpuDeviceTest, HostGpuModeAndLauncherDirEnv) {
 #endif
 }
 
+TEST(GpuDeviceTest, AngleFeatureOverridesDisabledForLavapipeAndPreservesCaller) {
+    base::TestSystem sys("");
+    HardwareConfig hw;
+    SnapshotDevice snapshot_dev;
+
+    // Lavapipe disables VkEvent-based barriers by default and merges caller overrides without
+    // duplicating already-present features.
+    {
+        FakeEmulator emu;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        EXPECT_THAT(
+                dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                       "useVkEventForImageBarrier:useVkEventForBufferBarrier")));
+
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature:useVkEventForImageBarrier");
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    testing::Contains(Pair(
+                            "ANGLE_FEATURE_OVERRIDES_DISABLED",
+                            "customFeature:useVkEventForImageBarrier:useVkEventForBufferBarrier")));
+    }
+
+    // Host GPU mode does not add Lavapipe overrides, but preserves caller overrides when set.
+    {
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "");
+        FakeEmulator emu;
+        emu.gpu_selection() = {
+            .requested_gpu_mode = "host",
+            .emu_renderer = "host",
+#if defined(__APPLE__)
+            .vulkan_icd = "kosmickrisp",
+#else
+            .vulkan_icd = "",
+#endif
+        };
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED", _))));
+
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature");
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature")));
+    }
+}
+
 #ifdef __linux__
 constexpr char kStaticTlsTunable[] = "glibc.rtld.optional_static_tls=16384";
 
@@ -290,6 +343,8 @@ TEST(GpuDeviceTest, LinuxPreloadLibgccEnv) {
                                      Pair("ANDROID_EMU_VK_ICD", "lavapipe"),
                                      Pair("ANDROID_EGL_ON_EGL", "1"),
                                      Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                                     Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                          "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                                      Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/path/to/launcher"),
                                      Pair("GLIBC_TUNABLES", kStaticTlsTunable),
                                      Pair("LD_PRELOAD", "/lib/x86_64-linux-gnu/libgcc_s.so.1")));
@@ -301,6 +356,8 @@ TEST(GpuDeviceTest, LinuxPreloadLibgccEnv) {
                     Pair("ANDROID_EMU_RENDERER", "lavapipe"),
                     Pair("ANDROID_EMU_VK_ICD", "lavapipe"), Pair("ANDROID_EGL_ON_EGL", "1"),
                     Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                    Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                         "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                     Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/path/to/launcher"),
                     Pair("GLIBC_TUNABLES", kStaticTlsTunable),
                     Pair("LD_PRELOAD", "/lib/x86_64-linux-gnu/libgcc_s.so.1:/custom/preload.so")));
