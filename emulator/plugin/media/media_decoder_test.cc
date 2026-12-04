@@ -183,19 +183,19 @@ int FfmpegHelperType(MediaCodecType codec) {
 class GuestDriver {
   public:
     GuestDriver(MediaCodecCore* core, MediaCodecType codec, uint32_t version, uint32_t slot = kSlot,
-                size_t region_size = MediaCodecCore::kRegionSize, uint32_t width = kWidth,
-                uint32_t height = kHeight)
+                size_t region_size = 0, uint32_t width = kWidth, uint32_t height = kHeight)
             : core_(core)
             , codec_(codec)
             , version_(version)
             , slot_(slot)
             , width_(width)
             , height_(height)
-            , region_(region_size) {}
+            , region_(region_size != 0
+                              ? region_size
+                              : (static_cast<size_t>(slot) + 1U) * MediaCodecCore::kSlotSize) {}
 
     GuestDriver(MediaCodecCore* core, const Clip& clip, uint32_t version)
-            : GuestDriver(core, clip.codec, version, kSlot, MediaCodecCore::kRegionSize, clip.width,
-                          clip.height) {}
+            : GuestDriver(core, clip.codec, version, kSlot, 0, clip.width, clip.height) {}
 
     // Bytes addressable from the slot base, the bound the host applies to
     // the guest's offsets.
