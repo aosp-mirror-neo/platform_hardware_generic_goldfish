@@ -14,6 +14,8 @@
 
 #include "gpu_device.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <string>
@@ -57,6 +59,44 @@ bool IsVulkanEnabledWithOverrides(bool default_vulkan_enabled, const char* rende
         }
     }
     return enabled;
+}
+
+constexpr std::string_view kAngleFeatureOverridesDisabledEnv = "ANGLE_FEATURE_OVERRIDES_DISABLED";
+constexpr std::string_view kLavapipeIcd = "lavapipe";
+// TODO(b/593430067): Temporarily disable ANGLE's VkEvent barriers on Lavapipe
+// until the handle_wait_events2() hang is fixed upstream and rolled into the
+// emulator.
+constexpr std::array<std::string_view, 2> kLavapipeDisabledAngleFeatures = {
+    "useVkEventForImageBarrier",
+    "useVkEventForBufferBarrier",
+};
+
+// ANGLE enables VkEvent-based barriers for software renderers (including
+// Lavapipe) while desktop GPUs default to pipeline barriers. On Lavapipe,
+// handle_wait_events2() busy-spins forever in while (event->event_storage != true)
+// if a wait is submitted before its corresponding set event, wedging the queue
+// thread. Temporarily disable both VkEvent barrier features for Lavapipe while
+// preserving any caller-supplied overrides.
+void ConfigureAngleFeatureOverrides(std::string_view vulkan_icd,
+                                    absl::flat_hash_map<std::string, std::string>& env) {
+    std::vector<std::string> disabled_features;
+    const std::string existing = System::Get()->EnvGet(kAngleFeatureOverridesDisabledEnv);
+    for (std::string_view feature : absl::StrSplit(existing, ':', absl::SkipEmpty())) {
+        disabled_features.emplace_back(feature);
+    }
+    if (vulkan_icd != kLavapipeIcd) {
+        if (!disabled_features.empty()) {
+            env[std::string(kAngleFeatureOverridesDisabledEnv)] =
+                    absl::StrJoin(disabled_features, ":");
+        }
+        return;
+    }
+    for (std::string_view feature : kLavapipeDisabledAngleFeatures) {
+        if (std::ranges::find(disabled_features, feature) == disabled_features.end()) {
+            disabled_features.emplace_back(feature);
+        }
+    }
+    env[std::string(kAngleFeatureOverridesDisabledEnv)] = absl::StrJoin(disabled_features, ":");
 }
 
 #ifdef __linux__
@@ -178,6 +218,8 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
         !select_gpu.empty()) {
         env["ANDROID_EMU_VK_SELECT_GPU"] = std::move(select_gpu);
     }
+
+    ConfigureAngleFeatureOverrides(mVulkanIcd, env);
 
 #ifdef __linux__
     MaybeConfigureLinuxAngleLibraryPath(emulator, env);
