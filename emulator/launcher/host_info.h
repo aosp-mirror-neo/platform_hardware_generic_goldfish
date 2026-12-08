@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "android/goldfish/avd.h"
 #include "android/goldfish/feature_flags.h"
 #include "emulator/launcher/gpu_selection.h"
@@ -25,6 +27,9 @@ bool IsRunningInCi();
 bool IsAndroidCliDefined();
 bool IsRunningInContainer();
 HostInfo QueryHostInfo();
+std::string_view GetHostCpuArch();
+std::string_view GetHostCpuBrandName();
+bool IsKnownEmulatorDeviceName(std::string_view hw_device_name);
 
 void FillEmulatorHostEvent(android_studio::AndroidStudioEvent& event, const Avd& avd,
                            const FeatureFlags& feature_flags, long launcher_pid, long qemu_pid,

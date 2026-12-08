@@ -35,6 +35,7 @@
 #include "adb_device.h"
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
+#include "android/goldfish/feature_flags.h"
 #include "android/process/command.h"
 #include "android/status/status_macros.h"
 #include "audio_device.h"
@@ -64,10 +65,6 @@ namespace {
 // LaunchQemu attaches at most 6 ports (logcat_null, logcat, uwb, bluetooth,
 // nfc, modem), so capping max_ports at 8 reduces virtqueue allocation to 18.
 constexpr int kVirtioSerialMaxPorts = 8;
-
-bool SupportsVirtconsoleLogcat(std::string_view build_type) {
-    return build_type == "userdebug" || build_type == "eng";
-}
 
 // Disables virtio ioeventfd on accelerators that lack kernel-level ioeventfd
 // support (e.g., Windows WHPX/AEHD, macOS HVF, TCG). Without kernel ioeventfd,
@@ -123,9 +120,6 @@ absl::Status LaunchQemu::addDevices() {
 
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-nodefaults",
-        // our iothread
-        "-object",
-        "iothread,id=disk-iothread",
     });
     if (o.strict_snapshot_load) {
         // A bad snapshot load might trigger a guest shutdown that is hidden by auto-rebooting.
@@ -143,7 +137,7 @@ absl::Status LaunchQemu::addDevices() {
     addDevice<HugePageDevice>();
     addDevice<KernelDevice>(cpu_device);
 
-    RETURN_IF_ERROR(addDrives(config_, *this));
+    RETURN_IF_ERROR(addDrives(config_, cpu_device, *this));
 
     addDevice<AudioDevice>("09.0");
 
@@ -173,17 +167,21 @@ absl::Status LaunchQemu::addDevices() {
     std::string logcat_chardev = "null,id=forhvc1";
     if (o.logcat_output != nullptr && *o.logcat_output != '\0') {
         const std::string build_type = a.BuildType();
-        if (SupportsVirtconsoleLogcat(build_type)) {
-            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
-                                          Device::EscapeQemuOptionValue(o.logcat_output));
-        } else {
+        if (!SupportsLogcatOutput(build_type)) {
             ABSL_LOG(ERROR)
                     << "Ignoring '-logcat-output " << o.logcat_output << "': AVD '" << a.Name()
                     << "' uses a '" << build_type
-                    << "' system image, which disables virtconsole logcat output; "
+                    << "' system image, which disables host logcat output; "
                        "'-logcat-output' is only supported on 'userdebug' and 'eng' images "
                        "(use 'adb logcat' instead, or switch to a 'userdebug' / 'eng' image).";
+        } else if (!UseLegacyLogcatPipe(a.ApiLevel())) {
+            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
+                                          Device::EscapeQemuOptionValue(o.logcat_output));
         }
+        // On API 24-30, AvdInfoDevice forwards `logcat_output` to the plugin's
+        // `pipe:logcat` sink; keep `forhvc1` attached to `null` so QEMU does
+        // not truncate/race on the output file and virtio-serial `ports_map`
+        // stays unchanged for snapshot compatibility.
     }
     addDevice<ParameterList>(std::initializer_list<std::string>{
         // Actual logcat location.
@@ -199,21 +197,27 @@ absl::Status LaunchQemu::addDevices() {
     addDevice<AvdInfoDevice>(factory_boot);
 
     bool netsim_cellular = false;
-    if (!o.no_netsim && config_.chardev_endpoints().netsim.empty()) {
+    if (!o.no_netsim && config_.chardev_endpoints().netsim_grpc.empty()) {
         ABSL_LOG(WARNING)
                 << "netsim is requested, but the endpoint is empty; skipping netsim device "
                    "configuration and falling back to QEMU SLIRP (eth0) and non-netsim "
                    "telephony (pass '-no-netsim' if netsim is intentionally disabled).";
     } else if (!o.no_netsim) {
+        std::string netsim_conn = absl::StrCat(
+                "netsim-connection,id=netsim,grpc_endpoint=",
+                Device::EscapeQemuOptionValue(config_.chardev_endpoints().netsim_grpc));
+        if (!config_.chardev_endpoints().netsim_websocket.empty()) {
+            absl::StrAppend(
+                    &netsim_conn, ",ws_endpoint=",
+                    Device::EscapeQemuOptionValue(config_.chardev_endpoints().netsim_websocket));
+        }
         addDevice<ParameterList>(std::initializer_list<std::string>{
             "-device",
-            absl::StrCat("netsim-connection,id=netsim,grpc_endpoint=",
-                         config_.chardev_endpoints().netsim),
+            std::move(netsim_conn),
         });
 
-        if (!o.no_wifi && (a.ApiLevel() >= 30 ||
-                           config_.feature_flags().IsEnabled(
-                                   android_studio::EmulatorFeatureFlagState::VIRTIO_WIFI))) {
+        if (!o.no_wifi && config_.feature_flags().IsEnabled(
+                                  android_studio::EmulatorFeatureFlagState::VIRTIO_WIFI)) {
             addDevice<WifiDevice>("0b.0");
         }
         // The name of these vport devices should be used by
@@ -284,7 +288,10 @@ absl::Status LaunchQemu::addDevices() {
     // Also includes input devices for the display.
     addDevice<DisplayDevice>(gpu_name);
 
-    if (a.ApiLevel() < kVirtioReadyApiLevel) {
+    const bool use_virtio_gpu = UseVirtioGpu(
+            a.ApiLevel(),
+            config_.feature_flags().IsEnabled(android_studio::EmulatorFeatureFlagState::MINIGBM));
+    if (!use_virtio_gpu) {
         addDevice<GoldfishAddressSpaceDevice>("1e.0");
     }
 

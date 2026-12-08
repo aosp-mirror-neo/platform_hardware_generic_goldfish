@@ -19,6 +19,7 @@
 
 #include "absl/status/status.h"
 
+#include "cpu_device.h"
 #include "device.h"
 #include "goldfish/storage/storage_capacity.h"
 
@@ -26,11 +27,14 @@ namespace android::goldfish {
 
 namespace fs = std::filesystem;
 
+// Returns true when virtio-blk drives should use the dedicated `disk-iothread`
+// AioContext (requires KVM, as non-KVM accelerators disable ioeventfd).
+bool ShouldUseDiskIothread(const CpuDevice& cpu_device);
+
 // A dummy drive backed by QEMU's null-co driver.
 class NullDrive : public PciDevice {
   public:
-    explicit NullDrive(std::string id, std::string addr)
-            : PciDevice(std::move(id), std::move(addr)) {}
+    NullDrive(std::string id, std::string addr) : PciDevice(std::move(id), std::move(addr)) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override { return absl::OkStatus(); }
     std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;
@@ -39,8 +43,10 @@ class NullDrive : public PciDevice {
 // A raw qemu.img that is read only.
 class RoDrive : public PciDevice {
   public:
-    explicit RoDrive(std::string id, std::string addr, fs::path image_path)
-            : PciDevice(id, addr), mImagePath(image_path) {}
+    RoDrive(std::string id, std::string addr, fs::path image_path, const CpuDevice& cpu_device)
+            : PciDevice(std::move(id), std::move(addr))
+            , mImagePath(std::move(image_path))
+            , cpu_device_(cpu_device) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override;
     std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;
@@ -50,6 +56,7 @@ class RoDrive : public PciDevice {
 
   protected:
     fs::path mImagePath;
+    const CpuDevice& cpu_device_;
 };
 
 /**
@@ -64,15 +71,18 @@ class Qcow2Drive : public PciDevice {
     const fs::path& qcow2_image() const { return qcow2_image_; }
 
   protected:
-    Qcow2Drive(std::string id, std::string addr, fs::path backing_image, fs::path qcow2_image)
+    Qcow2Drive(std::string id, std::string addr, fs::path backing_image, fs::path qcow2_image,
+               const CpuDevice& cpu_device)
             : PciDevice(std::move(id), std::move(addr))
             , backing_image_(std::move(backing_image))
-            , qcow2_image_(std::move(qcow2_image)) {}
+            , qcow2_image_(std::move(qcow2_image))
+            , cpu_device_(cpu_device) {}
 
     absl::Status MakeQcow2(bool wipe) const;
 
     const fs::path backing_image_;
     const fs::path qcow2_image_;
+    const CpuDevice& cpu_device_;
 };
 
 /**
@@ -80,9 +90,10 @@ class Qcow2Drive : public PciDevice {
  */
 class WritableImgDrive : public Qcow2Drive {
   public:
-    WritableImgDrive(std::string id, std::string addr, fs::path backing_image, fs::path qcow2_image)
+    WritableImgDrive(std::string id, std::string addr, fs::path backing_image, fs::path qcow2_image,
+                     const CpuDevice& cpu_device)
             : Qcow2Drive(std::move(id), std::move(addr), std::move(backing_image),
-                         std::move(qcow2_image)) {}
+                         std::move(qcow2_image), cpu_device) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override;
 };
@@ -94,9 +105,10 @@ class WritableImgDrive : public Qcow2Drive {
 class BlankWritableDrive : public Qcow2Drive {
   public:
     BlankWritableDrive(std::string id, std::string addr, fs::path backing_image,
-                       fs::path qcow2_image, android::base::StorageCapacity size)
+                       fs::path qcow2_image, android::base::StorageCapacity size,
+                       const CpuDevice& cpu_device)
             : Qcow2Drive(std::move(id), std::move(addr), std::move(backing_image),
-                         std::move(qcow2_image))
+                         std::move(qcow2_image), cpu_device)
             , size_(size) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override;
@@ -113,9 +125,9 @@ class WritableDirectoryDrive : public Qcow2Drive {
   public:
     WritableDirectoryDrive(std::string id, std::string addr, fs::path backing_image,
                            fs::path qcow2_image, fs::path src_directory,
-                           android::base::StorageCapacity size)
+                           android::base::StorageCapacity size, const CpuDevice& cpu_device)
             : Qcow2Drive(std::move(id), std::move(addr), std::move(backing_image),
-                         std::move(qcow2_image))
+                         std::move(qcow2_image), cpu_device)
             , src_directory_(std::move(src_directory))
             , size_(size) {}
 

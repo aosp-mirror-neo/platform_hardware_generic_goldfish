@@ -16,17 +16,26 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <thread>
+#include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 
+#include "emulator/plugin/audio/test_bql.h"
 #include "emulator/plugin/audio/test_qemu_audio_stub.h"
+#include "emulator/plugin/grpc/services/v2/test/grpc_v2_service_test.h"
 #include "emulator_controller.grpc.pb.h"
 #include "test/grpc_service_test.h"
 
@@ -257,6 +266,187 @@ TEST_F(AudioStreamWriterTest, DropsPacketsContinuouslyWithoutDisconnecting) {
     }
     grpc::Status status = reader->Finish();
     EXPECT_EQ(status.error_code(), grpc::StatusCode::CANCELLED);
+}
+
+template <typename W>
+class ThreadSafeFakeWriteReactor : public ::goldfish::grpc::v2::test::FakeWriteReactor<W> {
+  public:
+    void StartWrite(const W* msg) {
+        absl::MutexLock lock(&mutex_);
+        ::goldfish::grpc::v2::test::FakeWriteReactor<W>::StartWrite(msg);
+    }
+
+    void Finish(::grpc::Status status) {
+        absl::MutexLock lock(&mutex_);
+        ::goldfish::grpc::v2::test::FakeWriteReactor<W>::Finish(std::move(status));
+    }
+
+    bool IsFinishedThreadSafe() const {
+        absl::MutexLock lock(&mutex_);
+        return this->finish_called;
+    }
+
+    ::grpc::Status FinishStatusThreadSafe() const {
+        absl::MutexLock lock(&mutex_);
+        return this->finish_status;
+    }
+
+  private:
+    mutable absl::Mutex mutex_;
+};
+
+TEST_F(AudioStreamWriterTest, RecyclesAudioPacketAndFormatBuffersAcrossAlternatingWrites) {
+    ::goldfish::audio::TestBql bql;
+    test_reset_audio_stubs();
+
+    constexpr size_t kLargeSamples = 960U;  // 10 ms at 48 kHz stereo (exceeds std::string SSO).
+    constexpr size_t kSmallSamples = 480U;  // 5 ms at 48 kHz stereo.
+    constexpr int kIterations = 32;
+
+    AudioFormat request;
+    request.set_samplingrate(48000U);
+    request.set_channels(AudioFormat::Stereo);
+    request.set_format(AudioFormat::AUD_FMT_S16);
+
+    auto* writer =
+            new BasicAudioStreamWriter<::goldfish::grpc::v2::test::FakeWriteReactor<AudioPacket>>(
+                    request);
+    ASSERT_FALSE(writer->finish_called);
+
+    // Seed a recycled packet carrying stale format fields and a pre-allocated audio buffer to
+    // verify both submessage/string capacity reuse and complete format field overwrite.
+    AudioPacket seeded;
+    seeded.mutable_format()->set_samplingrate(8000U);
+    seeded.mutable_format()->set_channels(AudioFormat::Mono);
+    seeded.mutable_format()->set_format(AudioFormat::AUD_FMT_U8);
+    seeded.mutable_format()->set_mode(AudioFormat::MODE_REAL_TIME);
+    seeded.mutable_audio()->assign(kLargeSamples * sizeof(int16_t), 'x');
+    const AudioFormat* expected_format_ptr = &seeded.format();
+    const char* expected_audio_ptr = seeded.audio().data();
+    const size_t expected_audio_capacity = seeded.audio().capacity();
+    writer->RecycleMessage(std::move(seeded));
+    ASSERT_EQ(writer->RecycleQueueSize(), 1U);
+
+    std::vector<int16_t> samples(kLargeSamples);
+    for (int iter = 0; iter < kIterations; ++iter) {
+        const size_t count = ((iter % 2) == 0) ? kLargeSamples : kSmallSamples;
+        const auto marker = static_cast<int16_t>(200 + iter);
+        std::fill_n(samples.begin(), count, marker);
+
+        test_simulate_qemu_audio_output(samples.data(), static_cast<int>(count * sizeof(int16_t)));
+
+        ASSERT_NE(writer->last_write_msg, nullptr) << "at iter " << iter;
+        EXPECT_EQ(&writer->last_write_msg->format(), expected_format_ptr) << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->format().samplingrate(), 48000U) << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->format().channels(), AudioFormat::Stereo)
+                << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->format().format(), AudioFormat::AUD_FMT_S16)
+                << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->format().mode(), AudioFormat::MODE_UNSPECIFIED)
+                << "at iter " << iter;
+        EXPECT_GT(writer->last_write_msg->timestamp(), 0U) << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->audio().size(), count * sizeof(int16_t))
+                << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->audio().data(), expected_audio_ptr) << "at iter " << iter;
+        EXPECT_EQ(writer->last_write_msg->audio().capacity(), expected_audio_capacity)
+                << "at iter " << iter;
+
+        int16_t first_sample = 0;
+        std::memcpy(&first_sample, writer->last_write_msg->audio().data(), sizeof(first_sample));
+        EXPECT_EQ(first_sample, marker) << "at iter " << iter;
+
+        writer->OnWriteDone(true);
+        EXPECT_EQ(writer->RecycleQueueSize(), 1U) << "at iter " << iter;
+    }
+
+    writer->OnDone();
+}
+
+TEST_F(AudioStreamWriterTest, BoundsRecyclePoolAndSkipsAllocationWhenQueueIsFull) {
+    ::goldfish::audio::TestBql bql;
+    test_reset_audio_stubs();
+
+    constexpr size_t kSamplesPerPacket = 960U;
+    constexpr size_t kTotalBursts = AudioStreamWriter::kMaxQueuedPackets + 16U;
+
+    AudioFormat request;
+    request.set_samplingrate(48000U);
+    request.set_channels(AudioFormat::Stereo);
+
+    auto* writer =
+            new BasicAudioStreamWriter<::goldfish::grpc::v2::test::FakeWriteReactor<AudioPacket>>(
+                    request);
+    ASSERT_FALSE(writer->finish_called);
+
+    std::vector<int16_t> samples(kSamplesPerPacket);
+    for (size_t i = 0U; i < kTotalBursts; ++i) {
+        std::fill(samples.begin(), samples.end(), static_cast<int16_t>(i));
+        test_simulate_qemu_audio_output(samples.data(),
+                                        static_cast<int>(samples.size() * sizeof(int16_t)));
+        EXPECT_LE(writer->QueueSize(), AudioStreamWriter::kMaxQueuedPackets);
+        EXPECT_EQ(writer->RecycleQueueSize(), 0U);
+    }
+
+    EXPECT_EQ(writer->QueueSize(), AudioStreamWriter::kMaxQueuedPackets);
+
+    while (writer->QueueSize() > 0U) {
+        writer->OnWriteDone(true);
+        EXPECT_LE(writer->RecycleQueueSize(), AudioStreamWriter::kMaxRecycledPackets);
+    }
+    EXPECT_EQ(writer->RecycleQueueSize(), AudioStreamWriter::kMaxRecycledPackets);
+    ASSERT_EQ(writer->written_messages.size(), AudioStreamWriter::kMaxQueuedPackets);
+
+    int16_t last_queued_sample = 0;
+    std::memcpy(&last_queued_sample, writer->written_messages.back().audio().data(),
+                sizeof(last_queued_sample));
+    EXPECT_EQ(last_queued_sample, static_cast<int16_t>(AudioStreamWriter::kMaxQueuedPackets - 1U));
+
+    writer->OnDone();
+}
+
+TEST_F(AudioStreamWriterTest, ConcurrentAudioCallbacksAndCancellationAreRaceFree) {
+    ::goldfish::audio::TestBql bql;
+    test_reset_audio_stubs();
+
+    AudioFormat request;
+    request.set_samplingrate(48000U);
+    request.set_channels(AudioFormat::Stereo);
+
+    auto* writer = new BasicAudioStreamWriter<ThreadSafeFakeWriteReactor<AudioPacket>>(request);
+    std::atomic<bool> start{false};
+
+    std::vector<std::thread> producers;
+    producers.reserve(4U);
+    for (int t = 0; t < 4; ++t) {
+        producers.emplace_back([&start]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const std::array<int16_t, 4> frame = {10, -10, 20, -20};
+            for (int i = 0; i < 100; ++i) {
+                test_simulate_qemu_audio_output(frame.data(), static_cast<int>(sizeof(frame)));
+            }
+        });
+    }
+
+    std::thread canceller([&start, writer]() {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        writer->OnCancel();
+    });
+
+    start.store(true, std::memory_order_release);
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    canceller.join();
+
+    EXPECT_TRUE(writer->IsFinishedThreadSafe());
+    EXPECT_EQ(writer->FinishStatusThreadSafe().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(test_has_active_capture(), 0);
+
+    writer->OnDone();
 }
 
 }  // namespace

@@ -14,7 +14,11 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
+#include <string>
 #include <vector>
+
+#include "android/help.h"
+#include "android/utils/stralloc.h"
 
 TEST(CmdLineOptions, parsePort) {
     struct {
@@ -310,4 +314,98 @@ TEST(CmdLineOptions, describeUnparsedOption) {
               android_describe_unparsed_option("-no-window=yes"));
     EXPECT_EQ("option -grpc does not accept '=<value>', use '-grpc <value>' instead",
               android_describe_unparsed_option("-grpc=8554"));
+}
+
+TEST(CmdLineOptions, portsSearchRangeOptionIsParsed) {
+    AndroidOptions opts;
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.ports_search_range);
+    EXPECT_EQ(0, remaining);
+
+    EXPECT_EQ(0, parseOptions({"-ports-search-range", "5558,5590"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.ports_search_range);
+    EXPECT_STREQ("5558,5590", opts.ports_search_range);
+    free(opts.ports_search_range);
+
+    EXPECT_EQ(0, parseOptions({"-ports-search-range=5558,5590"}, &opts, &remaining));
+    EXPECT_EQ(1, remaining);
+    EXPECT_EQ(nullptr, opts.ports_search_range);
+    EXPECT_EQ(
+            "option -ports-search-range does not accept '=<value>', use '-ports-search-range "
+            "<value>' instead",
+            android_describe_unparsed_option("-ports-search-range=5558,5590"));
+
+    STRALLOC_DEFINE(help);
+    EXPECT_EQ(0, android_help_for_option("ports-search-range", help));
+    EXPECT_NE(std::string(stralloc_cstr(help)).find("5554,5585"), std::string::npos);
+    stralloc_reset(help);
+}
+
+TEST(CmdLineOptions, freeOptionsReleasesAtAvdRepeatedParamsAndLists) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-avd", "first", "@second", "-snapshot", "-feature", "Vulkan",
+                               "-feature", "GuestAngle"},
+                              &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.avd);
+    EXPECT_STREQ("second", opts.avd);
+    ASSERT_NE(nullptr, opts.snapshot);
+    EXPECT_STREQ("default_boot", opts.snapshot);
+    ASSERT_NE(nullptr, opts.feature);
+
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.snapshot);
+    EXPECT_EQ(nullptr, opts.feature);
+    // Idempotent second call.
+    android_free_options(&opts);
+
+    // Partial allocations before a missing-parameter parse failure are also released.
+    EXPECT_EQ(-1, parseOptions({"@first", "-feature", "Vulkan", "-debug"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.feature);
+    EXPECT_EQ("-debug must be followed by tags (see -help-verbose)", android_last_parse_error());
+
+    EXPECT_EQ(-1, parseOptions({"@first", "-feature", "Vulkan", "-avd"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.feature);
+    EXPECT_EQ("-avd must be followed by parameter (see -help-avd)", android_last_parse_error());
+
+    EXPECT_EQ(0, parseOptions({"-no-window"}, &opts, &remaining));
+    EXPECT_TRUE(android_last_parse_error().empty());
+}
+
+TEST(CmdLineOptions, androidSerialNoOptionIsParsedAndHelpMatchesCddPattern) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-android-serialno", "omnilabarm0"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.android_serialno);
+    EXPECT_STREQ("omnilabarm0", opts.android_serialno);
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.android_serialno);
+
+    STRALLOC_DEFINE(help);
+    EXPECT_EQ(0, android_help_for_option("android-serialno", help));
+    const std::string help_text(stralloc_cstr(help));
+    EXPECT_NE(help_text.find("\"^[a-zA-Z0-9._,-]+$\""), std::string::npos);
+    EXPECT_EQ(help_text.find("^[a-zA-Z0-9._-,]+$"), std::string::npos);
+    stralloc_reset(help);
+
+    STRALLOC_DEFINE(list_help);
+    android_help_list_options(list_help);
+    const std::string list_text(stralloc_cstr(list_help));
+    const size_t flag_pos = list_text.find("-android-serialno");
+    ASSERT_NE(flag_pos, std::string::npos);
+    const size_t next_line = list_text.find('\n', flag_pos);
+    const std::string flag_line = list_text.substr(flag_pos, next_line - flag_pos);
+    EXPECT_NE(flag_line.find("\"^[a-zA-Z0-9._,-]+$\""), std::string::npos);
+    EXPECT_EQ(flag_line.find("^[a-zA-Z0-9._-,]+$"), std::string::npos);
+    stralloc_reset(list_help);
 }

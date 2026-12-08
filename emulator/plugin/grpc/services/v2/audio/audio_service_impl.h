@@ -82,7 +82,9 @@ using AudioServiceBase =
  * - `StreamAudioState` sends an initial `AudioState` snapshot immediately upon connection and
  *   coalesces rapid intermediate state updates via `StateStreamWriter`.
  * - Speaker capture queues at most `kMaxPendingSpeakerChunks` unread chunks per client so slow
- *   readers cannot cause unbounded memory growth or stall the QEMU audio thread.
+ *   readers cannot cause unbounded memory growth or stall the QEMU audio thread, and recycles up
+ *   to `kMaxRecycledSpeakerChunks` `AudioChunk` buffers across writes to avoid steady-state heap
+ *   allocations on the QEMU audio callback thread.
  * - Live microphone streaming buffers at most `kMaxBufferedMicrophoneSeconds` of whole PCM frames
  *   in a `goldfish::SocketBuffer`, dropping the oldest unread frames on overflow.
  *
@@ -116,6 +118,7 @@ class AudioServiceImpl final : public AudioServiceBase {
     static constexpr SampleFormat kDefaultSpeakerFormat = SampleFormat::SAMPLE_FORMAT_PCM16_BIT;
     static constexpr size_t kMaxPendingStateUpdates = 1;
     static constexpr size_t kMaxPendingSpeakerChunks = 50;
+    static constexpr size_t kMaxRecycledSpeakerChunks = 4;
     static constexpr size_t kMaxBufferedMicrophoneSeconds = 5;
 
     static constexpr std::array<int32_t, 8> kSupportedSampleRatesHz = {8000,  11025, 16000, 22050,
@@ -141,11 +144,40 @@ class AudioServiceImpl final : public AudioServiceBase {
     };
 
     /**
+     * Populates `chunk` from captured 16-bit PCM samples, reusing any existing `pcm_data`
+     * string capacity on `chunk` and clearing optional input-only fields.
+     */
+    static void PopulateSpeakerChunk(const int16_t* pcm_data, size_t num_samples,
+                                     int32_t sample_rate_hz, int32_t channel_count,
+                                     SampleFormat format, int64_t timestamp_nanos,
+                                     AudioChunk* chunk) {
+        static constexpr float kPcm16ToFloatScale = 1.0F / 32768.0F;
+        chunk->set_sample_rate_hz(sample_rate_hz);
+        chunk->set_channel_count(channel_count);
+        chunk->set_format(format);
+        chunk->set_timestamp_nanos(timestamp_nanos);
+        chunk->clear_source_id();
+
+        if (format == SampleFormat::SAMPLE_FORMAT_F32_BIT) {
+            std::string* out = chunk->mutable_pcm_data();
+            out->resize(num_samples * sizeof(float));
+            char* dst = out->data();
+            for (size_t i = 0; i < num_samples; ++i) {
+                const float sample = static_cast<float>(pcm_data[i]) * kPcm16ToFloatScale;
+                std::memcpy(dst + (i * sizeof(float)), &sample, sizeof(float));
+            }
+        } else {
+            chunk->set_pcm_data(pcm_data, num_samples * sizeof(int16_t));
+        }
+    }
+
+    /**
      * @brief Asynchronous gRPC writer reactor that captures guest speaker audio from QEMU.
      */
     template <typename Reactor = ::grpc::ServerWriteReactor<AudioChunk>>
     class SpeakerAudioWriter final
-            : public ::WithSimpleQueueWriter<Reactor, kMaxPendingSpeakerChunks> {
+            : public ::WithSimpleQueueWriter<Reactor, kMaxPendingSpeakerChunks,
+                                             kMaxRecycledSpeakerChunks> {
       public:
         SpeakerAudioWriter(int32_t sample_rate_hz, int32_t channel_count, SampleFormat format,
                            AudioBackend* audio_backend,
@@ -187,8 +219,6 @@ class AudioServiceImpl final : public AudioServiceBase {
         }
 
       private:
-        static constexpr float kPcm16ToFloatScale = 1.0F / 32768.0F;
-
         /** Stops the underlying QEMU speaker audio capture if active. */
         void StopCapture() {
             if (capture_) {
@@ -202,24 +232,11 @@ class AudioServiceImpl final : public AudioServiceBase {
                 return;
             }
 
-            AudioChunk chunk;
-            chunk.set_sample_rate_hz(sample_rate_hz_);
-            chunk.set_channel_count(channel_count_);
-            chunk.set_format(format_);
-            chunk.set_timestamp_nanos(absl::ToInt64Nanoseconds(clock_.Now()));
-
-            if (format_ == SampleFormat::SAMPLE_FORMAT_F32_BIT) {
-                std::string* out = chunk.mutable_pcm_data();
-                out->resize(num_samples * sizeof(float));
-                char* dst = out->data();
-                for (size_t i = 0; i < num_samples; ++i) {
-                    const float sample = static_cast<float>(pcm_data[i]) * kPcm16ToFloatScale;
-                    std::memcpy(dst + (i * sizeof(float)), &sample, sizeof(float));
-                }
-            } else {
-                chunk.set_pcm_data(pcm_data, num_samples * sizeof(int16_t));
-            }
-
+            // Acquire a recycled AudioChunk so its pcm_data std::string capacity is
+            // reused across callbacks instead of allocating on the QEMU audio thread.
+            AudioChunk chunk = this->AcquireMessage();
+            PopulateSpeakerChunk(pcm_data, num_samples, sample_rate_hz_, channel_count_, format_,
+                                 absl::ToInt64Nanoseconds(clock_.Now()), &chunk);
             this->Write(std::move(chunk));
         }
 

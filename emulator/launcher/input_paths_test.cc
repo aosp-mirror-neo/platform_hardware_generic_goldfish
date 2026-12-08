@@ -31,6 +31,7 @@
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/status/status_matcher_macros.h"
+#include "goldfish/file/file.h"
 
 using android::base::TestSystem;
 using android::base::TestTempDir;
@@ -44,6 +45,8 @@ class InputPathsTest : public ::testing::Test {
     void SetUp() override {
         sys_ = std::make_unique<TestSystem>("/ignored", "/home");
         tmp_ = sys_->GetTempRoot();
+        sys_->EnvSet("ANDROID_TMP", (tmp_->Path() / "android_tmp").string());
+        sys_->EnvSet("TMPDIR", (tmp_->Path() / "netsim_tmp").string());
         // TestSystem home is /home, but it's not created automatically in the temp root
         // as a subpath.
         // Actually, TestSystem redirects everything starting with / to its temp root.
@@ -90,6 +93,9 @@ TEST_F(InputPathsTest, ResolveUserPaths) {
 #else
     EXPECT_EQ(paths.discovery_directory, user_dir / "avd" / "running");
 #endif
+    EXPECT_EQ(paths.netsim_discovery_directory, tmp_->Path() / "netsim_tmp");
+    EXPECT_EQ(paths.tmp_directory, tmp_->Path() / "android_tmp");
+    EXPECT_TRUE(base::file::is_dir(paths.tmp_directory));
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsWithoutSdkRoot) {
@@ -117,9 +123,15 @@ TEST_F(InputPathsTest, ResolveUserPathsWithoutSdkRoot) {
 #else
     EXPECT_EQ(paths.discovery_directory, user_dir / "avd" / "running");
 #endif
+    EXPECT_EQ(paths.netsim_discovery_directory, tmp_->Path() / "netsim_tmp");
+    EXPECT_EQ(paths.tmp_directory, tmp_->Path() / "android_tmp");
+    EXPECT_TRUE(base::file::is_dir(paths.tmp_directory));
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
     const fs::path home_dir = tmp_->Path() / "测试_🚀_é";
     const fs::path shared_user_dir = home_dir / ".android";
     const fs::path avd_root = shared_user_dir / "avd";
@@ -134,6 +146,60 @@ TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden
     ASSERT_OK_AND_ASSIGN(const UserPaths paths, ResolveUserPaths(tmp_->Path(), false));
     EXPECT_EQ(paths.user_directory, shared_user_dir);
     EXPECT_TRUE(paths.is_shared_user_directory);
+
+    const fs::path non_ascii_tmp = home_dir / "tmp_dir";
+    const fs::path non_ascii_netsim = home_dir / "netsim_dir";
+    sys_->EnvSet("ANDROID_TMP", non_ascii_tmp.string());
+    sys_->EnvSet("TMPDIR", non_ascii_netsim.string());
+    ASSERT_OK_AND_ASSIGN(const UserPaths non_ascii_paths, ResolveUserPaths(tmp_->Path(), false));
+    EXPECT_EQ(non_ascii_paths.tmp_directory, non_ascii_tmp);
+    EXPECT_TRUE(base::file::is_dir(non_ascii_tmp));
+    EXPECT_EQ(non_ascii_paths.netsim_discovery_directory, non_ascii_netsim);
+}
+
+TEST_F(InputPathsTest, ResolveUserPathsFailsWhenTmpDirectoryIsRegularFile) {
+    const fs::path user_dir = tmp_->Path() / "user_home";
+    const fs::path avd_root = tmp_->Path() / "avd_root";
+    const fs::path runtime_dir = tmp_->Path() / "runtime";
+    const fs::path bad_tmp_file = tmp_->Path() / "bad_tmp_file";
+
+    tmp_->MakeSubDir("user_home");
+    tmp_->MakeSubDir("avd_root");
+    tmp_->MakeSubDir("avd_root/avd");
+    tmp_->MakeSubDir("runtime");
+    WriteToFile(bad_tmp_file, "not a directory");
+
+    sys_->EnvSet("ANDROID_EMULATOR_HOME", user_dir.string());
+    sys_->EnvSet("ANDROID_AVD_HOME", avd_root.string());
+    sys_->EnvSet("XDG_RUNTIME_DIR", runtime_dir.string());
+    sys_->EnvSet("ANDROID_TMP", bad_tmp_file.string());
+
+    EXPECT_THAT(ResolveUserPaths(tmp_->Path(), false),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       testing::HasSubstr("ANDROID_TMP")));
+}
+
+TEST_F(InputPathsTest, ResolveUserPathsFallsBackToTmpDirectoryWhenHomeIsEmpty) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    const fs::path fallback_tmp = tmp_->Path() / "fallback_测试_🚀_é";
+    const fs::path runtime_dir = tmp_->Path() / "runtime";
+    ASSERT_OK(base::file::mkdir_recursive(fallback_tmp / "avd", 0700));
+    ASSERT_OK(base::file::mkdir_recursive(runtime_dir, 0755));
+
+    sys_->SetHomeDirectory("");
+    sys_->EnvSet("ANDROID_TMP", fallback_tmp.string());
+    sys_->EnvSet("XDG_RUNTIME_DIR", runtime_dir.string());
+#ifndef __linux__
+    ASSERT_OK(base::file::mkdir_recursive(fallback_tmp / "avd" / "running", 0700));
+#endif
+
+    ASSERT_OK_AND_ASSIGN(const UserPaths paths, ResolveUserPaths(tmp_->Path(), false));
+    EXPECT_EQ(paths.tmp_directory, fallback_tmp);
+    EXPECT_EQ(paths.user_directory, fallback_tmp);
+    EXPECT_FALSE(paths.is_shared_user_directory);
+    EXPECT_EQ(paths.avd_directory, fallback_tmp / "avd");
 }
 
 TEST_F(InputPathsTest, ResolveSystemImagePaths) {
@@ -461,7 +527,7 @@ TEST_F(InputPathsTest, ResolveEmulatorPaths) {
 #endif
     EXPECT_TRUE(paths.HasNetsim());
     EXPECT_EQ(paths.netsim_binary, launcher_dir / "bin" / ("netsimd" + suffix));
-    EXPECT_FALSE(paths.HasFishtank());
+    EXPECT_FALSE(paths.HasAndroidCli());
 }
 
 TEST_F(InputPathsTest, ResolveEmulatorPathsWithoutNetsimd) {
@@ -675,15 +741,13 @@ TEST_F(InputPathsTest, ResolveEmulatorPathsFailsWithoutQemuSystemBinary) {
     EXPECT_EQ(ResolveEmulatorPaths(false).status().code(), absl::StatusCode::kNotFound);
 }
 
-TEST_F(InputPathsTest, ResolveEmulatorPathsWithFishtank) {
-    tmp_->MakeSubDir("launcher");
-    tmp_->MakeSubDir("launcher/bin");
-    tmp_->MakeSubDir("launcher/lib/qemu");
-    tmp_->MakeSubDir("launcher/lib64");
-    tmp_->MakeSubDir("launcher/share/qemu");
-    tmp_->MakeSubDir("launcher/fishtank");
+TEST_F(InputPathsTest, ResolveEmulatorPathsWithAndroidCliInNonAsciiDir) {
+    tmp_->MakeSubDir("täst_中文_🚀/launcher/bin");
+    tmp_->MakeSubDir("täst_中文_🚀/launcher/lib/qemu");
+    tmp_->MakeSubDir("täst_中文_🚀/launcher/lib64");
+    tmp_->MakeSubDir("täst_中文_🚀/launcher/share/qemu");
 
-    fs::path launcher_dir = tmp_->Path() / "launcher";
+    fs::path launcher_dir = tmp_->Path() / "täst_中文_🚀" / "launcher";
     ASSERT_OK_AND_ASSIGN(auto canon, android::base::file::make_canonical(launcher_dir));
     launcher_dir = canon;
 
@@ -696,25 +760,23 @@ TEST_F(InputPathsTest, ResolveEmulatorPathsWithFishtank) {
     WriteToFile(launcher_dir / "bin" / ("qemu-system-aarch64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("netsimd" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("crashpad_handler" + suffix), "");
+    WriteToFile(launcher_dir / "bin" / ("android" + suffix), "mock_executable_bytes");
     WriteToFile(launcher_dir / "lib" / "advancedFeatures.ini", "");
     WriteToFile(launcher_dir / "lib" / "emu-original-feature-flags.protobuf", "");
-    WriteToFile(launcher_dir / "fishtank" / ("fishtank" + suffix), "mock_executable_bytes");
 
     sys_->SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR", launcher_dir.string());
 
     ASSERT_OK_AND_ASSIGN(auto paths, ResolveEmulatorPaths(false));
 
-    EXPECT_TRUE(paths.HasFishtank());
-    EXPECT_EQ(paths.fishtank_binary, launcher_dir / "fishtank" / ("fishtank" + suffix));
+    EXPECT_TRUE(paths.HasAndroidCli());
+    EXPECT_EQ(paths.android_cli_binary, launcher_dir / "bin" / ("android" + suffix));
 }
 
-TEST_F(InputPathsTest, ResolveEmulatorPathsWithZeroByteFishtank) {
-    tmp_->MakeSubDir("launcher");
+TEST_F(InputPathsTest, ResolveEmulatorPathsWithZeroByteAndroidCli) {
     tmp_->MakeSubDir("launcher/bin");
     tmp_->MakeSubDir("launcher/lib/qemu");
     tmp_->MakeSubDir("launcher/lib64");
     tmp_->MakeSubDir("launcher/share/qemu");
-    tmp_->MakeSubDir("launcher/fishtank");
 
     fs::path launcher_dir = tmp_->Path() / "launcher";
     ASSERT_OK_AND_ASSIGN(auto canon, android::base::file::make_canonical(launcher_dir));
@@ -729,17 +791,16 @@ TEST_F(InputPathsTest, ResolveEmulatorPathsWithZeroByteFishtank) {
     WriteToFile(launcher_dir / "bin" / ("qemu-system-aarch64" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("netsimd" + suffix), "");
     WriteToFile(launcher_dir / "bin" / ("crashpad_handler" + suffix), "");
+    WriteToFile(launcher_dir / "bin" / ("android" + suffix), "");
     WriteToFile(launcher_dir / "lib" / "advancedFeatures.ini", "");
     WriteToFile(launcher_dir / "lib" / "emu-original-feature-flags.protobuf", "");
-    // Zero-byte placeholder as created by AOSP empty.zip
-    WriteToFile(launcher_dir / "fishtank" / ("fishtank" + suffix), "");
 
     sys_->SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR", launcher_dir.string());
 
     ASSERT_OK_AND_ASSIGN(auto paths, ResolveEmulatorPaths(false));
 
-    EXPECT_FALSE(paths.HasFishtank());
-    EXPECT_TRUE(paths.fishtank_binary.empty());
+    EXPECT_FALSE(paths.HasAndroidCli());
+    EXPECT_TRUE(paths.android_cli_binary.empty());
 }
 
 TEST_F(InputPathsTest, ResolveEmulatorPathsWithNonAsciiDirectory) {

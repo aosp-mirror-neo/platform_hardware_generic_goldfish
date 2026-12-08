@@ -564,4 +564,136 @@ TEST(MakeFoldableConfigTest, RollableInvalidConfig) {
     EXPECT_THAT(MakeFoldableConfig(hw), IsNotOk());
 }
 
+TEST(FormatFoldableDisplayFeaturesTest, NonFoldableAndZeroHingesReturnNullopt) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, std::nullopt);
+
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 0;
+    res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, std::nullopt);
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, ResizableAvdReturnsNullopt) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_sub_type = 0;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1224-0-0-1848";
+    hw.hw_resizable_configs = "phone-0-1080-2400-420,foldable-1-2208-1840-420";
+
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, std::nullopt);
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, Foldable43SubType0FormatsAsFold) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_device_name = "foldable_4_3";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_sub_type = 0;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1224-0-0-1848";
+
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, "fold-[1224,0,1224,1848]");
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, PixelFoldDevicesReturnNulloptToPreserveRro) {
+    for (const char* device_name : {"pixel_fold", "pixel_9_pro_fold"}) {
+        SCOPED_TRACE(device_name);
+        auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+        hw.hw_device_name = device_name;
+        hw.hw_sensor_hinge = true;
+        hw.hw_sensor_hinge_count = 1;
+        hw.hw_sensor_hinge_type = 1;
+        hw.hw_sensor_hinge_sub_type = 1;
+        hw.hw_sensor_hinge_ranges = "0-180";
+        hw.hw_sensor_hinge_defaults = "180";
+        hw.hw_sensor_hinge_areas = "1038-0-0-2152";
+
+        auto res = FormatFoldableDisplayFeatures(hw);
+        ASSERT_THAT(res, IsOk());
+        EXPECT_EQ(*res, std::nullopt);
+    }
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, SubType1FormatsAsHinge) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_device_name = "foldable_1_1";
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_sub_type = 1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "1038-0-0-2152";
+
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, "hinge-[1038,0,1038,2152]");
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, MultipleHingesJoinedWithSemicolon) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 2;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_sub_type = 1;
+    hw.hw_sensor_hinge_ranges = "0-180,0-180";
+    hw.hw_sensor_hinge_defaults = "180,180";
+    hw.hw_sensor_hinge_areas = "600-0-0-1200,1200-0-10-1200";
+
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, "hinge-[600,0,600,1200];hinge-[1200,0,1210,1200]");
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, PercentageAreaFormatsPixelBounds) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_lcd_width = 1000;
+    hw.hw_lcd_height = 2000;
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_sub_type = 0;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "50-10";
+
+    auto res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, "fold-[500,0,510,2000]");
+
+    hw.hw_sensor_hinge_type = 0;  // kHorizontalSplit
+    res = FormatFoldableDisplayFeatures(hw);
+    ASSERT_THAT(res, IsOk());
+    EXPECT_EQ(*res, "fold-[0,1000,1000,1010]");
+}
+
+TEST(FormatFoldableDisplayFeaturesTest, InvalidHingeConfigReturnsError) {
+    auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
+    hw.hw_sensor_hinge = true;
+    hw.hw_sensor_hinge_count = -1;
+    EXPECT_THAT(FormatFoldableDisplayFeatures(hw), IsNotOk());
+
+    hw.hw_sensor_hinge_count = 1;
+    hw.hw_sensor_hinge_type = 1;
+    hw.hw_sensor_hinge_ranges = "0-180";
+    hw.hw_sensor_hinge_defaults = "180";
+    hw.hw_sensor_hinge_areas = "invalid";
+
+    EXPECT_THAT(FormatFoldableDisplayFeatures(hw), IsNotOk());
+}
+
 }  // namespace goldfish::sensors

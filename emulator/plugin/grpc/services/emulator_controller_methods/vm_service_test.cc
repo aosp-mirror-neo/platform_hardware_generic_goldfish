@@ -23,6 +23,7 @@
 #include "gtest/gtest.h"
 
 #include "android/goldfish/vm_interface.h"
+#include "android/process/terminate_self.h"
 #include "emulator_controller.grpc.pb.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "test/grpc_service_test.h"
@@ -98,12 +99,17 @@ TEST_F(VmServiceTest, SetVmStateShutdown) {
 }
 
 TEST_F(VmServiceTest, SetVmStateTerminate) {
+#ifdef GTEST_HAS_DEATH_TEST
     // This will kill the process!
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     VmRunState request;
     request.set_state(VmRunState::TERMINATE);
 
-    EXPECT_DEATH_IF_SUPPORTED(vm_service->setVmState(request), ".*");
+    EXPECT_EXIT(vm_service->setVmState(request),
+                ::testing::ExitedWithCode(::android::base::kExitCodeTerminatedByRpc), "");
+#else
+    GTEST_SKIP() << "Death tests are not supported on this platform.";
+#endif
 }
 
 TEST_F(VmServiceTest, SetVmStateInternalErrorTriggersCrash) {

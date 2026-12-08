@@ -4,9 +4,11 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <utility>
 
 #ifndef _WIN32
@@ -20,6 +22,8 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/eintr_wrapper.h"
 #include "android/base/testing/test_temp_dir.h"
@@ -380,6 +384,71 @@ TEST(File, readSymlink) {
 #endif
 }
 
+TEST(File, lastWriteTimeMatchesSystemClock) {
+    const TestTempDir tmpdir("LastWriteTime");
+    const fs::path unicode_dir = tmpdir.Path() / "测试_🚀_é";
+    ASSERT_THAT(file::mkdir_recursive(unicode_dir, 0755), absl_testing::IsOk());
+
+    const fs::path target_file = unicode_dir / "mtime_测试.txt";
+    EXPECT_THAT(file::last_write_time(target_file),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+
+    const absl::Time before_touch = absl::Now();
+    ASSERT_THAT(file::touch(target_file), absl_testing::IsOk());
+    const absl::Time after_touch = absl::Now();
+
+    const absl::StatusOr<absl::Time> fresh_mtime = file::last_write_time(target_file);
+    ASSERT_THAT(fresh_mtime, absl_testing::IsOk());
+    EXPECT_GE(*fresh_mtime, before_touch - absl::Seconds(5));
+    EXPECT_LE(*fresh_mtime, after_touch + absl::Seconds(5));
+
+    std::error_code ec;
+    fs::last_write_time(target_file, fs::file_time_type::clock::now() - std::chrono::seconds(120),
+                        ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    const absl::StatusOr<absl::Time> backdated_mtime = file::last_write_time(target_file);
+    ASSERT_THAT(backdated_mtime, absl_testing::IsOk());
+    const absl::Time now = absl::Now();
+    EXPECT_LE(*backdated_mtime, now - absl::Seconds(90));
+    EXPECT_GE(*backdated_mtime, now - absl::Seconds(180));
+}
+
+TEST(File, creationTimeOnFileAndDirectory) {
+    const TestTempDir tmpdir("CreationTime");
+    const absl::Time before_create = absl::Now();
+    const fs::path unicode_dir = tmpdir.Path() / "测试_🚀_é";
+    ASSERT_THAT(file::mkdir_recursive(unicode_dir, 0755), absl_testing::IsOk());
+
+    const fs::path target_file = unicode_dir / "created_测试.txt";
+    EXPECT_THAT(file::creation_time(target_file),
+                absl_testing::StatusIs(absl::StatusCode::kNotFound));
+
+    ASSERT_THAT(file::touch(target_file), absl_testing::IsOk());
+    const absl::Time after_create = absl::Now();
+
+    for (const fs::path& p : {unicode_dir, target_file}) {
+        const absl::StatusOr<absl::Time> ctime = file::creation_time(p);
+#if !defined(_WIN32) && !defined(__APPLE__)
+        if (absl::IsUnimplemented(ctime.status())) {
+            continue;
+        }
+#endif
+        ASSERT_THAT(ctime, absl_testing::IsOk()) << p;
+        EXPECT_GE(*ctime, before_create - absl::Seconds(5));
+        EXPECT_LE(*ctime, after_create + absl::Seconds(5));
+    }
+
+    // Advancing mtime into the future must not advance file birth time.
+    std::error_code ec;
+    fs::last_write_time(target_file, fs::file_time_type::clock::now() + std::chrono::seconds(120),
+                        ec);
+    ASSERT_FALSE(ec) << ec.message();
+    if (const absl::StatusOr<absl::Time> ctime = file::creation_time(target_file); ctime.ok()) {
+        EXPECT_LE(*ctime, after_create + absl::Seconds(5));
+    }
+}
+
 #ifndef _WIN32
 TEST(File, scopedFdClosesAndMovesHandle) {
     file::ScopedFd empty;
@@ -413,5 +482,44 @@ TEST(File, scopedFdClosesAndMovesHandle) {
     EXPECT_EQ(errno, EBADF);
 }
 #endif
+
+TEST(File, openAppendCreatesAppendsAndHandlesNonAsciiAndErrors) {
+    const TestTempDir tmpdir("OpenAppend");
+    const fs::path unicode_dir = tmpdir.Path() / "测试_🚀_é";
+    ASSERT_THAT(file::mkdir_recursive(unicode_dir, 0755), absl_testing::IsOk());
+    const fs::path log_file = unicode_dir / "append_测试.log";
+
+    {
+        auto stream = file::open_append(log_file, /*binary=*/true);
+        ASSERT_THAT(stream, absl_testing::IsOk());
+        **stream << "line1\r\n";
+        (*stream)->flush();
+        ASSERT_TRUE(**stream);
+    }
+
+    {
+        auto stream = file::open_append(log_file, /*binary=*/true);
+        ASSERT_THAT(stream, absl_testing::IsOk());
+        const char bytes[] = {'a', '\0', 'b', '\n'};
+        (*stream)->write(bytes, sizeof(bytes));
+        (*stream)->flush();
+        ASSERT_TRUE(**stream);
+    }
+
+    const std::string expected = std::string("line1\r\n") + std::string("a\0b\n", 4);
+    EXPECT_THAT(file::read_whole_file(log_file, /*binary=*/true),
+                absl_testing::IsOkAndHolds(expected));
+
+    // Missing parent directory and directory paths fail cleanly.
+    const fs::path missing_path = unicode_dir / "missing_dir" / "out.log";
+    EXPECT_THAT(file::open_append(missing_path, /*binary=*/true).status(),
+                absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                       std::string("Failed to open file for appending: ") +
+                                               missing_path.string()));
+    EXPECT_THAT(file::open_append(unicode_dir, /*binary=*/true).status(),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kUnavailable,
+                        std::string("Failed to open file for appending: ") + unicode_dir.string()));
+}
 
 }  // namespace android::base

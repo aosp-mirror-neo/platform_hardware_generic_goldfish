@@ -14,44 +14,33 @@
 
 #include "android/crashreport/crash_uploader.h"
 
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/files/file_path.h"
+#include "client/crash_report_database.h"
+#include "emulator/crashreport/minidump_test_helpers.h"
+#include "util/misc/uuid.h"
+#include "util/net/http_body.h"
+
+// clang-format off
+#include "emulator/crashreport/undef_crashpad_logging_macros.h"
+// clang-format on
+
+#include <gtest/gtest.h>
+
 #include "absl/strings/match.h"
 
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/crashreport/minidump_scrubber.h"
-
-// test_system.h pulls in absl/log/log.h, whose logging macros collide with
-// Crashpad's mini_chromium/base/logging.h under -Werror,-Wmacro-redefined.
-#undef LOG
-#undef LOG_IF
-#undef VLOG
-#undef PLOG
-#undef PLOG_IF
-#undef DLOG
-#undef DLOG_IF
-#undef DVLOG
-
-#include "base/files/file_path.h"
-#include "client/annotation.h"
-#include "client/crash_report_database.h"
-#include "minidump/minidump_file_writer.h"
-#include "snapshot/annotation_snapshot.h"
-#include "snapshot/test/test_module_snapshot.h"
-#include "snapshot/test/test_process_snapshot.h"
-#include "snapshot/test/test_system_snapshot.h"
-#include "util/file/file_writer.h"
-#include "util/file/string_file.h"
-#include "util/net/http_body.h"
+#include "goldfish/file/file.h"
 
 namespace android::crashreport {
 namespace {
@@ -88,18 +77,7 @@ HttpUploadSender MakeFakeSender(UploadCapture* capture) {
     };
 }
 
-crashpad::UUID AddReportBytesToDatabase(crashpad::CrashReportDatabase* db,
-                                        std::string_view payload) {
-    std::unique_ptr<crashpad::CrashReportDatabase::NewReport> new_report;
-    EXPECT_EQ(db->PrepareNewCrashReport(&new_report), crashpad::CrashReportDatabase::kNoError);
-    EXPECT_TRUE(new_report->Writer()->Write(payload.data(), payload.size()));
-    crashpad::UUID uuid;
-    EXPECT_EQ(db->FinishedWritingCrashReport(std::move(new_report), &uuid),
-              crashpad::CrashReportDatabase::kNoError);
-    return uuid;
-}
-
-TEST(CrashUploaderTest, FailsClosedOnInvalidMinidumpUnlessScrubbingDisabled) {
+TEST(CrashUploaderTest, FailsClosedOnInvalidMinidumpEvenWhenScrubbingDisabled) {
     android::base::TestSystem test_sys("");
     android::base::TestTempDir temp_dir("crash_uploader_test");
     const std::filesystem::path db_path = temp_dir.Path() / "crash.db";
@@ -107,7 +85,8 @@ TEST(CrashUploaderTest, FailsClosedOnInvalidMinidumpUnlessScrubbingDisabled) {
     ASSERT_NE(db, nullptr);
 
     // 1. Default (scrubbing enabled): corrupt minidump fails closed without invoking sender.
-    const crashpad::UUID bad_uuid = AddReportBytesToDatabase(db.get(), "corrupt-minidump-bytes");
+    const crashpad::UUID bad_uuid =
+            testing::AddReportBytesToDatabase(db.get(), "corrupt-minidump-bytes");
     crashpad::CrashReportDatabase::Report bad_report;
     ASSERT_EQ(db->LookUpCrashReport(bad_uuid, &bad_report),
               crashpad::CrashReportDatabase::kNoError);
@@ -121,53 +100,35 @@ TEST(CrashUploaderTest, FailsClosedOnInvalidMinidumpUnlessScrubbingDisabled) {
     ASSERT_EQ(db->LookUpCrashReport(bad_uuid, &looked_up), crashpad::CrashReportDatabase::kNoError);
     EXPECT_FALSE(looked_up.uploaded);
 
-    // 2. Build infra override (ANDROID_EMU_SCRUB_CRASH_PII=0): bypasses ScrubMinidumpPii.
+    // 2. Build infra override (ANDROID_EMU_SCRUB_CRASH_PII=0): unparseable dump still fails closed
+    // because upload_consent eligibility cannot be verified.
     test_sys.EnvSet(std::string(kScrubCrashPiiEnvVar), "0");
-    const crashpad::UUID raw_uuid = AddReportBytesToDatabase(db.get(), "corrupt-minidump-bytes");
+    const crashpad::UUID raw_uuid =
+            testing::AddReportBytesToDatabase(db.get(), "corrupt-minidump-bytes");
     crashpad::CrashReportDatabase::Report raw_report;
     ASSERT_EQ(db->LookUpCrashReport(raw_uuid, &raw_report),
               crashpad::CrashReportDatabase::kNoError);
 
     EXPECT_EQ(ProcessPendingReport(db.get(), raw_report, MakeFakeSender(&capture)),
-              UploadResult::kSuccess);
-    EXPECT_EQ(capture.calls, 1);
-    EXPECT_GT(capture.body_bytes, 0U);
+              UploadResult::kPermanentFailure);
+    EXPECT_EQ(capture.calls, 0);
+    ASSERT_EQ(db->LookUpCrashReport(raw_uuid, &looked_up), crashpad::CrashReportDatabase::kNoError);
+    EXPECT_FALSE(looked_up.uploaded);
 }
 
-TEST(CrashUploaderTest, UploadsScrubbedValidMinidumpAndRecordsRemoteId) {
+TEST(CrashUploaderTest, UploadsScrubbedValidMinidumpWithEligibleConsentAndRecordsRemoteId) {
     android::base::TestSystem test_sys("");
     android::base::TestTempDir temp_dir("crash_uploader_valid_test");
     const std::filesystem::path db_path = temp_dir.Path() / "crash.db";
     auto db = crashpad::CrashReportDatabase::Initialize(::base::FilePath(db_path));
     ASSERT_NE(db, nullptr);
 
-    crashpad::test::TestProcessSnapshot process_snapshot;
-    auto sys = std::make_unique<crashpad::test::TestSystemSnapshot>();
-    sys->SetCPUArchitecture(crashpad::kCPUArchitectureX86_64);
-    sys->SetOperatingSystem(crashpad::SystemSnapshot::kOperatingSystemLinux);
-    process_snapshot.SetSystem(std::move(sys));
-    process_snapshot.SetAnnotationsSimpleMap({
-        {"prod", "AndroidEmulator"},
-        {"ver", "37.1.9"},
-    });
+    const std::string always_minidump = testing::BuildTestMinidumpBytes(
+            {{"prod", "AndroidEmulator"}, {"ver", "37.1.9"}},
+            {{std::string(kUploadConsentAnnotation), "always"},
+             {"kQemu", "Failed opening /Users/Jane Doe/.android/avd/Secret.avd"}});
 
-    auto mod = std::make_unique<crashpad::test::TestModuleSnapshot>();
-    mod->SetName("qemu-system-x86_64");
-    mod->SetAddressAndSize(0x400000ULL, 0x10000ULL);
-    constexpr std::string_view kRawLog = "Failed opening /Users/Jane Doe/.android/avd/Secret.avd";
-    mod->SetAnnotationObjects({
-        crashpad::AnnotationSnapshot("kQemu",
-                                     static_cast<uint16_t>(crashpad::Annotation::Type::kString),
-                                     std::vector<uint8_t>(kRawLog.begin(), kRawLog.end())),
-    });
-    process_snapshot.AddModule(std::move(mod));
-
-    crashpad::MinidumpFileWriter writer;
-    writer.InitializeFromSnapshot(&process_snapshot);
-    crashpad::StringFile raw_minidump;
-    ASSERT_TRUE(writer.WriteEverything(&raw_minidump));
-
-    const crashpad::UUID uuid = AddReportBytesToDatabase(db.get(), raw_minidump.string());
+    const crashpad::UUID uuid = testing::AddReportBytesToDatabase(db.get(), always_minidump);
     crashpad::CrashReportDatabase::Report pending_report;
     ASSERT_EQ(db->LookUpCrashReport(uuid, &pending_report),
               crashpad::CrashReportDatabase::kNoError);
@@ -183,6 +144,69 @@ TEST(CrashUploaderTest, UploadsScrubbedValidMinidumpAndRecordsRemoteId) {
     ASSERT_EQ(db->LookUpCrashReport(uuid, &completed), crashpad::CrashReportDatabase::kNoError);
     EXPECT_TRUE(completed.uploaded);
     EXPECT_EQ(completed.id, "remote-crash-id-42");
+
+    // Case-insensitive "ASK" is also allowlisted, including when scrubbing is disabled.
+    test_sys.EnvSet(std::string(kScrubCrashPiiEnvVar), "0");
+    const std::string ask_minidump =
+            testing::BuildTestMinidumpBytes({{"prod", "AndroidEmulator"}, {"ver", "37.1.9"}},
+                                            {{std::string(kUploadConsentAnnotation), "ASK"}});
+    const crashpad::UUID ask_uuid = testing::AddReportBytesToDatabase(db.get(), ask_minidump);
+    ASSERT_EQ(db->LookUpCrashReport(ask_uuid, &pending_report),
+              crashpad::CrashReportDatabase::kNoError);
+    EXPECT_EQ(ProcessPendingReport(db.get(), pending_report, MakeFakeSender(&capture)),
+              UploadResult::kSuccess);
+    EXPECT_EQ(capture.calls, 2);
+}
+
+TEST(CrashUploaderTest, BlocksUploadWhenUploadConsentMissingUnknownOrNever) {
+    android::base::TestSystem test_sys("");
+    android::base::TestTempDir temp_dir("crash_uploader_optout_test");
+    const std::filesystem::path db_path = temp_dir.Path() / "crash.db";
+    auto db = crashpad::CrashReportDatabase::Initialize(::base::FilePath(db_path));
+    ASSERT_NE(db, nullptr);
+
+    const std::vector<std::vector<std::pair<std::string, std::string>>> ineligible_cases = {
+        {},  // Untagged minidump (missing upload_consent).
+        {{std::string(kUploadConsentAnnotation), ""}},
+        {{std::string(kUploadConsentAnnotation), "maybe"}},
+        {{std::string(kUploadConsentAnnotation), "never"}},
+    };
+
+    UploadCapture capture;
+    for (const auto& module_annotations : ineligible_cases) {
+        const std::string raw_minidump = testing::BuildTestMinidumpBytes(
+                {{"prod", "AndroidEmulator"}, {"ver", "37.1.9"}}, module_annotations);
+        const crashpad::UUID uuid = testing::AddReportBytesToDatabase(db.get(), raw_minidump);
+        crashpad::CrashReportDatabase::Report pending_report;
+        ASSERT_EQ(db->LookUpCrashReport(uuid, &pending_report),
+                  crashpad::CrashReportDatabase::kNoError);
+
+        EXPECT_EQ(ProcessPendingReport(db.get(), pending_report, MakeFakeSender(&capture)),
+                  UploadResult::kSkippedOptOut);
+        EXPECT_EQ(capture.calls, 0);
+
+        // Even when PII scrubbing is disabled (build infra), ineligible dumps stay blocked while
+        // preserving the local minidump file in completed/ for local debugging.
+        test_sys.EnvSet(std::string(kScrubCrashPiiEnvVar), "0");
+        ASSERT_EQ(db->RequestUpload(uuid), crashpad::CrashReportDatabase::kNoError);
+        ASSERT_EQ(db->LookUpCrashReport(uuid, &pending_report),
+                  crashpad::CrashReportDatabase::kNoError);
+        EXPECT_EQ(ProcessPendingReport(db.get(), pending_report, MakeFakeSender(&capture)),
+                  UploadResult::kSkippedOptOut);
+        EXPECT_EQ(capture.calls, 0);
+        test_sys.EnvSet(std::string(kScrubCrashPiiEnvVar), "");
+
+        crashpad::CrashReportDatabase::Report retained;
+        ASSERT_EQ(db->LookUpCrashReport(uuid, &retained), crashpad::CrashReportDatabase::kNoError);
+        EXPECT_FALSE(retained.uploaded);
+        EXPECT_FALSE(retained.upload_explicitly_requested);
+        EXPECT_TRUE(
+                android::base::file::is_file(std::filesystem::path(retained.file_path.value())));
+    }
+
+    std::vector<crashpad::CrashReportDatabase::Report> pending;
+    ASSERT_EQ(db->GetPendingReports(&pending), crashpad::CrashReportDatabase::kNoError);
+    EXPECT_TRUE(pending.empty());
 }
 
 }  // namespace

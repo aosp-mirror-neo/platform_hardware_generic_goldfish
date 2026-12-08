@@ -18,11 +18,14 @@
 #include <algorithm>
 #include <charconv>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_split.h"
 
+#include "goldfish/imaging/image_ref.h"
 #include "goldfish/parsing/get_key_value_str.h"
 #include "goldfish/parsing/split2.h"
 
@@ -34,7 +37,10 @@ using parsing::Split2;
 
 CameraDevice::CameraDevice(SocketPtr socket, void* imageProvider,
                            const CameraImageProviderVtbl* vtbl, GrallocDetailsPtr grallocDetails)
-        : CameraDeviceBase(std::move(socket), imageProvider, *vtbl, std::move(grallocDetails)) {}
+        : CameraDeviceBase(std::move(socket), imageProvider, *vtbl)
+        , mGrallocDetails(std::move(grallocDetails)) {
+    DCHECK(mGrallocDetails);
+}
 
 bool CameraDevice::processQuery(const std::string_view query, const std::string_view params) {
     if (query == "capture"sv) {
@@ -79,7 +85,7 @@ void CameraDevice::configure(const std::string_view params) {
         }
 
         const ImageFormat imageFormat =
-                getImageFormatFromAndroid(static_cast<AndroidPixelFormat>(aformat));
+                mGrallocDetails->GetImageFormat(static_cast<AndroidPixelFormat>(aformat));
         if (imageFormat == ImageFormat::kNone) {
             sendResponse(false, "unsupported format"sv);
             return;
@@ -180,6 +186,20 @@ void CameraDevice::capture(const std::string_view params) {
     }
 
     sendResponse(/*okko=*/true, /*response=*/{});
+}
+
+int CameraDevice::imageSink(const CameraImageProviderStreamCaptureInfo& sci,
+                            const void* framebufferPtr, const size_t framebufferSize) {
+    using imaging::ImageFormat;
+    using imaging::ImageRef;
+    using imaging::Rect;
+
+    const CameraImageProviderStreamConfig& cfg = *sci.cfg;
+
+    return mGrallocDetails->Transfer(*static_cast<const std::string_view*>(sci.bufOpaque),
+                                     ImageRef(static_cast<ImageFormat>(cfg.format),
+                                              Rect<uint32_t>(cfg.size.width, cfg.size.height),
+                                              framebufferPtr, framebufferSize));
 }
 
 }  // namespace goldfish::devices::camera

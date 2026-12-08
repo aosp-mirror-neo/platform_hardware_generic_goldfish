@@ -63,6 +63,7 @@ TEST_F(GpuInfoTest, ProbesPhysicalDevicesWithNonAsciiDirectoryPath) {
     const std::vector<VulkanGpuDeviceInfo> devices =
             ProbeVulkanGpuDevices(vulkan_libdir, GetHostVulkanIcd());
     EXPECT_TRUE(loader->instance_destroyed());
+    EXPECT_EQ(loader->observed_instance_api_version(), loader->enumerateInstanceVersion());
 
     ASSERT_EQ(devices.size(), 2U);
     EXPECT_EQ(devices[0].DeviceName(), "Intel(R) UHD Graphics");

@@ -70,7 +70,18 @@ namespace goldfish::snapshot {
 //   5 -> 6: virtio-serial-pci max_ports capped from 31 to 8; QEMU's
 //           virtio_serial_load_device rejects snapshots saved with a larger
 //           max_nr_ports.
-inline constexpr int kSnapshotVersionBase = 6;
+//   6 -> 7: hardware-properties.ini changed hw.ramSize and vm.heapSize from
+//           int32 (4 bytes) to StorageCapacity (8 bytes) in avd_info VMState
+//           (b/586653613).
+//   7 -> 8: legacy goldfish_gpu (API 31-36) enabled VulkanSnapshots, adding
+//           Vulkan ColorBuffer, RenderThreadInfo::m_puid, and
+//           VkDecoderGlobalState sections to the gfxstream snapshot stream
+//           (b/583831442).
+//   8 -> 9: guests with hw.sdCard=no no longer get the null-co "sdcard"
+//           virtio-blk drive (x86 00:08.0 / ARM virtio-mmio-bus.31,
+//           b/593248618); QEMU rejects older snapshots that contain that
+//           device's section.
+inline constexpr int kSnapshotVersionBase = 9;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 
@@ -135,9 +146,10 @@ absl::Status ValidateSnapshotName(std::string_view name);
 //                                        is given snapshot_directory=Root())
 //
 // The VM state itself is the qcow2 internal snapshot tagged <name>; this
-// class never touches it. All methods take the snapshot name, never a path,
-// and reject invalid names (see IsValidSnapshotName). Implementations must be
-// safe to call from any thread; callers serialize operations on one name.
+// class never touches it. Per-snapshot methods take the snapshot name, never a
+// path, and reject invalid names (see IsValidSnapshotName). Implementations
+// must be safe to call from any thread; callers serialize concurrent operations
+// on the same snapshot name and against store-wide cleanup.
 class SnapshotStore {
   public:
     virtual ~SnapshotStore() = default;
@@ -175,6 +187,23 @@ class SnapshotStore {
     // Removes <avd>/snapshots/<name>/ and everything under it. Succeeds if the
     // directory does not exist.
     virtual absl::Status Remove(std::string_view name) = 0;
+
+    /**
+     * @brief Removes snapshot directories incompatible with this emulator.
+     *
+     * Deletes every immediate subdirectory of `Root()` for which
+     * `IsCompatible()` returns false, including legacy QEMU-now snapshots
+     * (which lack `version.txt`) and QEMU-next snapshots whose `version.txt`
+     * does not match `Version()`. Compatible snapshot directories,
+     * non-directory entries, and symlinks are left untouched. No-op when
+     * `Root()` does not exist or no AVD content directory was configured.
+     * Continues past per-entry removal errors on a best-effort basis.
+     *
+     * @return `absl::OkStatus()` if no errors occurred, or an error describing
+     *     any failure encountered while scanning `Root()` or removing
+     *     incompatible directories.
+     */
+    virtual absl::Status RemoveIncompatibleSnapshots() = 0;
 };
 
 // SnapshotStore backed by the file system of an AVD content directory.
@@ -194,6 +223,7 @@ class FileSnapshotStore : public SnapshotStore {
     absl::Status Prepare(std::string_view name) override;
     absl::Status WriteVersion(std::string_view name) override;
     absl::Status Remove(std::string_view name) override;
+    absl::Status RemoveIncompatibleSnapshots() override;
 
   private:
     std::filesystem::path VersionFile(std::string_view name) const;

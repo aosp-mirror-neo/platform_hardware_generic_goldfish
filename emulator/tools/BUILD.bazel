@@ -27,19 +27,9 @@ config_setting(
     values = {"features": "tsan"},
 )
 
-py_binary(
+alias(
     name = "symbol_zipper",
-    srcs = ["symbol_zipper.py"],
-)
-
-py_test(
-    name = "symbol_zipper_test",
-    size = "small",
-    srcs = ["symbol_zipper_test.py"],
-    data = ["symbol_zipper.py"],
-    deps = [
-        ":symbol_zipper",
-    ],
+    actual = "@breakpad//symbol_tools:symbol_zipper",
 )
 
 py_binary(
@@ -78,7 +68,7 @@ aemu_naming(
         ":opt": "emulator",
     }),
     stage = "",
-    version = "37.1.10",
+    version = "37.1.11",
 )
 
 aemu_naming(
@@ -99,7 +89,7 @@ aemu_naming(
         ":opt": "emulator",
     }),
     stage = "",
-    version = "37.1.10",
+    version = "37.1.11",
 )
 
 version_info_header(

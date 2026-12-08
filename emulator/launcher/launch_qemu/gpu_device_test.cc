@@ -17,11 +17,14 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/log_severity.h"
 #include "absl/log/scoped_mock_log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
@@ -29,6 +32,7 @@
 #include "android/base/testing/test_system.h"
 #include "android/cmdline_definitions.h"
 #include "android/status/status_matcher_macros.h"
+#include "emulator/launcher/gpu_selection.h"
 #include "fake_emulator.h"
 #include "goldfish/file/file.h"
 #include "snapshot_device.h"
@@ -76,6 +80,8 @@ TEST(GpuDeviceTest, DefaultSoftwareGpuEnv) {
                                      Pair("ANDROID_EMU_VK_ICD", "lavapipe"),
                                      Pair("ANDROID_EGL_ON_EGL", "1"),
                                      Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                                     Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                          "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                                      Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/default/launcher")));
 }
 
@@ -216,7 +222,7 @@ TEST(GpuDeviceTest, HostGpuModeAndLauncherDirEnv) {
     FakeEmulator emu;
     emu.emulator_paths().launcher_directory = "/path/to/launcher";
     emu.gpu_selection() = {
-        .chosen_gpu_mode = "host",
+        .requested_gpu_mode = "host",
         .emu_renderer = "host",
 #if defined(__APPLE__)
         .vulkan_icd = "kosmickrisp",
@@ -266,6 +272,57 @@ TEST(GpuDeviceTest, HostGpuModeAndLauncherDirEnv) {
 #endif
 }
 
+TEST(GpuDeviceTest, AngleFeatureOverridesDisabledForLavapipeAndPreservesCaller) {
+    base::TestSystem sys("");
+    HardwareConfig hw;
+    SnapshotDevice snapshot_dev;
+
+    // Lavapipe disables VkEvent-based barriers by default and merges caller overrides without
+    // duplicating already-present features.
+    {
+        FakeEmulator emu;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        EXPECT_THAT(
+                dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                       "useVkEventForImageBarrier:useVkEventForBufferBarrier")));
+
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature:useVkEventForImageBarrier");
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    testing::Contains(Pair(
+                            "ANGLE_FEATURE_OVERRIDES_DISABLED",
+                            "customFeature:useVkEventForImageBarrier:useVkEventForBufferBarrier")));
+    }
+
+    // Host GPU mode does not add Lavapipe overrides, but preserves caller overrides when set.
+    {
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "");
+        FakeEmulator emu;
+        emu.gpu_selection() = {
+            .requested_gpu_mode = "host",
+            .emu_renderer = "host",
+#if defined(__APPLE__)
+            .vulkan_icd = "kosmickrisp",
+#else
+            .vulkan_icd = "",
+#endif
+        };
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED", _))));
+
+        sys.EnvSet("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature");
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    testing::Contains(Pair("ANGLE_FEATURE_OVERRIDES_DISABLED", "customFeature")));
+    }
+}
+
 #ifdef __linux__
 constexpr char kStaticTlsTunable[] = "glibc.rtld.optional_static_tls=16384";
 
@@ -286,6 +343,8 @@ TEST(GpuDeviceTest, LinuxPreloadLibgccEnv) {
                                      Pair("ANDROID_EMU_VK_ICD", "lavapipe"),
                                      Pair("ANDROID_EGL_ON_EGL", "1"),
                                      Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                                     Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                                          "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                                      Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/path/to/launcher"),
                                      Pair("GLIBC_TUNABLES", kStaticTlsTunable),
                                      Pair("LD_PRELOAD", "/lib/x86_64-linux-gnu/libgcc_s.so.1")));
@@ -297,6 +356,8 @@ TEST(GpuDeviceTest, LinuxPreloadLibgccEnv) {
                     Pair("ANDROID_EMU_RENDERER", "lavapipe"),
                     Pair("ANDROID_EMU_VK_ICD", "lavapipe"), Pair("ANDROID_EGL_ON_EGL", "1"),
                     Pair("ANGLE_DEFAULT_PLATFORM", "vulkan"),
+                    Pair("ANGLE_FEATURE_OVERRIDES_DISABLED",
+                         "useVkEventForImageBarrier:useVkEventForBufferBarrier"),
                     Pair("ANDROID_EMULATOR_LAUNCHER_DIR", "/path/to/launcher"),
                     Pair("GLIBC_TUNABLES", kStaticTlsTunable),
                     Pair("LD_PRELOAD", "/lib/x86_64-linux-gnu/libgcc_s.so.1:/custom/preload.so")));
@@ -327,6 +388,134 @@ TEST(GpuDeviceTest, LinuxStaticTlsTunablesEnv) {
     EXPECT_THAT(dev.getQemuEnv(emu.config()),
                 testing::Contains(Pair("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")));
 }
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathPrependsAngleAndPreservesExistingLdPath) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    const fs::path vulkan_dir = lib64_dir / "vulkan";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+    ASSERT_OK(base::file::mkdir_recursive(vulkan_dir, 0755));
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    // Unconditionally prepends lib64/gles_angle and lib64/vulkan and sets
+    // ANGLE_DEFAULT_PLATFORM=vulkan regardless of host environment variables.
+    EXPECT_THAT(
+            dev.getQemuEnv(emu.config()),
+            AllOf(testing::Contains(Pair("ANGLE_DEFAULT_PLATFORM", "vulkan")),
+                  testing::Contains(Pair("LD_LIBRARY_PATH", absl::StrCat(angle_dir.string(), ":",
+                                                                         vulkan_dir.string())))));
+
+    // Host ANGLE_DEFAULT_PLATFORM is ignored; QEMU always gets ANGLE over Vulkan.
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "other");
+    EXPECT_THAT(
+            dev.getQemuEnv(emu.config()),
+            AllOf(testing::Contains(Pair("ANGLE_DEFAULT_PLATFORM", "vulkan")),
+                  testing::Contains(Pair("LD_LIBRARY_PATH", absl::StrCat(angle_dir.string(), ":",
+                                                                         vulkan_dir.string())))));
+
+    // Preserves existing LD_LIBRARY_PATH entries after the ANGLE and Vulkan directories.
+    sys.EnvSet("LD_LIBRARY_PATH", absl::StrCat(lib64_dir.string(), ":/custom/lib"));
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("LD_LIBRARY_PATH",
+                                       absl::StrCat(angle_dir.string(), ":", vulkan_dir.string(),
+                                                    ":", lib64_dir.string(), ":/custom/lib"))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathWithoutVulkanSubdirAndWithNonAsciiPath) {
+    base::TestSystem sys("");
+    const fs::path unicode_root =
+            sys.GetTempRoot()->Path() / fs::path(std::u8string_view(u8"测试_🚀_é"));
+    const fs::path lib64_dir = unicode_root / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+
+    sys.EnvSet("LD_LIBRARY_PATH", lib64_dir.string());
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                testing::Contains(Pair("LD_LIBRARY_PATH",
+                                       absl::StrCat(angle_dir.string(), ":", lib64_dir.string()))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathLogsErrorWhenGlesAngleDirMissing) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    ASSERT_OK(base::file::mkdir_recursive(lib64_dir, 0755));
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                         AllOf(HasSubstr("gles_angle"), HasSubstr("was not found"))));
+    log.StartCapturingLogs();
+    const auto env = dev.getQemuEnv(emu.config());
+    log.StopCapturingLogs();
+
+    EXPECT_THAT(env, Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathLogsErrorWhenLib64DirEmptyOrNotDirectory) {
+    base::TestSystem sys("");
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory.clear();
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                             HasSubstr("emulator lib64 directory is not configured")));
+        log.StartCapturingLogs();
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+        log.StopCapturingLogs();
+    }
+
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64_file_conflict";
+    ASSERT_OK(base::file::mkdir_recursive(lib64_dir, 0755));
+    const fs::path gles_angle_file = lib64_dir / "gles_angle";
+    ASSERT_OK(base::file::touch(gles_angle_file));
+    emu.emulator_paths().lib64_directory = lib64_dir;
+
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                             AllOf(HasSubstr("gles_angle"), HasSubstr("is not a directory"))));
+        log.StartCapturingLogs();
+        EXPECT_THAT(dev.getQemuEnv(emu.config()),
+                    Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+        log.StopCapturingLogs();
+    }
+}
 #endif
 
 TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
@@ -340,7 +529,7 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
     hw.hw_lcd_height = 2400;
 
     // Default flags: GuestVulkanOnly, VulkanNativeSwapchain, VulkanVirtualQueue,
-    // VulkanSnapshots, VulkanUseDedicatedAhbMemoryType enabled;
+    // Minigbm, VulkanSnapshots, VulkanUseDedicatedAhbMemoryType enabled;
     // VulkanBatchedDescriptorSetUpdate disabled.
     {
         FakeEmulator emu;
@@ -357,17 +546,18 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
                                 AllOf(HasSubstr("GuestVulkanOnly:enabled"),
                                       HasSubstr("VulkanNativeSwapchain:enabled"),
                                       HasSubstr("VulkanVirtualQueue:enabled"),
+                                      HasSubstr("Minigbm:enabled"),
                                       HasSubstr("VulkanSnapshots:enabled"),
                                       HasSubstr("VulkanBatchedDescriptorSetUpdate:disabled"),
                                       HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled"),
                                       testing::Not(HasSubstr("x-gfxstream-gles=on")))));
     }
 
-    // Disabling GuestAngle, VulkanVirtualQueue, VulkanSnapshots, VulkanUseDedicatedAhbMemoryType
-    // and enabling VulkanBatchedDescriptorSetUpdate + optional Vulkan debug/memory flags.
+    // Disabling VulkanVirtualQueue, VulkanSnapshots, VulkanUseDedicatedAhbMemoryType
+    // and enabling VulkanBatchedDescriptorSetUpdate + optional Vulkan debug/memory flags
+    // (with -no-vulkan-composition requesting host GLES composition).
     {
-        FakeEmulator emu;
-        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        FakeEmulator emu(AndroidOptions{.no_vulkan_composition = true});
         emu.feature_flags().SetEnabledOverride(S::VULKAN_VIRTUAL_QUEUE, false);
         emu.feature_flags().SetEnabledOverride(S::VULKAN_SNAPSHOTS, false);
         emu.feature_flags().SetEnabledOverride(S::VULKAN_USE_DEDICATED_AHB_MEMORY_TYPE, false);
@@ -391,14 +581,13 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
                 dev.getQemuParameters(emu.config()),
                 ElementsAre(
                         Eq("-device"),
-                        AllOf(testing::Not(HasSubstr("GuestVulkanOnly:enabled")),
+                        AllOf(HasSubstr("GuestVulkanOnly:enabled"),
                               testing::Not(HasSubstr("VulkanNativeSwapchain:enabled")),
                               testing::Not(HasSubstr("VulkanVirtualQueue:enabled")),
                               testing::Not(HasSubstr("VulkanSnapshots:enabled")),
                               testing::Not(HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled")),
                               HasSubstr("x-gfxstream-gles=on"),
-                              HasSubstr("renderer_features=VulkanBatchedDescriptorSetUpdate:"
-                                        "enabled;"),
+                              HasSubstr("VulkanBatchedDescriptorSetUpdate:enabled;"),
                               HasSubstr("BypassVulkanDeviceFeatureOverrides:enabled"),
                               HasSubstr("VulkanAllocateDeviceMemoryOnly:enabled"),
                               HasSubstr("VulkanAllocateHostMemory:enabled"),
@@ -408,28 +597,28 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
                               HasSubstr("VulkanProtectedMemoryEmulation:enabled"))));
     }
 
-    // With skiagl, VulkanVirtualQueue is disabled by default unless explicitly overridden on;
-    // with graphite, VulkanVirtualQueue is enabled with default feature flags.
+    // VulkanVirtualQueue follows its feature flag regardless of systemui_renderer (skiagl or
+    // graphite).
     {
         char skiagl[] = "skiagl";
+        FakeEmulator skiagl_on_emu(AndroidOptions{.systemui_renderer = skiagl});
+        EXPECT_CALL(skiagl_on_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(skiagl_on_emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+
+        SnapshotDevice snapshot_dev;
+        EXPECT_OK(snapshot_dev.initialize(skiagl_on_emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(skiagl_on_emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(skiagl_on_emu.config()),
+                    ElementsAre(Eq("-device"), HasSubstr("VulkanVirtualQueue:enabled")));
+
         FakeEmulator skiagl_off_emu(AndroidOptions{.systemui_renderer = skiagl});
+        skiagl_off_emu.feature_flags().SetEnabledOverride(S::VULKAN_VIRTUAL_QUEUE, false);
         EXPECT_CALL(skiagl_off_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
         EXPECT_CALL(skiagl_off_emu.mock_avd(), GetContentPath())
                 .WillRepeatedly(Return(avd_content));
-
-        SnapshotDevice snapshot_dev;
-        EXPECT_OK(snapshot_dev.initialize(skiagl_off_emu.config()));
-        GpuDevice dev("gpu0", snapshot_dev);
-        EXPECT_OK(dev.initialize(skiagl_off_emu.config()));
         EXPECT_THAT(dev.getQemuParameters(skiagl_off_emu.config()),
                     ElementsAre(Eq("-device"), Not(HasSubstr("VulkanVirtualQueue:enabled"))));
-
-        FakeEmulator skiagl_on_emu(AndroidOptions{.systemui_renderer = skiagl});
-        skiagl_on_emu.feature_flags().SetEnabledOverride(S::VULKAN_VIRTUAL_QUEUE, true);
-        EXPECT_CALL(skiagl_on_emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
-        EXPECT_CALL(skiagl_on_emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
-        EXPECT_THAT(dev.getQemuParameters(skiagl_on_emu.config()),
-                    ElementsAre(Eq("-device"), HasSubstr("VulkanVirtualQueue:enabled")));
 
         char graphite[] = "graphite";
         FakeEmulator graphite_emu(AndroidOptions{.systemui_renderer = graphite});
@@ -448,6 +637,7 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
 
     FakeEmulator emu;
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+    emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
     HardwareConfig hw;
     hw.hw_lcd_width = 1080;
     hw.hw_lcd_height = 2400;
@@ -481,15 +671,17 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
                 testing::Contains(StartsWith("driver=goldfish_pipe,property=renderer_features,"
                                              "value=")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
-    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlAsyncSwap:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlDirectMem:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("HasSharedSlotsHostMemoryAllocator:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("RefCountPipe:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("YuvCache:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("HostComposition:enabled")));
-    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanVirtualQueue:enabled"))));
+    EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanVirtualQueue:enabled")));
+    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("Minigbm:enabled"))));
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
+    EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
     EXPECT_THAT(params,
                 Not(testing::Contains(HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled"))));
     EXPECT_THAT(params, testing::Contains(Eq(absl::StrCat(
@@ -498,6 +690,152 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
     // Plain phone AVD: no secondary foldable display console.
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("property=secondary_xres"))));
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("property=secondary_yres"))));
+}
+
+TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEnabled) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    const fs::path avd_content = sys.GetTempRoot()->Path() / "avd";
+    ASSERT_OK(base::file::mkdir_recursive(avd_content, 0755));
+
+    HardwareConfig hw;
+    hw.hw_lcd_width = 2560;
+    hw.hw_lcd_height = 2558;
+
+    // API 34 with MINIGBM=false and GUEST_ANGLE=true (e.g. XR legacy mode).
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("GuestVulkanOnly:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanVirtualQueue:enabled")));
+    }
+
+    // -no-snapshot omits VulkanSnapshots:enabled on legacy goldfish_pipe.
+    {
+        FakeEmulator emu(AndroidOptions{.no_snapshot = true});
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    }
+
+    // Disabling the VulkanSnapshots feature flag omits VulkanSnapshots:enabled on legacy.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::VULKAN_SNAPSHOTS, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    }
+
+    // -no-vulkan-composition omits VulkanNativeSwapchain while keeping GuestVulkanOnly.
+    {
+        FakeEmulator emu(AndroidOptions{.no_vulkan_composition = true});
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("GuestVulkanOnly:enabled")));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+    }
+
+    // Disabling GuestAngle omits both GuestVulkanOnly and VulkanNativeSwapchain.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
+    }
+
+    // Explicit -renderer-features Vulkan:disabled suppresses GuestVulkanOnly/VulkanNativeSwapchain.
+    {
+        char vk_disabled[] = "Vulkan:disabled";
+        FakeEmulator emu(AndroidOptions{.renderer_features = vk_disabled});
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    }
+
+    // API <= 30 keeps Vulkan off and never emits GuestVulkanOnly/VulkanNativeSwapchain.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(30));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("GuestVulkanOnly:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanNativeSwapchain:enabled"))));
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+    }
 }
 
 TEST(GpuDeviceTest, Api36GoldfishPipeConfiguresSecondaryDisplayForExternalFoldableRegion) {
@@ -602,7 +940,6 @@ TEST(GpuDeviceTest, Api36WithMinigbmFeatureUsesVirtioGpuGfxstream) {
 
     FakeEmulator emu;
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
-    emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
     HardwareConfig hw;
     hw.hw_lcd_width = 1080;
     hw.hw_lcd_height = 2400;
@@ -621,13 +958,161 @@ TEST(GpuDeviceTest, Api36WithMinigbmFeatureUsesVirtioGpuGfxstream) {
     EXPECT_THAT(params, Not(testing::Contains(Eq("-global"))));
     EXPECT_THAT(params, ElementsAre(Eq("-device"), StartsWith("virtio-gpu-gfxstream,")));
     EXPECT_THAT(params[1], HasSubstr("id=gpu0"));
-    EXPECT_THAT(params[1], HasSubstr("gfxstream-vulkan=on,x-gfxstream-gles=on"));
+    EXPECT_THAT(params[1], HasSubstr("gfxstream-vulkan=on"));
+    EXPECT_THAT(params[1], Not(HasSubstr("x-gfxstream-gles=on")));
     EXPECT_THAT(params[1], HasSubstr("x-gfxstream-composer=on"));
+    EXPECT_THAT(params[1], HasSubstr("GuestVulkanOnly:enabled"));
+    EXPECT_THAT(params[1], HasSubstr("VulkanNativeSwapchain:enabled"));
     EXPECT_THAT(params[1], HasSubstr("Vulkan:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanSnapshots:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanVirtualQueue:enabled"));
+    EXPECT_THAT(params[1], HasSubstr("Minigbm:enabled"));
     EXPECT_THAT(params[1], HasSubstr("VulkanUseDedicatedAhbMemoryType:enabled"));
     EXPECT_THAT(params[1], Not(HasSubstr("HostComposition:enabled")));
+}
+
+TEST(GpuDeviceTest, FailsWhenMinigbmEnabledWithoutGuestAngle) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    HardwareConfig hw;
+    SnapshotDevice snapshot_dev;
+
+    // API 37+ with GuestAngle explicitly disabled via override.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        const absl::Status status = dev.initialize(emu.config());
+        EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+        EXPECT_THAT(status.message(), AllOf(HasSubstr("cannot be disabled"),
+                                            HasSubstr("remove the GuestAngle override")));
+    }
+
+    // API 37+ with GuestAngle missing from baseline (not overridden).
+    {
+        FakeEmulator emu;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({S::MINIGBM});
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        GpuDevice dev("gpu0", snapshot_dev);
+        const absl::Status status = dev.initialize(emu.config());
+        EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+        EXPECT_THAT(status.message(),
+                    AllOf(HasSubstr("advancedFeatures.ini"), HasSubstr("feature patterns"),
+                          HasSubstr("enable GuestAngle")));
+    }
+
+    // Below API 37 with -feature Minigbm enabled but GuestAngle disabled in baseline.
+    {
+        FakeEmulator emu;
+        emu.feature_flags() = FeatureFlags::CreateForTesting({});
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(36));
+        GpuDevice dev("gpu0", snapshot_dev);
+        const absl::Status status = dev.initialize(emu.config());
+        EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+        EXPECT_THAT(status.message(),
+                    AllOf(HasSubstr("advancedFeatures.ini"), HasSubstr("feature patterns"),
+                          HasSubstr("enable GuestAngle")));
+    }
+
+    // Below API 37 with -feature Minigbm,-GuestAngle (overridden off).
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+        GpuDevice dev("gpu0", snapshot_dev);
+        const absl::Status status = dev.initialize(emu.config());
+        EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+        EXPECT_THAT(status.message(), AllOf(HasSubstr("cannot be disabled"),
+                                            HasSubstr("remove the GuestAngle override")));
+    }
+
+    // Below API 37 with Minigbm disabled does not require GuestAngle.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(36));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+    }
+}
+
+TEST(GpuDeviceTest, MinigbmDefaultsVulkanSnapshotsOnUnlessOverriddenOrNoSnapshot) {
+    base::TestSystem sys("");
+    const fs::path root = sys.GetTempRoot()->Path();
+    const fs::path avd_content = root / "avd";
+    ASSERT_OK(base::file::mkdir_recursive(avd_content, 0755));
+
+    const fs::path host_ini = root / "host_advancedFeatures.ini";
+    const fs::path guest_ini = root / "guest_advancedFeatures.ini";
+    const fs::path user_ini = root / "user_advancedFeatures.ini";
+    {
+        std::ofstream os(host_ini);
+        os << "Minigbm = on\n"
+           << "GuestAngle = on\n"
+           << "VulkanSnapshots = off\n";
+    }
+    {
+        std::ofstream os(guest_ini);
+        os << "GuestAngle = on\n";
+    }
+
+    HardwareConfig hw;
+    hw.hw_lcd_width = 2560;
+    hw.hw_lcd_height = 2558;
+
+    const auto make_params = [&](AndroidOptions opts, const std::vector<std::string>& cli_features,
+                                 const fs::path& user_ini_path = {}) {
+        FakeEmulator emu(opts);
+        auto flags = FeatureFlags::Create({
+            .host_ini_path = host_ini,
+            .guest_ini_path = guest_ini,
+            .user_ini_path = user_ini_path,
+            .guest_api_level = 34,
+            .cli_feature_flags = cli_features,
+        });
+        if (!flags.ok()) {
+            ADD_FAILURE() << flags.status();
+            return std::vector<std::string>{};
+        }
+        ::goldfish::gpu::ApplyMinigbmVulkanSnapshotsDefault(*flags);
+        emu.feature_flags() = *std::move(flags);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(34));
+
+        SnapshotDevice snapshot_dev;
+        EXPECT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+        return dev.getQemuParameters(emu.config());
+    };
+
+    // -feature Minigbm enables VulkanSnapshots even if host advancedFeatures.ini sets it off.
+    EXPECT_THAT(make_params(AndroidOptions{}, {"Minigbm"}),
+                ElementsAre(Eq("-device"), HasSubstr("VulkanSnapshots:enabled")));
+
+    // -no-snapshot disables VulkanSnapshots even when Minigbm is enabled.
+    EXPECT_THAT(make_params(AndroidOptions{.no_snapshot = true}, {"Minigbm"}),
+                ElementsAre(Eq("-device"), Not(HasSubstr("VulkanSnapshots:enabled"))));
+
+    // Explicit -feature -VulkanSnapshots disables VulkanSnapshots even when Minigbm is enabled.
+    EXPECT_THAT(make_params(AndroidOptions{}, {"Minigbm,-VulkanSnapshots"}),
+                ElementsAre(Eq("-device"), Not(HasSubstr("VulkanSnapshots:enabled"))));
+
+    // Explicit user INI VulkanSnapshots = off disables VulkanSnapshots even with -feature Minigbm.
+    {
+        std::ofstream os(user_ini);
+        os << "VulkanSnapshots = off\n";
+    }
+    EXPECT_THAT(make_params(AndroidOptions{}, {"Minigbm"}, user_ini),
+                ElementsAre(Eq("-device"), Not(HasSubstr("VulkanSnapshots:enabled"))));
 }
 
 TEST(GpuDeviceTest, LegacyGoldfishPipeGatesVulkanBetweenApi31AndApi36) {
@@ -640,7 +1125,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeGatesVulkanBetweenApi31AndApi36) {
     hw.hw_lcd_width = 1080;
     hw.hw_lcd_height = 2400;
 
-    // API 31 enables Vulkan on goldfish_pipe while keeping VulkanSnapshots disabled.
+    // API 31 enables Vulkan and VulkanSnapshots on goldfish_pipe when snapshots are on.
     {
         FakeEmulator emu;
         emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
@@ -655,7 +1140,7 @@ TEST(GpuDeviceTest, LegacyGoldfishPipeGatesVulkanBetweenApi31AndApi36) {
 
         const auto params = dev.getQemuParameters(emu.config());
         EXPECT_THAT(params, testing::Contains(HasSubstr("Vulkan:enabled")));
-        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("VulkanSnapshots:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     }
 
     // API 30 disables Vulkan and omits VulkanSnapshots on goldfish_pipe.

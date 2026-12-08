@@ -15,6 +15,7 @@
 #include "configure_drives.h"
 
 #include <algorithm>
+#include <array>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -22,7 +23,9 @@
 
 #include "android/status/status_macros.h"
 #include "goldfish/fsimage/exfat.h"
+#include "goldfish/fsimage/ext4.h"
 #include "goldfish/fsimage/qcow2.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "user_data_drive.h"
 
 namespace android::goldfish::internal {
@@ -41,9 +44,84 @@ bool hasImgOrValidQcow2(const fs::path& img_path) {
            ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
 }
 
+bool IsValidUserdataImage(const fs::path& img_path) {
+    namespace fsi = ::goldfish::fsimage;
+    return fsi::IsExt4FileImage(img_path) ||
+           fsi::IsValidQcow2Image(img_path, /*allow_empty_backing_path=*/true);
+}
+
+bool HasValidUserdataImgOrQcow2(const fs::path& img_path) {
+    if (base::file::is_file(img_path)) {
+        return IsValidUserdataImage(img_path);
+    }
+
+    return ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
+}
+
+absl::Status DeleteInvalidUserdataImg(const fs::path& userdata_path) {
+    LOG(WARNING) << "Deleting invalid userdata image '" << userdata_path.string()
+                 << "' (neither a valid ext4 image with magic 0xef53 at offset 0x438 nor a "
+                    "valid qcow2 image).";
+    if (const absl::Status status = base::file::rm(userdata_path); !status.ok()) {
+        return absl::InternalError(absl::StrCat(
+                "Failed to delete invalid userdata image '", userdata_path.string(),
+                "' (neither a valid ext4 image with magic 0xef53 at offset 0x438 nor a valid "
+                "qcow2 image): ",
+                status.message(), ". Check file permissions or remove the file manually."));
+    }
+    base::file::rm(to_qcow2(userdata_path)).IgnoreError();
+    return absl::OkStatus();
+}
+
+absl::Status DeleteStubUserdataImg(const fs::path& userdata_path,
+                                   const android::base::StorageCapacity size) {
+    LOG(WARNING) << "Deleting small uninitialized userdata image '" << userdata_path.string()
+                 << "' (" << size
+                 << ", < 1 GiB, with no qcow2 overlay) so a fresh userdata image can be created.";
+    if (const absl::Status status = base::file::rm(userdata_path); !status.ok()) {
+        return absl::InternalError(absl::StrCat(
+                "Failed to delete small uninitialized userdata image '", userdata_path.string(),
+                "': ", status.message(), ". Check file permissions or remove the file manually."));
+    }
+    return absl::OkStatus();
+}
+
+absl::Status DeleteInvalidUserdataImgs(const Avd& avd) {
+    // Device Manager copies a small prebuilt ext4 userdata.img (e.g., 550 MiB on API 24-27)
+    // without ADB keys into the AVD directory. QEMU-now never uses userdata.img (it uses
+    // userdata-qemu.img), and QEMU-next always creates userdata.img at >= 6 GiB (see
+    // getDataSize()). When no qcow2 overlay exists yet, delete such a small ext4 userdata.img so
+    // we recreate it with ADB keys and full partition size.
+    constexpr android::base::StorageCapacity kMinUserdataImgSize(
+            1, android::base::StorageCapacity::Unit::kGiB);
+    constexpr std::array<Avd::ImageType, 2> kUserdataImageTypes = {
+        Avd::ImageType::USERDATA_OLD,
+        Avd::ImageType::USERDATA,
+    };
+    for (const Avd::ImageType image_type : kUserdataImageTypes) {
+        const fs::path img_path = getWritableImgPath(avd, image_type);
+        if (!base::file::is_file(img_path)) {
+            continue;
+        }
+        if (::goldfish::fsimage::IsExt4FileImage(img_path)) {
+            if (image_type == Avd::ImageType::USERDATA && !base::file::exists(to_qcow2(img_path))) {
+                const absl::StatusOr<android::base::StorageCapacity> size =
+                        base::file::file_size(img_path);
+                if (size.ok() && *size < kMinUserdataImgSize) {
+                    RETURN_IF_ERROR(DeleteStubUserdataImg(img_path, *size));
+                }
+            }
+        } else if (!::goldfish::fsimage::IsValidQcow2Image(img_path,
+                                                           /*allow_empty_backing_path=*/true)) {
+            RETURN_IF_ERROR(DeleteInvalidUserdataImg(img_path));
+        }
+    }
+    return absl::OkStatus();
+}
+
 fs::path getUserdataImgPath(const Avd& avd) {
     fs::path path = getWritableImgPath(avd, Avd::ImageType::USERDATA_OLD);
-    if (!hasImgOrValidQcow2(path)) {
+    if (!HasValidUserdataImgOrQcow2(path)) {
         path = getWritableImgPath(avd, Avd::ImageType::USERDATA);
     }
     return path;
@@ -72,27 +150,28 @@ uint64_t getDataSize(const Avd& avd, const AndroidOptions& opts) {
 std::unique_ptr<PciDevice> MakeDrive(std::string id, std::string pci_address, const bool rw,
                                      fs::path backing_image, fs::path qcow_image,
                                      const uint64_t backing_image_create_size,
-                                     std::optional<fs::path> backing_image_create_src_dir) {
+                                     std::optional<fs::path> backing_image_create_src_dir,
+                                     const CpuDevice& cpu_device) {
     if (rw) {
         if (backing_image_create_size) {
             if (backing_image_create_src_dir) {
                 return std::make_unique<WritableDirectoryDrive>(
                         std::move(id), std::move(pci_address), std::move(backing_image),
                         std::move(qcow_image), *std::move(backing_image_create_src_dir),
-                        backing_image_create_size);
+                        backing_image_create_size, cpu_device);
             } else {
                 return std::make_unique<BlankWritableDrive>(
                         std::move(id), std::move(pci_address), std::move(backing_image),
-                        std::move(qcow_image), backing_image_create_size);
+                        std::move(qcow_image), backing_image_create_size, cpu_device);
             }
         } else {
             return std::make_unique<WritableImgDrive>(std::move(id), std::move(pci_address),
                                                       std::move(backing_image),
-                                                      std::move(qcow_image));
+                                                      std::move(qcow_image), cpu_device);
         }
     } else {
         return std::make_unique<RoDrive>(std::move(id), std::move(pci_address),
-                                         std::move(backing_image));
+                                         std::move(backing_image), cpu_device);
     }
 }
 
@@ -130,13 +209,16 @@ absl::StatusOr<SdCardConfig> GetSdCardConfig(const Avd& avd, const AndroidOption
 }  // namespace
 
 absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
-        const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths) {
+        const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths,
+        const CpuDevice& cpu_device) {
     const auto& sys_img_paths = avd.GetSystemImagePaths();
+
+    RETURN_IF_ERROR(DeleteInvalidUserdataImgs(avd));
 
     const auto userdata_path = getUserdataImgPath(avd);
     uint64_t userdata_create_size = 0;
     std::optional<fs::path> userdata_src_dir;
-    if (!hasImgOrValidQcow2(userdata_path)) {
+    if (!HasValidUserdataImgOrQcow2(userdata_path)) {
         ASSIGN_OR_RETURN(userdata_src_dir,
                          prepareUserdataSrcDir(avd, sys_img_paths.data_dir, user_paths));
         userdata_create_size = getDataSize(avd, opts);
@@ -148,13 +230,14 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
     }
 
     std::vector<std::unique_ptr<PciDevice>> drives;
-    const auto add_drive = [&drives](std::string id, std::string pci_address, bool rw,
-                                     fs::path image_path, fs::path qcow_path,
-                                     uint64_t image_create_size = 0,
-                                     std::optional<fs::path> image_create_src_dir = std::nullopt) {
+    const auto add_drive = [&drives, &cpu_device](
+                                   std::string id, std::string pci_address, bool rw,
+                                   fs::path image_path, fs::path qcow_path,
+                                   uint64_t image_create_size = 0,
+                                   std::optional<fs::path> image_create_src_dir = std::nullopt) {
         drives.push_back(MakeDrive(std::move(id), std::move(pci_address), rw, std::move(image_path),
                                    std::move(qcow_path), image_create_size,
-                                   std::move(image_create_src_dir)));
+                                   std::move(image_create_src_dir), cpu_device));
     };
 
     const auto add_null_drive = [&drives](std::string id, std::string pci_address) {
@@ -208,6 +291,18 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
         return drives;
     }
 
+    const bool is_arm = avd.Arch() == Avd::CpuArchitecture::kArm;
+    // On ARM, virtio-mmio transports live at 0x0a000000 + i * 0x200 (`virtio-mmio-bus.0`..`31`).
+    // Pin each drive to its explicit virtio-mmio bus so omitting `sdcard` when `hw.sdCard=no`
+    // keeps `encrypt` at 0x0a003c00 (`/dev/block/platform/a003c00.virtio_mmio/by-name/metadata`)
+    // and `/dev/block/vdc` at `/data`, without attaching a phantom read-only 1 GiB `null-co`
+    // `/dev/block/vdf` that Android's `vold` exposes as an unformattable adoptable `disk:253,80`
+    // (b/593248618).
+    const auto drive_addr = [is_arm](std::string_view pci_addr,
+                                     std::string_view arm_mmio_bus) -> std::string {
+        return std::string(is_arm ? arm_mmio_bus : pci_addr);
+    };
+
     if (avd.Hw().hw_sdCard) {
         ASSIGN_OR_RETURN(auto sdcard_config, GetSdCardConfig(avd, opts));
         if (sdcard_config.backing_image_missing) {
@@ -219,29 +314,28 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
             base::file::rm(sdcard_config.qcow2_image).IgnoreError();
         }
 
-        add_drive("sdcard", "08.0", true, std::move(sdcard_config.backing_image),
-                  std::move(sdcard_config.qcow2_image));
-    } else {
-        add_null_drive("sdcard", "08.0");
+        add_drive("sdcard", drive_addr("08.0", "virtio-mmio-bus.31"), true,
+                  std::move(sdcard_config.backing_image), std::move(sdcard_config.qcow2_image));
     }
 
-    // Encryption must be second for ARM - to have path
+    // Encryption must be at 0x0a003c00 (`virtio-mmio-bus.30`) on ARM to match
     // "/dev/block/platform/a003c00.virtio_mmio/by-name/metadata".
     if (sys_img_paths.encryption_key_image.empty()) {
-        add_null_drive("encrypt", "06.0");
+        add_null_drive("encrypt", drive_addr("06.0", "virtio-mmio-bus.30"));
     } else {
-        add_drive("encrypt", "06.0", /*rw=*/true, sys_img_paths.encryption_key_image,
+        add_drive("encrypt", drive_addr("06.0", "virtio-mmio-bus.30"), /*rw=*/true,
+                  sys_img_paths.encryption_key_image,
                   getQcow2Path(avd, Avd::ImageType::ENCRYPTIONKEY));
     }
-    add_drive("system", "03.0", /*rw=*/rw_sys, sys_img_paths.system_image,
-              getQcow2Path(avd, Avd::ImageType::SYSTEM));
-    add_drive("userdata", "05.0", /*rw=*/true, userdata_path, to_qcow2(userdata_path),
-              userdata_create_size, std::move(userdata_src_dir));
+    add_drive("system", drive_addr("03.0", "virtio-mmio-bus.29"), /*rw=*/rw_sys,
+              sys_img_paths.system_image, getQcow2Path(avd, Avd::ImageType::SYSTEM));
+    add_drive("userdata", drive_addr("05.0", "virtio-mmio-bus.28"), /*rw=*/true, userdata_path,
+              to_qcow2(userdata_path), userdata_create_size, std::move(userdata_src_dir));
     if (sys_img_paths.vendor_image.empty()) {
-        add_null_drive("vendor", "07.0");
+        add_null_drive("vendor", drive_addr("07.0", "virtio-mmio-bus.27"));
     } else {
-        add_drive("vendor", "07.0", /*rw=*/rw_sys, sys_img_paths.vendor_image,
-                  getQcow2Path(avd, Avd::ImageType::VENDOR));
+        add_drive("vendor", drive_addr("07.0", "virtio-mmio-bus.27"), /*rw=*/rw_sys,
+                  sys_img_paths.vendor_image, getQcow2Path(avd, Avd::ImageType::VENDOR));
     }
     if (avd.ApiLevel() > 0 && avd.ApiLevel() < 28) {
         const auto cache_path = getWritableImgPath(avd, Avd::ImageType::CACHE);
@@ -250,11 +344,11 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
             constexpr uint64_t kDefaultCachePartitionSize = 66ULL * 1024 * 1024;
             cache_create_size = kDefaultCachePartitionSize;
         }
-        add_drive("cache", "04.0", /*rw=*/true, cache_path, to_qcow2(cache_path),
-                  cache_create_size);
+        add_drive("cache", drive_addr("04.0", "virtio-mmio-bus.26"), /*rw=*/true, cache_path,
+                  to_qcow2(cache_path), cache_create_size);
     } else {
         // Placeholder drive to preserve /dev/block/vd* device ordering expected by fstab.ranchu.
-        add_null_drive("cache", "04.0");
+        add_null_drive("cache", drive_addr("04.0", "virtio-mmio-bus.26"));
     }
 
     return drives;
@@ -264,9 +358,11 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
 
 namespace android::goldfish {
 
+// It runs before getDiskConfigs and it cannot mutate the AVD
 bool IsUserdataNew(const Avd& avd) {
-    return !::goldfish::fsimage::IsValidQcow2Image(
-            internal::to_qcow2(internal::getUserdataImgPath(avd)));
+    const fs::path userdata_path = internal::getUserdataImgPath(avd);
+    return !internal::HasValidUserdataImgOrQcow2(userdata_path) ||
+           !::goldfish::fsimage::IsValidQcow2Image(internal::to_qcow2(userdata_path));
 }
 
 }  // namespace android::goldfish

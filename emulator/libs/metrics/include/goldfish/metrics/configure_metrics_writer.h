@@ -56,8 +56,9 @@ inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfi
                 config.studio_spool_dir, reporter.session_id(), event_loop));
         break;
     case kPlaystore:
+        // Uploads on the reporter's worker thread, not on `event_loop`.
         reporter.SetWriter(std::make_unique<::goldfish::metrics::PlaystoreMetricsWriter>(
-                config.playstore_url, config.user_id, event_loop));
+                config.playstore_url, config.user_id));
         break;
     case kNone:
     default:

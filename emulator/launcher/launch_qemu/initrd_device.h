@@ -23,6 +23,17 @@
 
 namespace android::goldfish {
 
+/**
+ * @brief Validates a custom Android serial number from `-android-serialno`.
+ *
+ * Checks that @p serialno is non-empty, 7-bit ASCII, and matches the Android
+ * CDD serial number pattern `^[a-zA-Z0-9._,-]+$`.
+ *
+ * @param serialno Candidate serial number string.
+ * @return `true` if @p serialno is valid, `false` otherwise.
+ */
+bool IsValidAndroidSerialNo(std::string_view serialno);
+
 // Exposed for testing.
 std::vector<std::pair<std::string, std::string>> getBootProperties(const EmulatorConfig& emulator,
                                                                    std::string_view vk_icd);

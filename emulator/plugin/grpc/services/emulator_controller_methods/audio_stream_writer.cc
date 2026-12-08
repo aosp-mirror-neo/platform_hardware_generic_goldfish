@@ -14,6 +14,7 @@
 
 #include "audio_stream_writer.h"
 
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -29,15 +30,33 @@
 
 namespace android::emulation::control {
 
-AudioStreamWriter::AudioStreamWriter(const AudioFormat& request, AudioBackend* audio_backend) {
+void PopulateAudioPacket(uint64_t sample_rate_hz, AudioFormat::Channels channels,
+                         AudioFormat::DeliveryMode mode, const int16_t* pcm_data,
+                         size_t num_samples, uint64_t timestamp_us, AudioPacket* packet) {
+    AudioFormat* packet_format = packet->mutable_format();
+    packet_format->Clear();
+    packet_format->set_samplingrate(sample_rate_hz);
+    packet_format->set_channels(channels);
+    packet_format->set_format(AudioFormat::AUD_FMT_S16);
+    packet_format->set_mode(mode);
+    packet->set_timestamp(timestamp_us);
+    packet->set_audio(pcm_data, num_samples * sizeof(*pcm_data));
+}
+
+namespace detail {
+
+::grpc::Status StartAudioStreamCapture(
+        const AudioFormat& request, AudioBackend* audio_backend,
+        ::goldfish::audio::QemuAudioCapture::AudioCallback callback,
+        AudioFormat* normalized_format_out,
+        std::unique_ptr<::goldfish::audio::QemuAudioCapture>* capture_out) {
     if (!AudioFormat::Channels_IsValid(request.channels())) {
         std::string error_msg = absl::StrFormat(
                 "Invalid channels value %d in AudioFormat. Supported options are "
                 "AudioFormat::Mono (0) or AudioFormat::Stereo (1).",
                 request.channels());
         LOG(WARNING) << "streamAudio: " << error_msg;
-        Finish(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error_msg));
-        return;
+        return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, error_msg);
     }
 
     if (request.format() != AudioFormat::AUD_FMT_S16) {
@@ -54,68 +73,44 @@ AudioStreamWriter::AudioStreamWriter(const AudioFormat& request, AudioBackend* a
                 "Invalid samplingRate value %u in AudioFormat. Must be between 1 and %u Hz.",
                 request.samplingrate(), std::numeric_limits<uint32_t>::max());
         LOG(WARNING) << "streamAudio: " << error_msg;
-        Finish(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error_msg));
-        return;
+        return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, error_msg);
     }
 
-    uint32_t sample_rate = static_cast<uint32_t>(request.samplingrate());
-    uint32_t channels = (request.channels() == AudioFormat::Mono) ? 1 : 2;
+    const auto sample_rate = static_cast<uint32_t>(request.samplingrate());
+    const uint32_t channels = (request.channels() == AudioFormat::Mono) ? 1U : 2U;
 
-    format_ = request;
-    format_.set_samplingrate(sample_rate);
-    format_.set_channels(request.channels());
-    format_.set_format(AudioFormat::AUD_FMT_S16);
+    *normalized_format_out = request;
+    normalized_format_out->set_samplingrate(sample_rate);
+    normalized_format_out->set_channels(request.channels());
+    normalized_format_out->set_format(AudioFormat::AUD_FMT_S16);
 
-    capture_ = std::make_unique<::goldfish::audio::QemuAudioCapture>(
-            [this](const int16_t* pcm_data, size_t num_samples) {
-                OnAudioData(pcm_data, num_samples);
-            },
-            sample_rate, channels, audio_backend);
+    auto capture = std::make_unique<::goldfish::audio::QemuAudioCapture>(
+            std::move(callback), sample_rate, channels, audio_backend);
 
-    if (auto status = capture_->Start(); !status.ok()) {
+    if (absl::Status status = capture->Start(); !status.ok()) {
         std::string error_msg = absl::StrFormat(
                 "Failed to start guest audio capture: %s. Ensure the emulator was started with "
                 "audio enabled (e.g. without -no-audio).",
                 status.message());
         LOG(WARNING) << "streamAudio: " << error_msg << " Closing stream.";
-        Finish(grpc::Status(AbslStatusToGrpcStatus(status).error_code(), error_msg));
-    }
-}
-
-void AudioStreamWriter::OnAudioData(const int16_t* pcm_data, size_t num_samples) {
-    // Note: OnAudioData is called directly from QEMU's audio/vCPU thread.
-
-    if (QueueSize() >= kMaxQueuedPackets) {
-        LOG_EVERY_N_SEC(WARNING, 5)
-                << "streamAudio: Audio packet queue is full (" << QueueSize() << "/"
-                << kMaxQueuedPackets
-                << " packets). Client is reading too slowly or stalled; dropping incoming audio "
-                   "packets to prevent latency accumulation.";
-        return;
+        return ::grpc::Status(AbslStatusToGrpcStatus(status).error_code(), error_msg);
     }
 
-    AudioPacket packet;
-    *packet.mutable_format() = format_;
-    packet.set_timestamp(absl::ToUnixMicros(absl::Now()));
-    packet.set_audio(reinterpret_cast<const char*>(pcm_data), num_samples * sizeof(int16_t));
-    Write(std::move(packet));
+    *capture_out = std::move(capture);
+    return ::grpc::Status::OK;
 }
 
-void AudioStreamWriter::OnDone() {
-    if (capture_) {
-        capture_->Stop();
-    }
-
-    // The ServerWriteReactor owns the memory of this object, so we can delete it.
-    delete this;
+void LogAudioStreamQueueFull(size_t queue_size, size_t max_queued_packets) {
+    LOG_EVERY_N_SEC(WARNING, 5)
+            << "streamAudio: Audio packet queue is full (" << queue_size << "/"
+            << max_queued_packets
+            << " packets). Client is reading too slowly or stalled; dropping incoming audio "
+               "packets to prevent latency accumulation.";
 }
 
-void AudioStreamWriter::OnCancel() {
-    if (capture_) {
-        capture_->Stop();
-    }
-    absl::MutexLock lock(&this->reactor_lock_);
-    grpc::ServerWriteReactor<AudioPacket>::Finish(grpc::Status::CANCELLED);
+uint64_t CurrentAudioTimestampMicros() {
+    return static_cast<uint64_t>(absl::ToUnixMicros(absl::Now()));
 }
 
+}  // namespace detail
 }  // namespace android::emulation::control

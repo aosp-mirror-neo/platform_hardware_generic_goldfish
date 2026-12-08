@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,8 +26,11 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "goldfish/async/libuv_event_loop.h"
@@ -55,6 +59,8 @@ class MockModemSimulatorClient : public ::goldfish::modem_simulator::IModemSimul
     MOCK_METHOD(absl::StatusOr<Call>, UpdateCall, (const Call&), (override));
     MOCK_METHOD(absl::Status, DeleteCall, (const Call&), (override));
     MOCK_METHOD(absl::StatusOr<std::vector<Call>>, ListCalls, (), (override));
+    MOCK_METHOD(void, ListCallsAsync, (ListCallsCallback), (override));
+    MOCK_METHOD(void, CancelPendingCalls, (), (override));
     MOCK_METHOD(absl::Status, ReceiveSmsUtf8, (std::string_view, std::string_view), (override));
     MOCK_METHOD(absl::Status, ReceiveSmsEncoded, (std::vector<uint8_t>), (override));
     MOCK_METHOD(absl::Status, UpdateClock, (), (override));
@@ -62,6 +68,8 @@ class MockModemSimulatorClient : public ::goldfish::modem_simulator::IModemSimul
 
 class ModemServiceTest : public ::testing::Test {
   protected:
+    static constexpr absl::Duration kPollInterval = absl::Milliseconds(100);
+
     void SetUp() override {
         test_loop_ = ::goldfish::async::testing::TestEventLoop::Create();
         auto mock_client = std::make_unique<NiceMock<MockModemSimulatorClient>>();
@@ -69,8 +77,12 @@ class ModemServiceTest : public ::testing::Test {
         ON_CALL(*client_, ListCalls())
                 .WillByDefault(Return(
                         std::vector<::goldfish::modem_simulator::IModemSimulatorClient::Call>{}));
+        ON_CALL(*client_, ListCallsAsync(_))
+                .WillByDefault(
+                        [this](::goldfish::modem_simulator::IModemSimulatorClient::ListCallsCallback
+                                       callback) { std::move(callback)(client_->ListCalls()); });
         service_ = std::make_unique<ModemServiceImpl>(std::move(mock_client), test_loop_.get(),
-                                                      absl::Milliseconds(100));
+                                                      kPollInterval);
     }
 
     std::unique_ptr<::goldfish::async::testing::TestEventLoop> test_loop_;
@@ -484,6 +496,182 @@ TEST_F(ModemServiceTest, StaleListCallsAndRefreshDoNotOverwriteConcurrentDeleteC
     writer->OnDone();
 }
 
+// Captures the callback of every ListCallsAsync() poll, so that each test decides when and how
+// the poll completes, and keeps one subscriber attached so that polling is active.
+class ModemServiceAsyncPollTest : public ModemServiceTest {
+  protected:
+    using ClientCall = ::goldfish::modem_simulator::IModemSimulatorClient::Call;
+    using ListCallsCallback = ::goldfish::modem_simulator::IModemSimulatorClient::ListCallsCallback;
+
+    void SetUp() override {
+        ModemServiceTest::SetUp();
+        ON_CALL(*client_, ListCallsAsync(_)).WillByDefault([this](ListCallsCallback callback) {
+            ++polls_started_;
+            pending_poll_ = std::move(callback);
+        });
+        // Like a real client, cancelling completes the poll that is in flight.
+        ON_CALL(*client_, CancelPendingCalls()).WillByDefault([this]() {
+            if (pending_poll_) {
+                CompletePoll(absl::CancelledError("Cancelled by CancelPendingCalls()"));
+            }
+        });
+        writer_ = service_->CreatePhoneEventWriter<FakeWriteReactor<PhoneEvent>>();
+        ASSERT_EQ(writer_->written_messages.size(), 1U);
+        writer_->OnWriteDone(true);
+    }
+
+    void TearDown() override {
+        DetachSubscriber();
+        // ~ModemServiceImpl waits for the poll in flight. Destroy the service here, while the
+        // fake above can still complete that poll.
+        service_.reset();
+    }
+
+    // The subscriber has to detach before service_ is destroyed.
+    void DetachSubscriber() {
+        if (writer_ != nullptr) {
+            writer_->OnDone();
+            writer_ = nullptr;
+        }
+    }
+
+    // Completes the poll that is in flight.
+    void CompletePoll(absl::StatusOr<std::vector<ClientCall>> result) {
+        ASSERT_TRUE(pending_poll_) << "CompletePoll called with no poll in flight.";
+        ListCallsCallback callback = std::move(pending_poll_);
+        pending_poll_ = nullptr;
+        std::move(callback)(std::move(result));
+    }
+
+    static ClientCall IncomingCall(std::string number) {
+        return ClientCall{
+            .number = std::move(number),
+            .direction = ::goldfish::modem_simulator::IModemSimulatorClient::CallDirection::INBOUND,
+            .state = ::goldfish::modem_simulator::IModemSimulatorClient::CallState::INCOMING,
+        };
+    }
+
+    size_t polls_started_ = 0;
+    ListCallsCallback pending_poll_;
+    FakeWriteReactor<PhoneEvent>* writer_ = nullptr;
+};
+
+TEST_F(ModemServiceAsyncPollTest, TicksAreSkippedWhileAPollIsInFlight) {
+    // The tick returns as soon as the poll has started; it does not wait for the result.
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 1U);
+
+    // Advance one interval per call so TestEventLoop fires the repeating timer each time.
+    for (int i = 0; i < 4; ++i) {
+        test_loop_->AdvanceClock(kPollInterval);
+    }
+    EXPECT_EQ(polls_started_, 1U);
+}
+
+TEST_F(ModemServiceAsyncPollTest, CompletedPollPublishesChangedCallsAndRearmsPolling) {
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 1U);
+
+    CompletePoll(std::vector<ClientCall>{IncomingCall("测试_🚀_é")});
+
+    ASSERT_EQ(writer_->written_messages.size(), 2U);
+    ASSERT_EQ(writer_->written_messages[1].active().calls_size(), 1);
+    EXPECT_EQ(writer_->written_messages[1].active().calls(0).number(), "测试_🚀_é");
+    test_loop_->AdvanceClock(kPollInterval);
+    EXPECT_EQ(polls_started_, 2U);
+}
+
+TEST_F(ModemServiceAsyncPollTest, PollResultOlderThanAConcurrentMutationIsDropped) {
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 1U);
+
+    // deleteCall() runs to completion while the poll is in flight and leaves no calls.
+    EXPECT_CALL(*client_, DeleteCall(_)).WillOnce(Return(absl::OkStatus()));
+    ::grpc::ServerContext context;
+    Call request;
+    request.set_number("测试_🚀_é");
+    ::google::protobuf::Empty response;
+    ASSERT_TRUE(service_->deleteCall(&context, &request, &response).ok());
+    // The snapshot after the delete equals the initial empty one, so the writer suppresses it
+    // and no write is in flight that could hide a later message.
+    ASSERT_EQ(writer_->written_messages.size(), 1U);
+
+    // The poll then reports the call that deleteCall() removed. Publishing it would bring the
+    // call back.
+    CompletePoll(std::vector<ClientCall>{IncomingCall("测试_🚀_é")});
+
+    EXPECT_EQ(writer_->written_messages.size(), 1U);
+}
+
+TEST_F(ModemServiceAsyncPollTest, FailedPollKeepsCachedCallsAndLetsTheNextTickPoll) {
+    test_loop_->AdvanceClock(kPollInterval);
+    CompletePoll(std::vector<ClientCall>{IncomingCall("+16505550100")});
+    ASSERT_EQ(writer_->written_messages.size(), 2U);
+    writer_->OnWriteDone(true);
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 2U);
+
+    CompletePoll(absl::UnavailableError("netsimd is restarting"));
+
+    EXPECT_EQ(writer_->written_messages.size(), 2U);
+    // A subscriber that joins while the backend still fails gets its first snapshot from
+    // cached_calls_, which the failed poll must have left untouched.
+    EXPECT_CALL(*client_, ListCalls())
+            .WillOnce(Return(absl::UnavailableError("netsimd is restarting")));
+    auto* late_writer = service_->CreatePhoneEventWriter<FakeWriteReactor<PhoneEvent>>();
+    const auto initial_messages = late_writer->written_messages;
+    late_writer->OnDone();
+    ASSERT_EQ(initial_messages.size(), 1U);
+    ASSERT_EQ(initial_messages[0].active().calls_size(), 1);
+    EXPECT_EQ(initial_messages[0].active().calls(0).number(), "+16505550100");
+    // The failed poll is no longer in flight, so the next tick polls again.
+    test_loop_->AdvanceClock(kPollInterval);
+    EXPECT_EQ(polls_started_, 3U);
+}
+
+TEST_F(ModemServiceAsyncPollTest, DestructorCancelsAndWaitsForThePollInFlight) {
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 1U);
+    DetachSubscriber();
+
+    absl::Notification cancel_called;
+    std::atomic<bool> completing_poll{false};
+    EXPECT_CALL(*client_, CancelPendingCalls()).WillOnce([&cancel_called]() {
+        cancel_called.Notify();
+    });
+    std::thread completer([this, &cancel_called, &completing_poll]() {
+        EXPECT_TRUE(cancel_called.WaitForNotificationWithTimeout(absl::Seconds(5)));
+        // Gives a destructor that does not wait the time to return first.
+        absl::SleepFor(absl::Milliseconds(50));
+        completing_poll.store(true);
+        CompletePoll(absl::CancelledError("Cancelled on shutdown"));
+    });
+
+    service_.reset();
+
+    // ~ModemServiceImpl can only have returned after the callback of the poll ran.
+    EXPECT_TRUE(completing_poll.load());
+    completer.join();
+}
+
+TEST_F(ModemServiceAsyncPollTest, PollResultArrivingAfterShutdownStartedIsNotPublished) {
+    test_loop_->AdvanceClock(kPollInterval);
+    ASSERT_EQ(polls_started_, 1U);
+
+    // ~ModemServiceImpl calls CancelPendingCalls() after it marked the service as shutting down.
+    // Deliver a successful result from there, while the subscriber is still attached.
+    size_t messages_after_late_result = 0;
+    EXPECT_CALL(*client_, CancelPendingCalls()).WillOnce([this, &messages_after_late_result]() {
+        CompletePoll(std::vector<ClientCall>{IncomingCall("+16505550100")});
+        messages_after_late_result = writer_->written_messages.size();
+        DetachSubscriber();
+    });
+
+    service_.reset();
+
+    EXPECT_EQ(messages_after_late_result, 1U);
+}
+
 class ThreadSafeFakeModemClient final : public ::goldfish::modem_simulator::IModemSimulatorClient {
   public:
     absl::StatusOr<CellInfo> SetCellInfo(const CellInfo& ci) override { return ci; }
@@ -524,6 +712,21 @@ class ThreadSafeFakeModemClient final : public ::goldfish::modem_simulator::IMod
         return calls_;
     }
 
+    void ListCallsAsync(ListCallsCallback callback) override ABSL_LOCKS_EXCLUDED(mu_) {
+        // Shared with the posted task so that the call still completes when Post() fails:
+        // IModemSimulatorClient requires the callback to run exactly once.
+        auto shared_callback = std::make_shared<ListCallsCallback>(std::move(callback));
+        const absl::Status posted = callback_loop_->Post([this, shared_callback]() {
+            ListCallsCallback done = std::move(*shared_callback);
+            std::move(done)(ListCalls());
+        });
+        EXPECT_TRUE(posted.ok()) << posted;
+        if (!posted.ok()) {
+            ListCallsCallback done = std::move(*shared_callback);
+            std::move(done)(posted);
+        }
+    }
+
     absl::Status ReceiveSmsUtf8(std::string_view, std::string_view) override {
         return absl::OkStatus();
     }
@@ -533,6 +736,9 @@ class ThreadSafeFakeModemClient final : public ::goldfish::modem_simulator::IMod
   private:
     absl::Mutex mu_;
     std::vector<Call> calls_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<::goldfish::async::ThreadedEventLoop> callback_loop_ =
+            ::goldfish::async::ThreadedEventLoop::Create(
+                    ::goldfish::async::LibuvEventLoop::Create());
 };
 
 template <typename W>

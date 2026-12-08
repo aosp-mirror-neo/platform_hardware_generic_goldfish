@@ -106,8 +106,9 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
     static size_t GetPhysicalParameterSize(PhysicalParameter parameter);
     void GetPhysicalParameterValue(PhysicalParameter parameter, float* out, size_t count,
                                    ParameterValueType parameter_value_type) const;
-    void SetPhysicalParameterValue(PhysicalParameter parameter, const float* val, size_t count,
-                                   PhysicalInterpolation interpolation_mode);
+    absl::Status SetPhysicalParameterValue(PhysicalParameter parameter, const float* val,
+                                           size_t count,
+                                           PhysicalInterpolation interpolation_mode);
 
     /**
      * @brief Sets the current simulation time.
@@ -130,8 +131,8 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
     /*
      * Target state setters.
      * @note Foldable/Rollable target setters (HingeAngle*, Posture, Rollable*)
-     *       require that HasFoldableModel() is true. Calling them on a non-foldable
-     *       target will be safely ignored.
+     *       require that IsFoldableActive() is true. Calling them on a
+     *       non-foldable or inactive resizable target will be safely ignored.
      */
 #define GOLDFISH_PHYSICAL_PARAMETER_DEF(x, y, z, w) \
     void SetTarget##z(w value, PhysicalInterpolation mode);
@@ -190,6 +191,53 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
     Rotation GetDeviceRotation() const;
 
     bool HasFoldableModel() const;
+
+    /**
+     * @brief Returns whether foldable posture and hinge changes are currently allowed.
+     *
+     * True for standalone foldable AVDs when `HasFoldableModel()` is true. For
+     * resizable AVDs (`hw.resizable.configs` non-empty), returns true only when
+     * the active display mode matches `hw.sensor.hinge.resizable.config`.
+     * Thread-safe.
+     *
+     * @return true if fold/posture/hinge updates should be accepted.
+     */
+    bool IsFoldableActive() const;
+
+    /**
+     * @brief Active display mode for resizable AVDs.
+     */
+    enum class DisplayMode : uint32_t {
+        kPhone = 0,
+        kFoldable = 1,
+        kTablet = 2,
+        kDesktop = 3,
+    };
+
+    /**
+     * @brief Returns whether folding is active in the given display mode.
+     *
+     * True for standalone foldable AVDs when `HasFoldableModel()` is true. For
+     * resizable AVDs, returns true only when `display_mode` matches
+     * `hw.sensor.hinge.resizable.config`.
+     *
+     * @param display_mode Resizable display mode to check.
+     * @return true if folding is supported in `display_mode`.
+     */
+    bool IsFoldableDisplayMode(DisplayMode display_mode) const;
+
+    /**
+     * @brief Updates the active resizable display mode.
+     *
+     * On resizable AVDs, enables foldable operations only when `display_mode`
+     * matches `hw.sensor.hinge.resizable.config`. When deactivating folding,
+     * atomically resets foldable posture to `kOpened` (and default hinge
+     * angles) under `mutex_`. No-op on non-resizable AVDs. Thread-safe.
+     *
+     * @param display_mode Active resizable display mode.
+     */
+    void SetDisplayMode(DisplayMode display_mode);
+
     const FoldableConfig* GetFoldableConfig() const;
 
     /**
@@ -219,8 +267,8 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
     static size_t GetSensorValueSize(AndroidSensor);
     size_t GetSensorDataImpl(AndroidSensor, float* out, size_t count) const;
     void SetSensorValueImpl(AndroidSensor, const float* val, size_t count);
-    void SetTargetInternalRollableImpl(unsigned index, float percentage,
-                                       PhysicalInterpolation mode);
+    absl::Status SetTargetInternalRollableImpl(unsigned index, float percentage,
+                                               PhysicalInterpolation mode);
 
     /*
      * Sets the target value for the given physical parameter that the physical
@@ -228,7 +276,7 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
      * Can be called from any thread.
      */
 #define GOLDFISH_PHYSICAL_PARAMETER_DEF(x, y, z, w) \
-    void SetTargetInternal##z(w value, PhysicalInterpolation mode);
+    absl::Status SetTargetInternal##z(w value, PhysicalInterpolation mode);
 
     GOLDFISH_PHYSICAL_PARAMETERS_LIST
 #undef GOLDFISH_PHYSICAL_PARAMETER_DEF
@@ -267,11 +315,17 @@ class PhysicalModel : public CallbackEventSource<PhysicalModelChangeEvent> {
     void PhysicalStateChanging();    ///< Called when physical state begins changing
     void PhysicalStateStabilized();  ///< Called when physical state stabilizes
     void TargetStateChanged();       ///< Called when target state changes
+    void FinishPendingStateChangingNotification();
     void NotifyTargetState(PhysicalModelChangeEvent::Type);
 
     using UseOverrideMask = std::bitset<kNumSensors>;
 
     const std::unique_ptr<FoldableModel> foldable_model_;  ///< Models foldable device state
+    const int foldable_resizable_config_;                  ///< Resizable mode index that supports folding
+    int pending_state_changing_notifications_{0};          ///< Guarded by mutex_; defers stabilization while emitting
+    const bool is_resizable_;                              ///< True when hw_resizable_configs is set
+    bool foldable_active_{false};                          ///< Guarded by mutex_; true when folding is active
+    bool deferred_stabilization_{false};                   ///< Guarded by mutex_; SetCurrentTime() saw stable while notifying
     VirtualSceneCamera virtual_scene_camera_;  ///< Manages virtual scene camera controls
     InertialModel inertial_model_;            ///< Models inertial motion
     AmbientEnvironment ambient_environment_;  ///< Models ambient conditions

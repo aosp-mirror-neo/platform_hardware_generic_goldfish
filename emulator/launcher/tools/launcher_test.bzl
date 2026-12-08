@@ -42,7 +42,7 @@ def create_launch_emulator_test(
     if params:
         args += params
 
-    # We don't want to launch the fishtank UI process for these tests.
+    # Headless boot tests do not launch the emulator UI process.
     args.append("-no-window")
     if timeout_seconds:
         args = args + select({

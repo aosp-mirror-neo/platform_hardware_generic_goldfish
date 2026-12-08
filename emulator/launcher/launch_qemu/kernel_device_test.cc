@@ -15,6 +15,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -380,6 +382,219 @@ TEST(Kernel, PrependsDefaultModuleBlacklistBeforeKernelCmdline) {
                                 /*cmdline_content=*/"module_blacklist=custom_mod"),
                 testing::AllOf(testing::StartsWith("module_blacklist=test_meminit "),
                                testing::HasSubstr(" module_blacklist=custom_mod")));
+}
+
+TEST(Kernel, WifiHwsimParamsFollowFeatureFlagsAndApiLevel) {
+    using S = android_studio::EmulatorFeatureFlagState;
+
+    const auto make_append = [](int api_level, bool virtio_wifi, bool wifi, bool userspace_managed,
+                                bool no_wifi = false) {
+        base::TestSystem sys("");
+        AndroidOptions opts{};
+        opts.no_wifi = no_wifi;
+        FakeEmulator emu(EmulatorPorts{.serial_number = 5554, .adb_port = 5555}, opts);
+        emu.feature_flags().SetEnabledOverride(S::VIRTIO_WIFI, virtio_wifi);
+        emu.feature_flags().SetEnabledOverride(S::WIFI, wifi);
+        emu.feature_flags().SetEnabledOverride(S::MAC80211HWSIM_USERSPACE_MANAGED,
+                                               userspace_managed);
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    // API 31+ with VirtioWifi and Mac80211hwsimUserspaceManaged: bootconfig + radios=0.
+    EXPECT_THAT(make_append(/*api_level=*/31, /*virtio_wifi=*/true, /*wifi=*/false,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("bootconfig"),
+                               testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.channels=2")),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix="))));
+
+    // API 30 with VirtioWifi=on (google_apis r16): kernel creates 1 radio + mac_prefix.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=1"),
+                               testing::HasSubstr("mac80211_hwsim.mac_prefix=5554"),
+                               testing::HasSubstr("qemu.virtiowifi=1"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.channels=2")),
+                               testing::Not(testing::HasSubstr("qemu.wifi=1"))));
+
+    // API 30 without VirtioWifi (Play Store / default): radios=0 + channels=2 + qemu.wifi=1.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/false, /*wifi=*/true,
+                            /*userspace_managed=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::HasSubstr("mac80211_hwsim.channels=2"),
+                               testing::HasSubstr("qemu.wifi=1"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix=")),
+                               testing::Not(testing::HasSubstr("qemu.virtiowifi=1"))));
+
+    // API 25-29 (and API 24 with Wifi=on): radios=2 + channels=2 + mac_prefix + qemu.wifi=1.
+    for (int api_level : {24, 25, 29}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        EXPECT_THAT(make_append(api_level, /*virtio_wifi=*/false, /*wifi=*/true,
+                                /*userspace_managed=*/false),
+                    testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=2"),
+                                   testing::HasSubstr("mac80211_hwsim.channels=2"),
+                                   testing::HasSubstr("mac80211_hwsim.mac_prefix=5554"),
+                                   testing::HasSubstr("qemu.wifi=1")));
+    }
+
+    // API 25-28 with Wifi=off (google3) and API 24 without Wifi: no hwsim or wifi props.
+    for (int api_level : {24, 28}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        EXPECT_THAT(make_append(api_level, /*virtio_wifi=*/false, /*wifi=*/false,
+                                /*userspace_managed=*/false),
+                    testing::AllOf(testing::Not(testing::HasSubstr("mac80211_hwsim.")),
+                                   testing::Not(testing::HasSubstr("qemu.wifi=")),
+                                   testing::Not(testing::HasSubstr("qemu.virtiowifi="))));
+    }
+
+    // -no-wifi on API 30 VirtioWifi omits radios=1, mac_prefix, and qemu.virtiowifi=1.
+    EXPECT_THAT(make_append(/*api_level=*/30, /*virtio_wifi=*/true, /*wifi=*/true,
+                            /*userspace_managed=*/true, /*no_wifi=*/true),
+                testing::AllOf(testing::HasSubstr("mac80211_hwsim.radios=0"),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.radios=1")),
+                               testing::Not(testing::HasSubstr("mac80211_hwsim.mac_prefix=")),
+                               testing::Not(testing::HasSubstr("qemu.virtiowifi=")),
+                               testing::Not(testing::HasSubstr("qemu.wifi="))));
+}
+
+TEST(Kernel, LegacyApiGatesLogcatConsolepipeOnKernelCmdline) {
+    const auto make_append = [](int api_level, AndroidOptions opts,
+                                std::string_view build_type = "userdebug") {
+        base::TestSystem sys("");
+        FakeEmulator emu(std::move(opts));
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        EXPECT_CALL(emu.mock_avd(), BuildType())
+                .WillRepeatedly(testing::Return(std::string(build_type)));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    std::string logcat_path = "/tmp/logcat.txt";
+    std::string filter = "*:S Zygote:E";
+
+    // Unrequested legacy boot omits androidboot.logcat and androidboot.consolepipe.
+    EXPECT_THAT(make_append(/*api_level=*/30, AndroidOptions{}),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe=")),
+                               testing::Not(testing::HasSubstr("qemu.logcat="))));
+
+    // -logcat-output on userdebug legacy API appends both properties.
+    EXPECT_THAT(make_append(/*api_level=*/30, AndroidOptions{.logcat_output = logcat_path.data()}),
+                testing::AllOf(testing::HasSubstr("androidboot.logcat=*:V"),
+                               testing::HasSubstr("androidboot.consolepipe=qemu_pipe,pipe:logcat"),
+                               testing::Not(testing::HasSubstr("qemu.logcat="))));
+
+    // -logcat alone without -logcat-output omits both properties on legacy APIs.
+    EXPECT_THAT(make_append(/*api_level=*/26, AndroidOptions{.logcat = filter.data()}),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+
+    // -logcat-output (even with -logcat) on a user legacy build omits both properties.
+    EXPECT_THAT(make_append(/*api_level=*/30,
+                            AndroidOptions{.logcat_output = logcat_path.data(),
+                                           .logcat = filter.data()},
+                            /*build_type=*/"user"),
+                testing::AllOf(testing::Not(testing::HasSubstr("androidboot.logcat=")),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+
+    // Explicit -logcat filter with active -logcat-output on legacy API appends normalized tags and
+    // consolepipe.
+    EXPECT_THAT(
+            make_append(/*api_level=*/26, AndroidOptions{.logcat_output = logcat_path.data(),
+                                                         .logcat = filter.data()}),
+            testing::AllOf(testing::HasSubstr("androidboot.logcat=*:S,Zygote:E"),
+                           testing::HasSubstr("androidboot.consolepipe=qemu_pipe,pipe:logcat")));
+
+    // API 31+ uses bootconfig and never appends androidboot.consolepipe.
+    EXPECT_THAT(make_append(/*api_level=*/31, AndroidOptions{.logcat_output = logcat_path.data()}),
+                testing::AllOf(testing::HasSubstr("bootconfig"),
+                               testing::Not(testing::HasSubstr("androidboot.consolepipe="))));
+}
+
+TEST(Kernel, LegacyApiPropagatesAndroidSerialNoOnKernelCmdline) {
+    const auto make_append = [](int api_level, AndroidOptions opts) {
+        base::TestSystem sys("");
+        FakeEmulator emu(std::move(opts));
+
+        auto hw = HardwareConfig();
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        auto params = dev.getQemuParameters(emu.config());
+        for (size_t i = 0; i + 1 < params.size(); ++i) {
+            if (params[i] == "-append") {
+                return params[i + 1];
+            }
+        }
+        return std::string();
+    };
+
+    std::string valid_serial = "MUSE-US-5554";
+    EXPECT_THAT(
+            make_append(/*api_level=*/30, AndroidOptions{.android_serialno = valid_serial.data()}),
+            testing::AllOf(testing::HasSubstr("androidboot.serialno=MUSE-US-5554"),
+                           testing::Not(testing::HasSubstr("androidboot.serialno=mockXavd"))));
+
+    std::string invalid_serial = "bad serial";
+    EXPECT_THAT(make_append(/*api_level=*/30,
+                            AndroidOptions{.android_serialno = invalid_serial.data()}),
+                testing::HasSubstr("androidboot.serialno=mockXavd"));
+
+    // API 31+ passes androidboot.serialno via bootconfig in InitrdDevice, not on -append.
+    EXPECT_THAT(
+            make_append(/*api_level=*/31, AndroidOptions{.android_serialno = valid_serial.data()}),
+            testing::AllOf(testing::HasSubstr("bootconfig"),
+                           testing::Not(testing::HasSubstr("androidboot.serialno="))));
 }
 
 }  // namespace android::goldfish::test

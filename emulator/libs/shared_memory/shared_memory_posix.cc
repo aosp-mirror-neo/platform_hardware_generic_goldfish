@@ -25,25 +25,13 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 
+#include "android/base/eintr_wrapper.h"
+#include "goldfish/file/scoped_fd.h"
 #include "goldfish/memory/shared_memory.h"
-
-// Helper macro to handle EINTR
-#define HANDLE_EINTR(x)                                     \
-    ({                                                      \
-        decltype(x) __eintr_result__;                       \
-        do {                                                \
-            __eintr_result__ = (x);                         \
-        } while (__eintr_result__ == -1 && errno == EINTR); \
-        __eintr_result__;                                   \
-    })
-
-#define HANDLE_EINTR_RET(ret, x) \
-    do {                         \
-        (ret) = (x);             \
-    } while ((ret) == -1 && errno == EINTR)
 
 namespace goldfish::memory {
 
+using android::base::file::ScopedFd;
 using namespace std::string_view_literals;
 
 SharedMemory::SharedMemory(std::string_view path_or_uri, size_t size, DestructionPolicy policy)
@@ -108,40 +96,25 @@ absl::Status SharedMemory::OpenInternal(int oflag, int mode, bool do_mapping) {
     }
 
     const bool create = (oflag & O_CREAT) != 0;
-    const int fd = ::open(backing_file_.c_str(), oflag, mode);
-
-    if (fd == -1) {
+    // Closes the fd on every error return; each return reads errno first.
+    ScopedFd fd(::open(backing_file_.c_str(), oflag, mode));
+    if (!fd) {
         return absl::ErrnoToStatus(errno, "Failed to open shared memory");
     }
 
-    if (create) {
-        struct stat st;
-        const int fstat_res = HANDLE_EINTR(fstat(fd, &st));
-        if (fstat_res == -1) {
-            const int err = errno;
-            ::close(fd);
-            return absl::ErrnoToStatus(err, "Failed to stat shared memory");
-        }
-        if (std::cmp_less(st.st_size, size_)) {
-            const int ftruncate_res = HANDLE_EINTR(ftruncate(fd, size_));
-            if (ftruncate_res == -1) {
-                const int err = errno;
-                ::close(fd);
-                return absl::ErrnoToStatus(err, "Failed to resize shared memory");
-            }
-        }
-    } else {
-        // Verify size for existing segments.
-        struct stat st;
-        const int fstat_res = HANDLE_EINTR(fstat(fd, &st));
-        if (fstat_res == -1) {
-            const int err = errno;
-            ::close(fd);
-            return absl::ErrnoToStatus(err, "Failed to stat shared memory");
-        }
-        if (std::cmp_less(st.st_size, size_)) {
-            ::close(fd);
+    struct stat st;
+    const int fstat_res = HANDLE_EINTR(fstat(fd.get(), &st));
+    if (fstat_res == -1) {
+        return absl::ErrnoToStatus(errno, "Failed to stat shared memory");
+    }
+    if (std::cmp_less(st.st_size, size_)) {
+        // Grow new segments; existing segments must already be large enough.
+        if (!create) {
             return absl::OutOfRangeError("Shared memory size mismatch: too small");
+        }
+        const int ftruncate_res = HANDLE_EINTR(ftruncate(fd.get(), size_));
+        if (ftruncate_res == -1) {
+            return absl::ErrnoToStatus(errno, "Failed to resize shared memory");
         }
     }
 
@@ -151,15 +124,13 @@ absl::Status SharedMemory::OpenInternal(int oflag, int mode, bool do_mapping) {
         if ((oflag & O_ACCMODE) == O_RDWR) {
             prot |= PROT_WRITE;
         }
-        void* addr = mmap(nullptr, size_, prot, MAP_SHARED, fd, 0);
+        void* addr = mmap(nullptr, size_, prot, MAP_SHARED, fd.get(), 0);
         if (addr == MAP_FAILED) {
-            const int err = errno;
-            ::close(fd);
-            return absl::ErrnoToStatus(err, "Failed to mmap shared memory");
+            return absl::ErrnoToStatus(errno, "Failed to mmap shared memory");
         }
         address_ = addr;
     }
-    fd_ = fd;
+    fd_ = fd.release();
     create_ = create;
     return absl::OkStatus();
 }

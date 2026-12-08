@@ -38,13 +38,18 @@ class HardwareConfig {
     // that is similar to config.ini but has more finalized values, such as sdk root
     void Write(IniFile* ini) const;
 
+    // Formats a diskSize property for ini/status serialization. Properties whose
+    // default unit is MiB (such as hw.ramSize and vm.heapSize) serialize as bare
+    // MiB integers when MiB-aligned to preserve compatibility with existing readers.
+    static std::string FormatDiskSize(StorageCapacity value, StorageCapacity::Unit default_unit);
+
     template <typename Visitor>
     void Accept(Visitor& visitor) const {
 #define HWCFG_BOOL(n, s, d, a, t) visitor(#n, n);
 #define HWCFG_INT(n, s, d, a, t) visitor(#n, n);
 #define HWCFG_STRING(n, s, d, a, t) visitor(#n, n);
 #define HWCFG_DOUBLE(n, s, d, a, t) visitor(#n, n);
-#define HWCFG_DISKSIZE(n, s, d, a, t) visitor(#n, n);
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) visitor(#n, n);
 #include "avd/hw-config-defs.h"
     }
 
@@ -52,7 +57,7 @@ class HardwareConfig {
 #define HWCFG_INT(n, s, d, a, t) int32_t n;
 #define HWCFG_STRING(n, s, d, a, t) std::string n;
 #define HWCFG_DOUBLE(n, s, d, a, t) double n;
-#define HWCFG_DISKSIZE(n, s, d, a, t) StorageCapacity n;
+#define HWCFG_DISKSIZE(n, s, d, a, t, u) StorageCapacity n;
 
 #include "avd/hw-config-defs.h"
 };

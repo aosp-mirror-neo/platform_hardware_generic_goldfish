@@ -42,10 +42,10 @@ struct EmulatorPaths {
     fs::path qemu_system_riscv_binary;
     fs::path netsim_binary;
     fs::path crashpad_handler_binary;
-    fs::path fishtank_binary;
+    fs::path android_cli_binary;
 
     bool HasNetsim() const { return !netsim_binary.empty(); }
-    bool HasFishtank() const { return !fishtank_binary.empty(); }
+    bool HasAndroidCli() const { return !android_cli_binary.empty(); }
 };
 
 struct UserPaths {
@@ -53,6 +53,7 @@ struct UserPaths {
     fs::path avd_directory;
     fs::path sdk_directory;
     fs::path discovery_directory;
+    fs::path netsim_discovery_directory;
     fs::path tmp_directory;
     // True when `user_directory` resolves to the shared Android user directory
     // (`$ANDROID_PREFS_ROOT`, `$ANDROID_SDK_HOME`, or `$HOME/.android`) rather

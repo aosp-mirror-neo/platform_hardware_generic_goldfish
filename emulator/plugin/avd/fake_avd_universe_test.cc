@@ -17,8 +17,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -28,6 +31,8 @@
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/avd/multidisplay_config.h"
+#include "goldfish/devices/boot/boot_properties_device.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "input_service.pb.h"
 
 namespace goldfish::avd {
@@ -35,6 +40,8 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::android::base::operator""_B;
+using ::android::base::operator""_MiB;
 using ::android::emulation::v2::PointerAction;
 using ::android::emulation::v2::PointerEvent;
 using ::goldfish::grpc::v2::IInputDispatcher;
@@ -203,7 +210,7 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
     props.avd_api = 26;
     props.timezone = "America/Los_Angeles";
     props.hw_config.hw_lcd_density = 420;
-    props.hw_config.vm_heapSize = 256;
+    props.hw_config.vm_heapSize = 256_MiB;
 
     const auto map = BuildBootPropertiesMap(props, "back");
     EXPECT_THAT(map, testing::UnorderedElementsAre(
@@ -213,6 +220,48 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
                              testing::Pair("ro.opengles.version", "196609"),
                              testing::Pair("dalvik.vm.heapsize", "256m"),
                              testing::Pair("qemu.timezone", "America/Los_Angeles")));
+    EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
+}
+
+TEST(BuildBootPropertiesMapTest, LegacyLogcatBootPropertiesRequireOutputAndMatchApiBoundary) {
+    // Unrequested legacy boots (empty logcat_output) omit qemu.cmdline and qemu.logcat.
+    for (int api : {24, 26, 30}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.cmdline"))));
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+    }
+
+    // Legacy APIs with logcat_output emit qemu.cmdline and qemu.logcat=start.
+    for (int api : {24, 26, 30}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        props.logcat_output =
+                std::filesystem::path(std::u8string_view(u8"/tmp/测试_🚀_é/logcat.txt"));
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(
+                map,
+                testing::Contains(testing::Pair(
+                        "qemu.cmdline",
+                        "androidboot.logcat=*:V androidboot.consolepipe=qemu_pipe,pipe:logcat")));
+        EXPECT_THAT(map, testing::Contains(testing::Pair("qemu.logcat", "start")));
+        EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
+    }
+
+    // API 31+ (and unknown API 0) never emit legacy qemud logcat properties even with
+    // logcat_output.
+    for (int api : {0, 31, 37}) {
+        AvdProperties props;
+        props.serial_number = 5554;
+        props.avd_api = api;
+        props.logcat_output = "/tmp/logcat.txt";
+        const auto map = BuildBootPropertiesMap(props, "none");
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.cmdline"))));
+        EXPECT_THAT(map, testing::Not(testing::Contains(testing::Key("qemu.logcat"))));
+    }
 }
 
 TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
@@ -220,13 +269,27 @@ TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
     props.serial_number = 5556;
     props.avd_api = 37;
     props.hw_config.hw_lcd_density = 320;
-    props.hw_config.vm_heapSize = 0;
+    props.hw_config.vm_heapSize = 0_B;
 
     const auto map = BuildBootPropertiesMap(props, "none");
     EXPECT_THAT(map, testing::UnorderedElementsAre(testing::Pair("qemu.sf.fake_camera", "none"),
                                                    testing::Pair("qemu.sf.lcd_density", "320"),
                                                    testing::Pair("net.wifi_mac_prefix", "5556"),
                                                    testing::Pair("ro.opengles.version", "196610")));
+}
+
+TEST(BuildBootPropertiesMapTest, MinigbmBelowApi37UsesGles32) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.avd_api = 34;
+
+    props.minigbm = false;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("ro.opengles.version", "196609")));
+
+    props.minigbm = true;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("ro.opengles.version", "196610")));
 }
 
 }  // namespace

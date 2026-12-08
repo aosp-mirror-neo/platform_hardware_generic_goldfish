@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 #include "absl/status/status.h"
 
@@ -21,6 +22,8 @@
 namespace goldfish::fsimage {
 
 namespace fs = std::filesystem;
+
+bool IsExt4FileImage(const fs::path& path);
 
 absl::Status CreateEmptyExt4Image(const fs::path& image, android::base::StorageCapacity size,
                                   const std::string& mount_point);

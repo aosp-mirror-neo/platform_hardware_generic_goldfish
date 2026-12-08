@@ -22,16 +22,76 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 
-#include "emulator/plugin/netsim/websocket_transport/netsim_discovery.h"
 #include "emulator/plugin/netsim/websocket_transport/websocket.h"
 #include "goldfish/async/async_socket.h"
 #include "goldfish/async/async_socket_factory.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/uv_to_absl.h"
+#include "goldfish/network/dns_resolver.h"
 #include "goldfish/network/endpoint.h"
 
 namespace goldfish::netsim {
+
+absl::StatusOr<std::pair<std::string, std::string>> ParseAddress(std::string_view address) {
+    if (address.empty()) {
+        return absl::InvalidArgumentError(
+                "Malformed server address '': expected non-empty 'host' or 'host:port' "
+                "(e.g. '127.0.0.1:8554')");
+    }
+    std::string host(address), port = "80";
+    if (address.front() == '[') {
+        size_t close_bracket = address.find(']');
+        if (close_bracket == std::string_view::npos || close_bracket <= 1) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Malformed IPv6 server address '%s': expected non-empty '[ipv6]' or "
+                    "'[ipv6]:port' (e.g. '[::1]:8554')",
+                    address));
+        }
+        host = std::string(address.substr(1, close_bracket - 1));
+        if (close_bracket + 1 < address.size()) {
+            if (address[close_bracket + 1] != ':' || close_bracket + 2 >= address.size()) {
+                return absl::InvalidArgumentError(absl::StrFormat(
+                        "Malformed IPv6 server address '%s': expected ':port' after ']' "
+                        "(e.g. '[::1]:8554')",
+                        address));
+            }
+            port = std::string(address.substr(close_bracket + 2));
+        }
+    } else if (size_t colon = address.rfind(':');
+               colon != std::string_view::npos && address.find(':') == colon) {
+        host = std::string(address.substr(0, colon));
+        port = std::string(address.substr(colon + 1));
+        if (host.empty() || port.empty()) {
+            return absl::InvalidArgumentError(
+                    absl::StrFormat("Malformed server address '%s': expected non-empty 'host:port' "
+                                    "(e.g. '127.0.0.1:8554')",
+                                    address));
+        }
+    }
+    return std::make_pair(std::move(host), std::move(port));
+}
+
+absl::StatusOr<std::vector<goldfish::network::Endpoint>> ResolveServerEndpoints(
+        std::string_view address) {
+    absl::StatusOr<std::pair<std::string, std::string>> parsed = ParseAddress(address);
+    if (!parsed.ok()) return parsed.status();
+    auto [host, port] = *std::move(parsed);
+    std::string normalized = host.find(':') != std::string::npos
+                                     ? absl::StrCat("[", host, "]:", port)
+                                     : absl::StrCat(host, ":", port);
+    absl::StatusOr<std::vector<goldfish::network::Endpoint>> endpoints =
+            goldfish::network::ResolveEndpoints(normalized);
+    if (!endpoints.ok()) return endpoints.status();
+    if (endpoints->empty()) {
+        return absl::NotFoundError(absl::StrFormat(
+                "No network endpoints resolved for server address '%s' (normalized='%s'); "
+                "verify the hostname or IP address configuration",
+                address, normalized));
+    }
+    return endpoints;
+}
+
 namespace {
 
 using websocket::FrameHeader;
@@ -113,9 +173,11 @@ class Session : public std::enable_shared_from_this<Session> {
                     "thread because it blocks waiting for the asynchronous WebSocket handshake"));
         }
 
-        absl::StatusOr<std::string> address = ResolveServerAddress(options_, "http.port");
-        if (!address.ok()) return AnnotateInitError(address.status());
-        server_address_ = *std::move(address);
+        if (options_.server_address.empty()) {
+            return AnnotateInitError(absl::InvalidArgumentError(
+                    "TransportOptions::server_address must not be empty"));
+        }
+        server_address_ = options_.server_address;
 
         absl::StatusOr<std::vector<goldfish::network::Endpoint>> endpoints =
                 ResolveServerEndpoints(server_address_);
@@ -190,14 +252,14 @@ class Session : public std::enable_shared_from_this<Session> {
             return absl::Status(
                     status.code(),
                     absl::StrFormat("Failed to initialize Netsim WebSocket transport for chip "
-                                    "'%s' (instance=%d): %s",
-                                    kind_name_, options_.instance, status.message()));
+                                    "'%s': %s",
+                                    kind_name_, status.message()));
         }
         return absl::Status(
                 status.code(),
                 absl::StrFormat("Failed to initialize Netsim WebSocket transport for chip "
-                                "'%s' (instance=%d, server='%s'): %s",
-                                kind_name_, options_.instance, server_address, status.message()));
+                                "'%s' (server='%s'): %s",
+                                kind_name_, server_address, status.message()));
     }
 
     void ShutdownOnLoop() ABSL_LOCKS_EXCLUDED(mu_) {
@@ -529,11 +591,12 @@ class WebSocketPacketTransport : public PacketTransport {
                     "(chip='%s')",
                     kind_name));
         }
-        if (chip.sim_profile) {
+        if (chip.cellular_properties &&
+            (chip.cellular_properties->sim_profile || chip.cellular_properties->phone_number)) {
             return absl::UnimplementedError(absl::StrFormat(
-                    "WebSocketPacketTransport does not support ChipConfig::sim_profile "
-                    "(chip='%s'); use CreatePacketTransport (gRPC) for cellular SIM profile "
-                    "initialization or omit sim_profile",
+                    "WebSocketPacketTransport does not support ChipConfig::cellular_properties "
+                    "(chip='%s'); use CreatePacketTransport (gRPC) for cellular property "
+                    "initialization or omit cellular_properties",
                     kind_name));
         }
         {
@@ -641,12 +704,6 @@ std::unique_ptr<PacketTransport> CreateWebSocketTransport(
         goldfish::async::AsyncSocketFactory* socket_factory) {
     return std::make_unique<WebSocketPacketTransport>(loop, std::move(options), std::move(recv_cb),
                                                       socket_factory);
-}
-
-std::unique_ptr<PacketTransport> CreateWebSocketTransport(
-        goldfish::async::EventLoop* loop, PacketTransport::RecvCallback recv_cb,
-        goldfish::async::AsyncSocketFactory* socket_factory) {
-    return CreateWebSocketTransport(loop, TransportOptions{}, std::move(recv_cb), socket_factory);
 }
 
 }  // namespace goldfish::netsim

@@ -16,17 +16,24 @@ cc_library(
 )
 
 cc_library(
-    name = "battery",
-    srcs = [
-        "battery.cc",
-        "goldfish_battery.c",
-    ],
+    name = "battery_model",
+    srcs = ["battery.cc"],
     visibility = ["//visibility:public"],
     deps = [
         ":headers",
         "//emulator/libs/async:async_api",
         "//emulator/libs/eventing",
         "//emulator/plugin/avd_universe:battery",
+    ],
+)
+
+cc_library(
+    name = "battery",
+    srcs = ["goldfish_battery.c"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":battery_model",
+        ":headers",
         "@qemu//:qemu-headers-exported",
     ],
     alwayslink = True,
@@ -35,11 +42,9 @@ cc_library(
 cc_test(
     name = "battery_test",
     size = "small",
-    srcs = [
-        "battery.cc",
-        "battery_test.cc",
-    ],
+    srcs = ["battery_test.cc"],
     deps = [
+        ":battery_model",
         ":headers",
         "//emulator/libs/async:async_api",
         "//emulator/libs/async:async_testing",

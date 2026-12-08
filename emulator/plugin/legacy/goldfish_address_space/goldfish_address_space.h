@@ -144,6 +144,25 @@ class IAddressSpaceSubdevice {
     virtual AddressSpaceSubdeviceType Type() const = 0;
     virtual void Ping(AddressSpacePing& ping) = 0;
     virtual void Teardown() = 0;
+    // Returns true if this subdevice holds any active BAR 1 mapping overlapping
+    // [offset, offset + size). Used to prevent deallocating a guest block out
+    // from under a live subdevice mapping.
+    virtual bool HasMappingInRange(uint64_t /*offset*/, uint64_t /*size*/) const { return false; }
+
+    /**
+     * @brief Unmaps and retires any subdevice BAR 1 mappings overlapping a guest block being freed.
+     *
+     * Called under the QEMU BQL from `kAsCmdDeallocateBlock` after every subdevice's
+     * `HasMappingInRange()` returns `false` and before `Bar1Allocator::Free()` recycles
+     * `[offset, offset + size)`, ensuring no stale Stage-2 GPA-to-HVA mappings remain.
+     *
+     * @param offset BAR 1-relative start offset of the guest block being deallocated.
+     * @param size Byte length of the guest block being deallocated.
+     */
+    virtual void OnGuestBlockDeallocate(uint64_t offset, uint64_t size) {
+        (void)offset;
+        (void)size;
+    }
 };
 
 class SharedSlotsPool;
@@ -191,7 +210,7 @@ class GoldfishAddressSpaceDevice final : public IMmioDevice {
     };
 
     struct HandleSlot {
-        std::unique_ptr<IAddressSpaceSubdevice> subdevice;
+        std::shared_ptr<IAddressSpaceSubdevice> subdevice;
         uint64_t ping_gpa = 0;
     };
 

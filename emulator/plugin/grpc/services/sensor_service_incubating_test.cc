@@ -97,8 +97,11 @@ TEST_F(SensorServiceIncubatingTest, ReceivePhysicalStateEvents) {
 
     // Triggering target state change
     float val = 1.0f;
-    mPhysicalModel->SetPhysicalParameterValue(::goldfish::sensors::PhysicalParameter::POSITION,
-                                              &val, 1, ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(mPhysicalModel
+                        ->SetPhysicalParameterValue(
+                                ::goldfish::sensors::PhysicalParameter::POSITION, &val, 1,
+                                ::PhysicalInterpolation::kStep)
+                        .ok());
 
     PhysicalStateEvent event;
     // We expect at least two events: CHANGING and TARGET_STATE_CHANGED
@@ -159,8 +162,11 @@ TEST_F(SensorServiceIncubatingTest, ReceivePhysicalModelEvents) {
 
     // Triggering target state change
     float val[3] = {1.0f, 2.0f, 3.0f};
-    mPhysicalModel->SetPhysicalParameterValue(::goldfish::sensors::PhysicalParameter::POSITION, val,
-                                              3, ::PhysicalInterpolation::kStep);
+    ASSERT_TRUE(mPhysicalModel
+                        ->SetPhysicalParameterValue(
+                                ::goldfish::sensors::PhysicalParameter::POSITION, val, 3,
+                                ::PhysicalInterpolation::kStep)
+                        .ok());
 
     PhysicalModelValue event;
     // We expect one event for TARGET_STATE_CHANGED
@@ -302,6 +308,50 @@ TEST_F(SensorServiceIncubatingTest, RejectsInvalidPhysicalModelTargets) {
                 << "Expected INVALID_ARGUMENT for receivePhysicalModelEvents target=" << raw_target;
         EXPECT_EQ(mPhysicalModel->CallbackCount(), 0U);
     }
+}
+
+TEST_F(SensorServiceIncubatingTest, SetPhysicalModelRejectsFoldableTargetsOnNonFoldable) {
+    for (const auto target : {PhysicalModelValue::PHYSICAL_TYPE_POSTURE,
+                              PhysicalModelValue::PHYSICAL_TYPE_HINGE_ANGLE0}) {
+        PhysicalModelValue request;
+        request.set_target(target);
+        request.mutable_value()->add_data(1.0F);
+        Empty reply;
+        auto context = getContextWithTimeout();
+        const Status status = mStub->setPhysicalModel(context.get(), request, &reply);
+        EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    }
+}
+
+TEST_F(SensorServiceIncubatingTest, SetPhysicalModelGatesResizableDeviceByDisplayMode) {
+    mHw.hw_resizable_configs =
+            "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+    mHw.hw_sensor_hinge = true;
+    mHw.hw_sensor_hinge_count = 1;
+    mHw.hw_sensor_hinge_type = 1;
+    mHw.hw_sensor_hinge_resizable_config = 1;
+    mHw.hw_sensor_hinge_ranges = "0-180";
+    mHw.hw_sensor_hinge_defaults = "180";
+    mHw.hw_sensor_hinge_areas = "1104-0-0-1840";
+    mHw.hw_sensor_posture_list = "1, 2, 3";
+    mHw.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+    auto resizable_model = std::make_unique<PhysicalModel>(mHw, virtual_clock_);
+    SensorServiceIncubatingImpl service(*resizable_model);
+
+    PhysicalModelValue request;
+    request.set_target(PhysicalModelValue::PHYSICAL_TYPE_HINGE_ANGLE0);
+    request.mutable_value()->add_data(45.0F);
+    Empty reply;
+
+    grpc::ServerContext inactive_ctx;
+    const Status inactive_status = service.setPhysicalModel(&inactive_ctx, &request, &reply);
+    EXPECT_EQ(inactive_status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(inactive_status.error_message().find("inactive in the current display mode"),
+              std::string::npos);
+
+    resizable_model->SetDisplayMode(PhysicalModel::DisplayMode::kFoldable);
+    grpc::ServerContext active_ctx;
+    EXPECT_TRUE(service.setPhysicalModel(&active_ctx, &request, &reply).ok());
 }
 
 }  // namespace incubating

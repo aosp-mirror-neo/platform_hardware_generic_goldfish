@@ -11,6 +11,7 @@
 
 #include "goldfish/adb/adb_host_server.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -36,6 +37,10 @@ namespace goldfish::adb {
 
 using android::base::ScopedSocket;
 using android::base::System;
+
+// Port `getClientPort()` falls back to. Only tests replace it, through
+// `setDefaultClientPortForTesting()`.
+static std::atomic<int> g_default_client_port{AdbHostServer::kDefaultAdbClientPort};
 
 static ScopedSocket ConnectToAdbServer(int adb_client_port) {
     ScopedSocket socket(android::base::socketTcp4LoopbackClient(adb_client_port));
@@ -204,6 +209,13 @@ absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, in
 
 absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, int serial_number,
                                             int adb_client_port) {
+    return runShellCommand(shell_command, serial_number, adb_client_port,
+                           kDefaultShellDrainTimeout);
+}
+
+absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, int serial_number,
+                                            int adb_client_port,
+                                            std::chrono::milliseconds drain_timeout) {
     ScopedSocket socket = ConnectToAdbServer(adb_client_port);
     if (!socket.valid()) {
         VLOG(1) << "runShellCommand: failed to connect to ADB server on port " << adb_client_port;
@@ -228,7 +240,51 @@ absl::Status AdbHostServer::runShellCommand(const std::string& shell_command, in
         return absl::InternalError(absl::StrCat("failed to send shell command: ", shell_command));
     }
 
-    return ReadAdbStatus(socket.get(), "shell command", serial_number);
+    RETURN_IF_ERROR(ReadAdbStatus(socket.get(), "shell command", serial_number));
+
+    // Keep the legacy `shell:` socket open until the guest command finishes
+    // (EOF). Closing immediately after "OKAY" causes adbd to tear down the
+    // shell PTY and deliver SIGHUP, killing multi-command pipelines mid-flight.
+    constexpr auto kShellDrainPollInterval = std::chrono::milliseconds(10);
+    android::base::socketSetNonBlocking(socket.get());
+    char buf[512];
+    const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
+    while (true) {
+        const ssize_t ret = android::base::socketRecv(socket.get(), buf, sizeof(buf));
+        if (ret == 0) {
+            return absl::OkStatus();
+        }
+        if (ret < 0) {
+            const int err = errno;
+            if (err == EINTR) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                continue;
+            }
+            if (err != EAGAIN && err != EWOULDBLOCK) {
+                VLOG(1) << "runShellCommand: socketRecv failed while draining shell output: "
+                        << std::strerror(err);
+                return absl::ErrnoToStatus(
+                        err, absl::StrCat("failed while draining guest shell output for: ",
+                                          shell_command));
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(kShellDrainPollInterval);
+            continue;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+    }
+    VLOG(1) << "runShellCommand: timed out after " << drain_timeout.count()
+            << "ms waiting for EOF: " << shell_command;
+    return absl::DeadlineExceededError(absl::StrCat("timed out after ", drain_timeout.count(),
+                                                    "ms waiting for guest shell command to "
+                                                    "complete: ",
+                                                    shell_command));
 }
 
 absl::Status AdbHostServer::killServer() {
@@ -271,14 +327,21 @@ absl::Status AdbHostServer::killServer(int adb_client_port) {
     return absl::OkStatus();
 }
 
+int AdbHostServer::getDefaultClientPort() {
+    return g_default_client_port.load();
+}
+
+int AdbHostServer::setDefaultClientPortForTesting(int port) {
+    return g_default_client_port.exchange(port);
+}
+
 int AdbHostServer::getClientPort() {
-    int client_port = kDefaultAdbClientPort;
-    constexpr std::string_view kVarName = "ANDROID_ADB_SERVER_PORT";
-    std::string env = System::Get()->EnvGet(kVarName);
+    int client_port = getDefaultClientPort();
+    std::string env = System::Get()->EnvGet(kClientPortEnvVar);
     if (!env.empty()) {
         long port = strtol(env.c_str(), nullptr, 0);
         if (port <= 0 || port >= 65536) {
-            LOG(ERROR) << "Env. var " << kVarName << " must be a number "
+            LOG(ERROR) << "Env. var " << kClientPortEnvVar << " must be a number "
                        << "in 1..65535 range. Got " << port;
             return -1;
         }

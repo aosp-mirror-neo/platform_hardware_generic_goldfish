@@ -100,6 +100,7 @@ TEST_F(StatusServiceTest, GetStatusInitialState) {
     EXPECT_GT(reply.uptime(), 0);
     EXPECT_EQ(reply.version(), absl::StrCat(::goldfish::version::GetEmulatorVersion(), " (",
                                             ::goldfish::version::GetEmulatorFullVersion(), ")"));
+    EXPECT_EQ(reply.variant(), EmulatorStatus::QEMU);
 
     // Check guestconfig
     auto guest_config = reply.guestconfig();
@@ -134,9 +135,11 @@ TEST_F(StatusServiceTest, GetStatusInitialState) {
     EXPECT_TRUE(foundApiLevel);
 
     // Check platformconfig
-    auto platformConfig = reply.platformconfig();
-    EXPECT_EQ(platformConfig["avd.api_level"], "35");
-    EXPECT_EQ(platformConfig["hw.cpu.arch"], "arm64");
+    auto platform_config = reply.platformconfig();
+    EXPECT_EQ(platform_config["avd.api_level"], "35");
+    EXPECT_EQ(platform_config["hw.cpu.arch"], "arm64");
+    EXPECT_EQ(platform_config["hw.ramSize"], "2048");
+    EXPECT_EQ(platform_config["vm.heapSize"], "512");
 }
 
 TEST_F(StatusServiceTest, GetStatusBootedState) {

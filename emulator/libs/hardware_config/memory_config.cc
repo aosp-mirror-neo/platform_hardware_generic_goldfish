@@ -17,18 +17,22 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <span>
-#include <utility>
 
 #include "absl/log/log.h"
-#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/status/status_macros.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "host-common/hw-lcd.h"
 
 namespace android::goldfish {
+
+using base::operator""_B;
+using base::operator""_GiB;
+using base::operator""_MiB;
 
 namespace {
 hwLcd_screenSize_t HwLcdGetScreenSize(int height_px, int width_px, int density) {
@@ -55,15 +59,15 @@ hwLcd_screenSize_t AndroidHwConfigGetScreenSize(const HardwareConfig& config) {
 }
 
 /**
- * @brief Minimum VM heap requirement (in MiB) for a display density tier.
+ * @brief Minimum VM heap requirement for a display density tier.
  *
  * Each lookup table must be sorted in strictly descending `min_density` order
- * and end with a `{0, fallback_mb}` entry, as `LookupMinHeapByDensity` returns
+ * and end with a `{0, fallback}` entry, as `LookupMinHeapByDensity` returns
  * the first entry satisfying `density >= min_density`.
  */
 struct DensityHeapThreshold {
     int min_density;
-    int min_heap_mb;
+    StorageCapacity min_heap;
 };
 
 /**
@@ -107,13 +111,14 @@ constexpr bool AreApiHeapConfigsValid(std::span<const ApiHeapConfig> configs) {
     return true;
 }
 
-int LookupMinHeapByDensity(std::span<const DensityHeapThreshold> thresholds, int density) {
+StorageCapacity LookupMinHeapByDensity(std::span<const DensityHeapThreshold> thresholds,
+                                       int density) {
     for (const DensityHeapThreshold& entry : thresholds) {
         if (density >= entry.min_density) {
-            return entry.min_heap_mb;
+            return entry.min_heap;
         }
     }
-    return thresholds.back().min_heap_mb;
+    return thresholds.back().min_heap;
 }
 
 /**
@@ -121,81 +126,81 @@ int LookupMinHeapByDensity(std::span<const DensityHeapThreshold> thresholds, int
  * (sorted in strictly descending `min_density` order).
  */
 constexpr DensityHeapThreshold kApi23XlargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 768},
-    {LCD_DENSITY_560DPI, 576},
-    {LCD_DENSITY_XXHDPI, 384},
-    {LCD_DENSITY_420DPI, 336},
-    {LCD_DENSITY_400DPI, 288},
-    {LCD_DENSITY_360DPI, 240},
-    {LCD_DENSITY_XHDPI, 192},
-    {LCD_DENSITY_280DPI, 144},
-    {LCD_DENSITY_TVDPI, 96},
-    {LCD_DENSITY_MDPI, 80},
-    {0, 48},
+    {LCD_DENSITY_XXXHDPI, 768_MiB},
+    {LCD_DENSITY_560DPI, 576_MiB},
+    {LCD_DENSITY_XXHDPI, 384_MiB},
+    {LCD_DENSITY_420DPI, 336_MiB},
+    {LCD_DENSITY_400DPI, 288_MiB},
+    {LCD_DENSITY_360DPI, 240_MiB},
+    {LCD_DENSITY_XHDPI, 192_MiB},
+    {LCD_DENSITY_280DPI, 144_MiB},
+    {LCD_DENSITY_TVDPI, 96_MiB},
+    {LCD_DENSITY_MDPI, 80_MiB},
+    {0, 48_MiB},
 };
 constexpr DensityHeapThreshold kApi23LargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 512},
-    {LCD_DENSITY_560DPI, 384},
-    {LCD_DENSITY_XXHDPI, 256},
-    {LCD_DENSITY_420DPI, 228},
-    {LCD_DENSITY_400DPI, 192},
-    {LCD_DENSITY_360DPI, 160},
-    {LCD_DENSITY_XHDPI, 128},
-    {LCD_DENSITY_280DPI, 96},
-    {LCD_DENSITY_TVDPI, 80},
-    {LCD_DENSITY_MDPI, 48},
-    {0, 32},
+    {LCD_DENSITY_XXXHDPI, 512_MiB},
+    {LCD_DENSITY_560DPI, 384_MiB},
+    {LCD_DENSITY_XXHDPI, 256_MiB},
+    {LCD_DENSITY_420DPI, 228_MiB},
+    {LCD_DENSITY_400DPI, 192_MiB},
+    {LCD_DENSITY_360DPI, 160_MiB},
+    {LCD_DENSITY_XHDPI, 128_MiB},
+    {LCD_DENSITY_280DPI, 96_MiB},
+    {LCD_DENSITY_TVDPI, 80_MiB},
+    {LCD_DENSITY_MDPI, 48_MiB},
+    {0, 32_MiB},
 };
 constexpr DensityHeapThreshold kApi23DefaultHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 256}, {LCD_DENSITY_560DPI, 192},
-    {LCD_DENSITY_XXHDPI, 128},  {LCD_DENSITY_420DPI, 112},
-    {LCD_DENSITY_400DPI, 96},   {LCD_DENSITY_XHDPI, 80},
-    {LCD_DENSITY_TVDPI, 48},    {0, 32},
+    {LCD_DENSITY_XXXHDPI, 256_MiB}, {LCD_DENSITY_560DPI, 192_MiB},
+    {LCD_DENSITY_XXHDPI, 128_MiB},  {LCD_DENSITY_420DPI, 112_MiB},
+    {LCD_DENSITY_400DPI, 96_MiB},   {LCD_DENSITY_XHDPI, 80_MiB},
+    {LCD_DENSITY_TVDPI, 48_MiB},    {0, 32_MiB},
 };
 
 constexpr DensityHeapThreshold kApi22XlargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 768}, {LCD_DENSITY_560DPI, 576}, {LCD_DENSITY_XXHDPI, 384},
-    {LCD_DENSITY_400DPI, 288},  {LCD_DENSITY_XHDPI, 192},  {LCD_DENSITY_280DPI, 144},
-    {LCD_DENSITY_TVDPI, 96},    {LCD_DENSITY_MDPI, 80},    {0, 48},
+    {LCD_DENSITY_XXXHDPI, 768_MiB}, {LCD_DENSITY_560DPI, 576_MiB}, {LCD_DENSITY_XXHDPI, 384_MiB},
+    {LCD_DENSITY_400DPI, 288_MiB},  {LCD_DENSITY_XHDPI, 192_MiB},  {LCD_DENSITY_280DPI, 144_MiB},
+    {LCD_DENSITY_TVDPI, 96_MiB},    {LCD_DENSITY_MDPI, 80_MiB},    {0, 48_MiB},
 };
 constexpr DensityHeapThreshold kApi22LargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 512}, {LCD_DENSITY_560DPI, 384}, {LCD_DENSITY_XXHDPI, 256},
-    {LCD_DENSITY_400DPI, 192},  {LCD_DENSITY_XHDPI, 128},  {LCD_DENSITY_280DPI, 96},
-    {LCD_DENSITY_TVDPI, 80},    {LCD_DENSITY_MDPI, 48},    {0, 32},
+    {LCD_DENSITY_XXXHDPI, 512_MiB}, {LCD_DENSITY_560DPI, 384_MiB}, {LCD_DENSITY_XXHDPI, 256_MiB},
+    {LCD_DENSITY_400DPI, 192_MiB},  {LCD_DENSITY_XHDPI, 128_MiB},  {LCD_DENSITY_280DPI, 96_MiB},
+    {LCD_DENSITY_TVDPI, 80_MiB},    {LCD_DENSITY_MDPI, 48_MiB},    {0, 32_MiB},
 };
 constexpr DensityHeapThreshold kApi22DefaultHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 256},
-    {LCD_DENSITY_560DPI, 192},
-    {LCD_DENSITY_XXHDPI, 128},
-    {LCD_DENSITY_400DPI, 96},
-    {LCD_DENSITY_XHDPI, 80},
-    {LCD_DENSITY_TVDPI, 48},
-    {0, 32},
+    {LCD_DENSITY_XXXHDPI, 256_MiB},
+    {LCD_DENSITY_560DPI, 192_MiB},
+    {LCD_DENSITY_XXHDPI, 128_MiB},
+    {LCD_DENSITY_400DPI, 96_MiB},
+    {LCD_DENSITY_XHDPI, 80_MiB},
+    {LCD_DENSITY_TVDPI, 48_MiB},
+    {0, 32_MiB},
 };
 
 constexpr DensityHeapThreshold kApi21XlargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 768},
-    {LCD_DENSITY_560DPI, 576},
-    {LCD_DENSITY_XXHDPI, 384},
-    {LCD_DENSITY_400DPI, 288},
-    {LCD_DENSITY_XHDPI, 192},
-    {LCD_DENSITY_TVDPI, 96},
-    {0, 64},
+    {LCD_DENSITY_XXXHDPI, 768_MiB},
+    {LCD_DENSITY_560DPI, 576_MiB},
+    {LCD_DENSITY_XXHDPI, 384_MiB},
+    {LCD_DENSITY_400DPI, 288_MiB},
+    {LCD_DENSITY_XHDPI, 192_MiB},
+    {LCD_DENSITY_TVDPI, 96_MiB},
+    {0, 64_MiB},
 };
 constexpr DensityHeapThreshold kApi21LargeHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 512}, {LCD_DENSITY_560DPI, 384},
-    {LCD_DENSITY_XXHDPI, 256},  {LCD_DENSITY_400DPI, 192},
-    {LCD_DENSITY_XHDPI, 128},   {LCD_DENSITY_TVDPI, 64},
-    {LCD_DENSITY_MDPI, 32},     {0, 16},
+    {LCD_DENSITY_XXXHDPI, 512_MiB}, {LCD_DENSITY_560DPI, 384_MiB},
+    {LCD_DENSITY_XXHDPI, 256_MiB},  {LCD_DENSITY_400DPI, 192_MiB},
+    {LCD_DENSITY_XHDPI, 128_MiB},   {LCD_DENSITY_TVDPI, 64_MiB},
+    {LCD_DENSITY_MDPI, 32_MiB},     {0, 16_MiB},
 };
 constexpr DensityHeapThreshold kApi21DefaultHeap[] = {
-    {LCD_DENSITY_XXXHDPI, 256},
-    {LCD_DENSITY_560DPI, 192},
-    {LCD_DENSITY_XXHDPI, 128},
-    {LCD_DENSITY_400DPI, 96},
-    {LCD_DENSITY_XHDPI, 64},
-    {LCD_DENSITY_TVDPI, 32},
-    {0, 16},
+    {LCD_DENSITY_XXXHDPI, 256_MiB},
+    {LCD_DENSITY_560DPI, 192_MiB},
+    {LCD_DENSITY_XXHDPI, 128_MiB},
+    {LCD_DENSITY_400DPI, 96_MiB},
+    {LCD_DENSITY_XHDPI, 64_MiB},
+    {LCD_DENSITY_TVDPI, 32_MiB},
+    {0, 16_MiB},
 };
 
 constexpr ApiHeapConfig kApiHeapConfigs[] = {
@@ -205,7 +210,7 @@ constexpr ApiHeapConfig kApiHeapConfigs[] = {
 };
 static_assert(AreApiHeapConfigsValid(kApiHeapConfigs));
 
-int AndroidHwConfigGetMinVmHeapSize(const HardwareConfig& config, int api_level) {
+StorageCapacity AndroidHwConfigGetMinVmHeapSize(const HardwareConfig& config, int api_level) {
     // Taken from requirements in CDD Documents on VM/Runtime Compatibility.
     // API levels < 21 are rejected earlier by CalculateMinimumRam.
     // TODO: android wear minimums
@@ -227,22 +232,23 @@ int AndroidHwConfigGetMinVmHeapSize(const HardwareConfig& config, int api_level)
 }
 }  // namespace
 
-absl::StatusOr<int> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw, int api_level,
-                                                      DeviceType device_type) {
+absl::StatusOr<StorageCapacity> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw,
+                                                                  int api_level,
+                                                                  DeviceType device_type) {
     if (api_level < 21) {
         return absl::InvalidArgumentError(absl::StrCat(
                 "We do not support api level < 21. Current API level is: ", api_level));
     }
 
-    int min_ram = 1024;
+    StorageCapacity min_ram = 1024_MiB;
     if (api_level >= 37) {
-        min_ram = 4096;
+        min_ram = 4096_MiB;
     } else if (api_level >= 34) {
-        min_ram = 2560;
+        min_ram = 2560_MiB;
     } else if (api_level >= 29) {
-        min_ram = 2048;
+        min_ram = 2048_MiB;
     } else if (api_level >= 26) {
-        min_ram = 1536;
+        min_ram = 1536_MiB;
     }
 
     const bool is_foldable = hw.hw_sensor_hinge || hw.hw_sensor_roll;
@@ -251,18 +257,18 @@ absl::StatusOr<int> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw, 
             3LL * 1000LL * 1000LL;
 
     if (api_level >= 33 && (is_foldable || is_large_screen)) {
-        min_ram = std::max(min_ram, 4096);
+        min_ram = std::max(min_ram, 4096_MiB);
     }
 
     switch (device_type) {
     case DeviceType::kTv:
-        min_ram = std::max(min_ram, 1024);
+        min_ram = std::max(min_ram, 1024_MiB);
         break;
     case DeviceType::kXr:
-        min_ram = std::max(min_ram, 4096);
+        min_ram = std::max(min_ram, 4096_MiB);
         break;
     case DeviceType::kWear:
-        min_ram = std::min(min_ram, 2048);
+        min_ram = std::min(min_ram, 2048_MiB);
         break;
     case DeviceType::kPhone:
     case DeviceType::kAndroidAuto:
@@ -277,52 +283,57 @@ absl::StatusOr<int> MemoryConfig::CalculateMinimumRam(const HardwareConfig& hw, 
 
 absl::Status MemoryConfig::FinalizeRamAndHeapSize(HardwareConfig& hw, int api_level,
                                                   DeviceType device_type) {
-    int ram_size = hw.hw_ramSize;
-    if (ram_size <= 0) {
+    StorageCapacity memory_size = hw.hw_ramSize;
+    if (memory_size == 0_B) {
         LOG(WARNING) << "RAM size not specified in AVD, defaulting to 2GiB";
-        ram_size = 2048;
+        memory_size = 2_GiB;
     }
-    auto memory_size_mi_b = static_cast<uint64_t>(ram_size);
 
     // enforce CDD minimums
-    ASSIGN_OR_RETURN(int min_ram, CalculateMinimumRam(hw, api_level, device_type));
+    ASSIGN_OR_RETURN(StorageCapacity min_ram, CalculateMinimumRam(hw, api_level, device_type));
 
-    if (std::cmp_less(memory_size_mi_b, min_ram)) {
+    if (memory_size < min_ram) {
         LOG(INFO) << "Enforcing minimum RAM requirement; "
                   << "[reason='api_or_device_constraint', "
-                  << "original_mib=" << memory_size_mi_b << ", "
-                  << "target_mib=" << min_ram << ", "
+                  << "original_mib=" << memory_size.MiB() << ", "
+                  << "target_mib=" << min_ram.MiB() << ", "
                   << "api_level=" << api_level << "]";
-        memory_size_mi_b = min_ram;
+        memory_size = min_ram;
     }
 
-    hw.hw_ramSize = static_cast<int>(memory_size_mi_b);
-    VLOG(1) << "Physical RAM size: " << memory_size_mi_b;
+    hw.hw_ramSize = memory_size;
+    VLOG(1) << "Physical RAM size: " << memory_size;
 
-    const int min_api_level_vm_heap_size = AndroidHwConfigGetMinVmHeapSize(hw, api_level);
-    const int min_ram_vm_heap_size = hw.hw_ramSize / 4;
-    int min_vm_heap_size = std::max(min_ram_vm_heap_size, min_api_level_vm_heap_size);
-    const int max_vm_heap_size = std::min(576, 4 * min_vm_heap_size);
+    const StorageCapacity min_api_level_vm_heap_size =
+            AndroidHwConfigGetMinVmHeapSize(hw, api_level);
+    const StorageCapacity min_ram_vm_heap_size(hw.hw_ramSize.MiB() / 4U,
+                                               StorageCapacity::Unit::kMiB);
+    StorageCapacity min_vm_heap_size = std::max(min_ram_vm_heap_size, min_api_level_vm_heap_size);
+    constexpr StorageCapacity kMaxVmHeapCap = 576_MiB;
+    const StorageCapacity max_vm_heap_size =
+            min_vm_heap_size >=
+                            StorageCapacity(kMaxVmHeapCap.MiB() / 4U, StorageCapacity::Unit::kMiB)
+                    ? kMaxVmHeapCap
+                    : 4ULL * min_vm_heap_size;
 
     min_vm_heap_size = std::min(min_vm_heap_size, max_vm_heap_size);
 
     if (hw.vm_heapSize < min_vm_heap_size) {
-        LOG(INFO) << "VM heap size " << hw.vm_heapSize
-                  << "MB is below hardware specified minimum of " << min_vm_heap_size
-                  << "MB, setting it to that value";
+        LOG(INFO) << "VM heap size " << hw.vm_heapSize << " is below hardware specified minimum of "
+                  << min_vm_heap_size << ", setting it to that value";
 
         hw.vm_heapSize = min_vm_heap_size;
 
-        const int min_ram_size = min_vm_heap_size * 2;
+        const StorageCapacity min_ram_size = min_vm_heap_size * 2ULL;
         if (hw.hw_ramSize < min_ram_size) {
             hw.hw_ramSize = min_ram_size;
-            LOG(INFO) << "Increasing RAM to " << min_ram_size << "MB to accommodate min VM heap";
+            LOG(INFO) << "Increasing RAM to " << min_ram_size << " to accommodate min VM heap";
         }
     }
 
     if (hw.vm_heapSize > max_vm_heap_size) {
-        LOG(INFO) << "VM heap size " << hw.vm_heapSize << "MB is above maximum supported "
-                  << max_vm_heap_size << "MB, setting it to that value";
+        LOG(INFO) << "VM heap size " << hw.vm_heapSize << " is above maximum supported "
+                  << max_vm_heap_size << ", setting it to that value";
         hw.vm_heapSize = max_vm_heap_size;
     }
 

@@ -14,9 +14,13 @@
 
 #include "gpu_device.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -25,6 +29,7 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 
 #include "android/base/system.h"
 #include "android/goldfish/avd.h"
@@ -40,13 +45,149 @@ namespace {
 
 using android::base::System;
 
+bool IsVulkanEnabledWithOverrides(bool default_vulkan_enabled, const char* renderer_features) {
+    if (!default_vulkan_enabled || renderer_features == nullptr) {
+        return default_vulkan_enabled;
+    }
+    bool enabled = true;
+    for (std::string_view token :
+         absl::StrSplit(renderer_features, absl::ByAnyChar(",;"), absl::SkipEmpty())) {
+        if (token == "Vulkan:disabled") {
+            enabled = false;
+        } else if (token == "Vulkan:enabled") {
+            enabled = true;
+        }
+    }
+    return enabled;
+}
+
+constexpr std::string_view kAngleFeatureOverridesDisabledEnv = "ANGLE_FEATURE_OVERRIDES_DISABLED";
+constexpr std::string_view kLavapipeIcd = "lavapipe";
+// TODO(b/593430067): Temporarily disable ANGLE's VkEvent barriers on Lavapipe
+// until the handle_wait_events2() hang is fixed upstream and rolled into the
+// emulator.
+constexpr std::array<std::string_view, 2> kLavapipeDisabledAngleFeatures = {
+    "useVkEventForImageBarrier",
+    "useVkEventForBufferBarrier",
+};
+
+// ANGLE enables VkEvent-based barriers for software renderers (including
+// Lavapipe) while desktop GPUs default to pipeline barriers. On Lavapipe,
+// handle_wait_events2() busy-spins forever in while (event->event_storage != true)
+// if a wait is submitted before its corresponding set event, wedging the queue
+// thread. Temporarily disable both VkEvent barrier features for Lavapipe while
+// preserving any caller-supplied overrides.
+void ConfigureAngleFeatureOverrides(std::string_view vulkan_icd,
+                                    absl::flat_hash_map<std::string, std::string>& env) {
+    std::vector<std::string> disabled_features;
+    const std::string existing = System::Get()->EnvGet(kAngleFeatureOverridesDisabledEnv);
+    for (std::string_view feature : absl::StrSplit(existing, ':', absl::SkipEmpty())) {
+        disabled_features.emplace_back(feature);
+    }
+    if (vulkan_icd != kLavapipeIcd) {
+        if (!disabled_features.empty()) {
+            env[std::string(kAngleFeatureOverridesDisabledEnv)] =
+                    absl::StrJoin(disabled_features, ":");
+        }
+        return;
+    }
+    for (std::string_view feature : kLavapipeDisabledAngleFeatures) {
+        if (std::ranges::find(disabled_features, feature) == disabled_features.end()) {
+            disabled_features.emplace_back(feature);
+        }
+    }
+    env[std::string(kAngleFeatureOverridesDisabledEnv)] = absl::StrJoin(disabled_features, ":");
+}
+
+#ifdef __linux__
+constexpr std::string_view kLdLibraryPathEnv = "LD_LIBRARY_PATH";
+constexpr std::string_view kGlesAngleSubdir = "gles_angle";
+constexpr std::string_view kVulkanSubdir = "vulkan";
+
+// Configures QEMU's LD_LIBRARY_PATH on Linux to load the bundled ANGLE GLES
+// libraries from lib64/gles_angle/ (and lib64/vulkan/ so ANGLE's
+// dlopen("libvulkan.so") resolves the bundled Vulkan loader), without altering
+// the launcher or Android Device Hub environment.
+absl::Status ConfigureGLESLibraryPath(const EmulatorConfig& emulator,
+                                      absl::flat_hash_map<std::string, std::string>& env) {
+    const fs::path& lib64_dir = emulator.emulator_paths().lib64_directory;
+    if (lib64_dir.empty()) {
+        return absl::FailedPreconditionError(
+                "cannot locate lib64/gles_angle because emulator lib64 directory is not "
+                "configured; verify the emulator installation layout");
+    }
+
+    const fs::path gles_angle_dir = lib64_dir / kGlesAngleSubdir;
+    std::error_code ec;
+    const fs::file_status angle_status = fs::status(gles_angle_dir, ec);
+    if (angle_status.type() == fs::file_type::not_found) {
+        return absl::NotFoundError(absl::StrCat(
+                "ANGLE GLES directory '", gles_angle_dir.string(), "' ",
+                ec ? absl::StrCat("was not found (", ec.message(), ")") : "was not found",
+                "; ensure lib64/gles_angle is packaged in the emulator installation"));
+    }
+    if (ec) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "ANGLE GLES directory '", gles_angle_dir.string(), "' could not be accessed (",
+                ec.message(), "); verify directory permissions and emulator installation layout"));
+    }
+    if (!fs::is_directory(angle_status)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "ANGLE GLES path '", gles_angle_dir.string(),
+                "' is not a directory; ensure lib64/gles_angle is packaged as a directory"));
+    }
+
+    std::vector<std::string> ld_entries = {gles_angle_dir.string()};
+    const fs::path vulkan_dir = lib64_dir / kVulkanSubdir;
+    if (android::base::file::is_dir(vulkan_dir)) {
+        ld_entries.push_back(vulkan_dir.string());
+    }
+    if (std::string current_ld_path = System::Get()->EnvGet(kLdLibraryPathEnv);
+        !current_ld_path.empty()) {
+        ld_entries.push_back(std::move(current_ld_path));
+    }
+    env[std::string(kLdLibraryPathEnv)] = absl::StrJoin(ld_entries, ":");
+    LOG(INFO) << "Using ANGLE GLES libraries from " << gles_angle_dir.string();
+    return absl::OkStatus();
+}
+#endif
+
 }  // namespace
 
+GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
+                                     const FeatureFlags& feature_flags) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const bool use_virtio_gpu = UseVirtioGpu(api_level, feature_flags.IsEnabled(S::MINIGBM));
+    const bool default_vulkan_enabled = use_virtio_gpu || api_level >= 31;
+    const bool vulkan_enabled =
+            IsVulkanEnabledWithOverrides(default_vulkan_enabled, opts.renderer_features);
+    const bool guest_angle_enabled = vulkan_enabled && feature_flags.IsEnabled(S::GUEST_ANGLE);
+    return {
+        .vulkan_enabled = vulkan_enabled,
+        .guest_angle_enabled = guest_angle_enabled,
+    };
+}
+
 absl::Status GpuDevice::initialize(const EmulatorConfig& emulator) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto& ff = emulator.feature_flags();
+    if (ff.IsEnabled(S::MINIGBM) && !ff.IsEnabled(S::GUEST_ANGLE)) {
+        return absl::InvalidArgumentError(
+                ff.IsOverridden(S::GUEST_ANGLE)
+                        ? "GuestAngle feature is required when Minigbm is enabled and cannot be "
+                          "disabled; remove the GuestAngle override (e.g. -feature -GuestAngle or "
+                          "advancedFeatures.ini) or disable Minigbm on API < 37."
+                        : "GuestAngle feature is required when Minigbm is enabled, but is not "
+                          "enabled by the system image, host advancedFeatures.ini, or feature "
+                          "patterns; enable GuestAngle (e.g. -feature GuestAngle) or omit "
+                          "Minigbm.");
+    }
+
     LOG(INFO) << "Using virtio-gpu device: virtio-gpu-gfxstream";
 
     const ::goldfish::gpu::GpuSelection& selection = emulator.gpu_selection();
-    LOG(INFO) << "Selected GPU mode: " << selection.chosen_gpu_mode;
+    LOG(INFO) << "Requested GPU mode: " << selection.requested_gpu_mode
+              << " (renderer: " << selection.emu_renderer << ")";
     LOG(INFO) << "Using Vulkan ICD: "
               << (selection.vulkan_icd.empty() ? "System Default" : selection.vulkan_icd);
     mEmuRenderer = selection.emu_renderer;
@@ -71,7 +212,14 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
         env["ANDROID_EMU_VK_SELECT_GPU"] = std::move(select_gpu);
     }
 
+    ConfigureAngleFeatureOverrides(mVulkanIcd, env);
+
 #ifdef __linux__
+    if (const absl::Status status = ConfigureGLESLibraryPath(emulator, env); !status.ok()) {
+        LOG(ERROR) << "Failed to configure ANGLE GLES library path: " << status.message()
+                   << "; leaving LD_LIBRARY_PATH unchanged.";
+    }
+
     // The bundled Mesa libGLESv2.so/libEGL.so (used when the renderer needs
     // GLES, e.g. API < 37 guests) pull in lib64/libgallium_dri.so, which has a
     // ~4.4 KiB initial-exec TLS segment. glibc only reserves 512 bytes of
@@ -177,11 +325,12 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     const int api_level = emulator.avd().ApiLevel();
     const bool legacy_goldfish_gpu = !UseVirtioGpu(api_level, ff.IsEnabled(S::MINIGBM));
     const bool vulkan_enabled = !legacy_goldfish_gpu || api_level >= 31;
+    const GpuVulkanState gpu_vulkan = ResolveGpuVulkanState(api_level, opts, ff);
 
     std::vector<std::string> renderer_features;
 
     bool needs_gles = true;
-    if (!legacy_goldfish_gpu && !opts.no_guest_angle && ff.IsEnabled(S::GUEST_ANGLE)) {
+    if (gpu_vulkan.guest_angle_enabled) {
         renderer_features.push_back("GuestVulkanOnly:enabled");
 
         // VulkanNativeSwapchain composition should only be enabled with GuestVulkanOnly
@@ -191,21 +340,21 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
         }
     }
 
-    // Use skiavkthreaded by default on virtio-gpu, skiaglthreaded on legacy goldfish_pipe.
-    std::string systemui_renderer =
-            opts.systemui_renderer ? opts.systemui_renderer
-                                   : (legacy_goldfish_gpu ? "skiaglthreaded" : "skiavkthreaded");
-
-    // Enable virtual queue for non-skiagl renderers, or when explicitly requested for skiagl.
-    if (!legacy_goldfish_gpu && ff.IsEnabled(S::VULKAN_VIRTUAL_QUEUE) &&
-        (!systemui_renderer.starts_with("skiagl") || ff.IsOverridden(S::VULKAN_VIRTUAL_QUEUE))) {
+    // Virtual graphics queue emulation is mainly needed for skiavk on various
+    // system images; enable it whenever the feature flag is enabled to avoid
+    // divergence in testing.
+    if (ff.IsEnabled(S::VULKAN_VIRTUAL_QUEUE)) {
         renderer_features.push_back("VulkanVirtualQueue:enabled");
     }
 
+    if (ff.IsEnabled(S::MINIGBM)) {
+        renderer_features.push_back("Minigbm:enabled");
+    }
+
     // Snapshots can also be taken at runtime (gRPC, console), not only at exit.
-    // VulkanSnapshots is only enabled on virtio-gpu-gfxstream; legacy
-    // goldfish_pipe keeps VulkanSnapshots disabled.
-    if (!legacy_goldfish_gpu && mSnapshotDevice.snapshots_enabled() &&
+    // Enable VulkanSnapshots whenever host Vulkan and snapshots are enabled
+    // (unless explicitly overridden off or disabled with -no-snapshot).
+    if (gpu_vulkan.vulkan_enabled && mSnapshotDevice.snapshots_enabled() &&
         ff.IsEnabled(S::VULKAN_SNAPSHOTS)) {
         renderer_features.push_back("VulkanSnapshots:enabled");
     }
@@ -310,11 +459,10 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     // that SnapshotStore writes to <snapshot_directory>/<snapshot name>/.
     std::optional<fs::path> snapshot_directory;
     if (mSnapshotDevice.snapshots_enabled()) {
-        snapshot_directory =
-                ::goldfish::snapshot::FileSnapshotStore(emulator.avd().GetContentPath(),
-                                                        kSnapshotVersion)
-                        .Root() /
-                "";
+        snapshot_directory = ::goldfish::snapshot::FileSnapshotStore(
+                                     emulator.avd().GetContentPath(), kSnapshotVersion)
+                                     .Root() /
+                             "";
     }
 
     const bool has_external_foldable_display =

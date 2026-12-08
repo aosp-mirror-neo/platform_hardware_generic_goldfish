@@ -44,6 +44,7 @@ using android::emulation::control::kDefaultTimeLimit;
 using android::emulation::control::kDefaultVideoBitrate;
 using android::emulation::control::kFPS;
 using android::emulation::control::kMaxFPS;
+using android::emulation::control::kMaxRecordingDimension;
 using android::emulation::control::kMaxTimeLimit;
 using android::emulation::control::kMaxVideoBitrate;
 using android::emulation::control::kMinVideoBitrate;

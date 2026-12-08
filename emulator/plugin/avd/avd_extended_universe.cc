@@ -15,17 +15,21 @@
 #include "avd_extended_universe.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <string_view>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/base/system.h"
+#include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/keyboard/key_code_resolver.h"
 #include "android/goldfish/constants.h"
@@ -40,10 +44,17 @@
 #include "goldfish/avd/global_event_loop.h"
 #include "goldfish/avd/gralloc_impl.h"
 #include "goldfish/avd/multidisplay_config.h"
+#include "goldfish/devices/media/media_device.h"
+#include "goldfish/devices/media/virtio_gpu_image_transfer.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
+#include "goldfish/devices/xr/xr_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/logcat_pipe_plug.h"
+#include "goldfish/media/media_codec_core.h"
+#include "goldfish/media/media_codec_options.h"
+#include "goldfish/sensors/foldable.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
@@ -55,9 +66,10 @@
 #include "qemu/osdep.h"
 extern "C" {
 #include "hw/core/qdev.h"
+#include "qemu/main-loop.h"
+#include "qemu/notify.h"
 #include "system/reset.h"
 #include "system/runstate.h"
-#include "qemu/main-loop.h"
 #include "ui/console.h"
 }
 #undef listen
@@ -71,6 +83,16 @@ using devices::boot::EventLoop;
 using namespace goldfish::archive;
 
 namespace {
+
+void SetExitCrashAnnotations() {
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, "EXIT_GENERAL");
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted, "true");
+}
+
+void OnQemuShutdown(Notifier* /*notifier*/, void* /*data*/) {
+    SetExitCrashAnnotations();
+}
 
 void BqlSafeUnregisterEmulatorReset(QEMUResetHandler* func, void* opaque) {
     if (bql_locked()) {
@@ -106,9 +128,59 @@ absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> AvdExtendedUniverse::Create
     return universe;
 }
 
+std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
+        std::unique_ptr<AvdProperties> props, std::unique_ptr<display::IMultiDisplay> multi_display,
+        std::unique_ptr<async::EventLoop> qemu_loop) {
+    return CreateForTesting(std::move(props), std::move(multi_display), std::move(qemu_loop),
+                            /*adb_shell=*/nullptr);
+}
+
+std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
+        std::unique_ptr<AvdProperties> props, std::unique_ptr<display::IMultiDisplay> multi_display,
+        std::unique_ptr<async::EventLoop> qemu_loop,
+        std::unique_ptr<adb::AdbShellRunner> adb_shell) {
+    const bool has_injected_adb = adb_shell != nullptr;
+    auto universe =
+            has_injected_adb
+                    ? std::make_unique<AvdExtendedUniverse>(Private(), std::move(props),
+                                                            std::move(adb_shell))
+                    : std::make_unique<AvdExtendedUniverse>(Private(), std::move(props));
+    universe->metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            universe->Props().metrics_session_id);
+    universe->qemu_event_loop = std::move(qemu_loop);
+    universe->multi_display = std::move(multi_display);
+    if (universe->qemu_event_loop && universe->multi_display) {
+        universe->touch_devices_ = std::make_unique<::goldfish::grpc::v2::MultiDisplayTouchDevices>(
+                *universe->multi_display, universe->Props().hw_config.hw_sensor_hinge);
+        universe->input_dispatcher_ = std::make_shared<::goldfish::grpc::v2::InputDispatcher>(
+                *universe->qemu_event_loop, *universe->touch_devices_, /*keyboard=*/nullptr,
+                android::emulation::control::keyboard::ResolveEvdevKeyCode);
+    }
+    if (has_injected_adb) {
+        universe->RegisterBootCompletedSubscription();
+    }
+    universe->RegisterShutdownNotifier();
+    universe->UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
+    return universe;
+}
+
+// static
+int32_t AvdExtendedUniverse::ResolveAdbSerialNumber(const AvdProperties& props) {
+    // The host ADB server registers `host:emulator:<adb_port>` under
+    // `emulator-<adb_port - 1>`, even when `-ports <console>,<adb>` sets a
+    // console port (`serial_number`) that is not `adb_port - 1`.
+    return props.adb_port > 1 ? props.adb_port - 1 : props.serial_number;
+}
+
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props)
+        : AvdExtendedUniverse(Private(), std::move(props), nullptr) {}
+
+AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props,
+                                         std::unique_ptr<adb::AdbShellRunner> adb_shell)
         : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock())
-        , adb_shell_(std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
+        , adb_shell_(adb_shell ? std::move(adb_shell)
+                               : std::make_unique<adb::AdbShellRunner>(
+                                         ResolveAdbSerialNumber(*props_))) {}
 
 template <>
 void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState /*state*/) {
@@ -130,8 +202,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
             std::make_unique<::goldfish::metrics::MetricsReporter>(avd_props.metrics_session_id);
     ::goldfish::metrics::ConfigureMetricsWriter(*avd_universe.metrics_reporter,
                                                 avd_props.metrics_writer_config, *client_loop);
+    UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
     // PING every 5 minutes.
-    using namespace std::chrono_literals;
     avd_universe.metrics_ping_timer = client_loop->ScheduleRepeating(
             [metrics_reporter = avd_universe.metrics_reporter.get()] {
                 metrics_reporter->Report([](android_studio::AndroidStudioEvent& event) {});
@@ -153,6 +225,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
             /*hang_detector=*/&android::crashreport::CrashReporter::GetCrashingHangDetector());
     auto is_active = [vm = avd_universe.vm_operations.get()]() { return vm->IsRunning(); };
 
+    avd_universe.registered_with_hang_detector_ = true;
     android::crashreport::CrashReporter::GetCrashingHangDetector().AddWatchedLooper(
             "QemuEventLoop", *qemu_loop, absl::Seconds(15), is_active);
 
@@ -184,17 +257,9 @@ absl::Status AvdExtendedUniverse::Initialize() {
 
     namespace DEVS = ::goldfish::devices;
 
-    avd_universe.GetGuestStatus().SetGrpcNotificationChannel(
+    avd_universe.RegisterBootCompletedSubscription();
+    avd_universe.GetXrChannel().SetGrpcNotificationChannel(
             &avd_universe.GetGrpcNotificationChannel());
-    avd_universe.boot_completed_subscription_ = MakeScopedCallback(
-            static_cast<android::base::eventing::CallbackEventSource<
-                    avd_universe::grpc::GrpcNotification>&>(
-                    avd_universe.GetGrpcNotificationChannel()),
-            [&avd_universe](const avd_universe::grpc::GrpcNotification& notification) {
-                if (notification.has_booted()) {
-                    avd_universe.StartGuestMultiDisplayService();
-                }
-            });
 
     DEVS::sensor::ISensorDevice::RegisterDevice(
             &avd_universe.GetSensorsPhysicalModel(), registry, avd_props.avd_type,
@@ -204,6 +269,10 @@ absl::Status AvdExtendedUniverse::Initialize() {
                                                       client_loop, qemu_loop.get());
     DEVS::vehicle::IVehicleDevice::RegisterDevice(&avd_universe.GetVehicleChannel(), registry,
                                                   client_loop, qemu_loop.get());
+    DEVS::xr::IXrDevice::RegisterDevice(&avd_universe.GetXrChannel(), registry, client_loop,
+                                        qemu_loop.get());
+    DEVS::xr::IXrLightsDevice::RegisterDevice(&avd_universe.GetXrChannel(), registry, client_loop,
+                                              qemu_loop.get());
     DEVS::guest_status::IGuestStatusDevice::RegisterDevice(
             &avd_universe.GetGuestStatus(), registry,
             {qemu_register_reset, BqlSafeUnregisterEmulatorReset},
@@ -214,6 +283,18 @@ absl::Status AvdExtendedUniverse::Initialize() {
     DEVS::fingerprint::IFingerprintDevice::RegisterDevice(&avd_universe.GetFingerprintSensor(),
                                                           registry, client_loop, qemu_loop.get());
     DEVS::gps::IGpsDevice::RegisterDevice(&avd_universe.GetLocation(), registry, qemu_loop.get());
+    // Host video decoders: the API >= 37 guests reach them over the "media"
+    // pipe (older guests never open it), the API <= 36 ones through the
+    // goldfish_address_space media subdevice, which is created on a guest
+    // ping inside the device model and takes the process-wide defaults.
+    const ::goldfish::media::MediaCodecOptions media_options{
+        .allow_hw_decode = avd_props.hw_video_decode,
+        .hw_device = avd_props.vaapi_device,
+    };
+    ::goldfish::media::MediaCodecCore::SetDefaultOptions(media_options);
+    DEVS::media::IMediaDevice::RegisterDevice(registry, client_loop, qemu_loop.get(),
+                                              DEVS::media::MakeVirtioGpuImageTransfer(),
+                                              media_options);
 
     auto multi_display_device =
             std::make_shared<DEVS::multidisplay::MultiDisplayDevice>(client_loop, qemu_loop.get());
@@ -224,7 +305,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
     std::string emulatedCameraProp;
     DEVS::camera::RegisterDevice(&avd_universe.GetSensorsPhysicalModel(), registry,
                                  &emulatedCameraProp, avd_props.hw_config,
-                                 avd_props.avd_content_path, []() { return GetGrallocImpl(); });
+                                 avd_props.avd_content_path, avd_props.avd_api,
+                                 []() { return GetGrallocImpl(); });
 
     auto props = devices::boot::IBootPropertiesDevice::MakeProperties(
             BuildBootPropertiesMap(avd_props, emulatedCameraProp));
@@ -244,6 +326,13 @@ absl::Status AvdExtendedUniverse::Initialize() {
                 avd_props.monitor_adb);
         legacy::RegisterAdbQemudService(registry, client_loop, qemu_loop.get(),
                                         avd_universe.adb_qemud_service_);
+    }
+
+    if (android::goldfish::UseLegacyLogcatPipe(avd_props.avd_api)) {
+        avd_universe.logcat_pipe_sink_ =
+                std::make_shared<legacy::LogcatPipeSink>(avd_props.logcat_output);
+        legacy::RegisterLogcatPipeService(registry, avd_universe.logcat_pipe_sink_, client_loop,
+                                          qemu_loop.get());
     }
 
     avd_universe.multi_display = display::IMultiDisplay::Create(
@@ -270,6 +359,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
                 }
             });
     avd_universe.vm_state_entry_ = qemu_add_vm_change_state_handler(OnVmStateChanged, this);
+    avd_universe.RegisterShutdownNotifier();
 
     // Initialize the battery to a default state and register it.
     avd_universe.battery_subscription = DEVS::battery::RegisterBattery(
@@ -278,7 +368,37 @@ absl::Status AvdExtendedUniverse::Initialize() {
     return absl::OkStatus();
 }
 
+void AvdExtendedUniverse::RegisterBootCompletedSubscription() {
+    GetGuestStatus().SetGrpcNotificationChannel(&GetGrpcNotificationChannel());
+    boot_completed_subscription_ = MakeScopedCallback(
+            static_cast<android::base::eventing::CallbackEventSource<
+                    avd_universe::grpc::GrpcNotification>&>(GetGrpcNotificationChannel()),
+            [this](const avd_universe::grpc::GrpcNotification& notification) {
+                if (notification.has_booted()) {
+                    StartGuestMultiDisplayService();
+                    EnableDeviceSkinOverlay();
+                    PublishFoldableDisplayFeatures();
+                }
+            });
+}
+
+void AvdExtendedUniverse::RegisterShutdownNotifier() {
+    auto shutdown_notifier = std::make_unique<Notifier>();
+    shutdown_notifier->notify = OnQemuShutdown;
+    qemu_register_shutdown_notifier(shutdown_notifier.get());
+    shutdown_notifier_.reset(shutdown_notifier.release());
+}
+
+void AvdExtendedUniverse::ShutdownNotifierDeleter::operator()(Notifier* notifier) const {
+    if (notifier != nullptr) {
+        notifier_remove(notifier);
+        delete notifier;
+    }
+}
+
 AvdExtendedUniverse::~AvdExtendedUniverse() {
+    SetExitCrashAnnotations();
+
     metrics_ping_timer.reset();
     perf_stat_reporter_task.reset();
 
@@ -289,7 +409,7 @@ AvdExtendedUniverse::~AvdExtendedUniverse() {
 
     goldfish::vsock::clear();
 
-    {
+    if (registered_with_hang_detector_) {
         auto& hd = android::crashreport::CrashReporter::GetCrashingHangDetector();
 
         for (auto& loop : qemu_cpu_loops) {
@@ -304,11 +424,17 @@ AvdExtendedUniverse::~AvdExtendedUniverse() {
     if (vm_state_entry_ != nullptr) {
         qemu_del_vm_change_state_handler(vm_state_entry_);
     }
+    shutdown_notifier_.reset();
     input_display_subscription_.reset();
 
     if (qemu_event_loop) {
         WaitUntilEventLoopsIdle();
         ShutdownQemuLoop();
+    }
+
+    if (logcat_pipe_sink_) {
+        logcat_pipe_sink_->Flush();
+        logcat_pipe_sink_.reset();
     }
 
     // Input clients that outlive the universe may still hold the dispatcher.
@@ -365,6 +491,7 @@ void AvdExtendedUniverse::ShutdownQemuLoop() {
 }
 
 void AvdExtendedUniverse::OnPreGrpcShutdown() {
+    SetExitCrashAnnotations();
     DCHECK(bql_locked()) << "OnPreGrpcShutdown() needs the BQL to run the tasks still queued on "
                             "the QEMU loop; call it from a QEMU main loop exit notifier";
     // Runs the queued tasks and fails later posts, so RPCs waiting on the loop return instead of
@@ -417,6 +544,17 @@ void AvdExtendedUniverse::CreateConfiguredSecondaryDisplays() {
     }
 }
 
+void AvdExtendedUniverse::OnUniverseBuildComplete() {
+    GetConnectorRegistry().Listen(5000);
+    test_tools_connector_registry.Listen(5002);
+    // `avdend` is realized after the display devices, so console 0 exists.
+    InstallKeyboard();
+    CreateConfiguredSecondaryDisplays();
+
+    android::crashreport::CrashReporter::Get().SetAnnotation(
+            android::crashreport::kAnnotationSessionPhase, "RUNNING_GENERAL");
+}
+
 void AvdExtendedUniverse::OnPreSave() {
     quickboot_metrics_.op_start_time = absl::Now();
 }
@@ -433,6 +571,7 @@ absl::Status AvdExtendedUniverse::OnSave(archive::IWriter& writer) const {
         return absl::OkStatus();
     };
     absl::Status s = do_save();
+    UpdateSnapshotsCrashAnnotation("save", s.ok(), std::nullopt);
     if (!IsGenericSnapshotInProgress()) {
         metrics::ReportQuickbootSave(*metrics_reporter, props_->snapshot_name,
                                      /*success=*/s.ok(), quickboot_metrics_);
@@ -505,6 +644,9 @@ absl::Status AvdExtendedUniverse::OnLoad(archive::IReader& reader) {
         return absl::OkStatus();
     };
     absl::Status s = do_load();
+    if (!s.ok()) {
+        UpdateSnapshotsCrashAnnotation("load", /*last_op_ok=*/false, config_mismatch);
+    }
     if (!s.ok() && !IsGenericSnapshotInProgress()) {
         if (config_mismatch) {
             metrics::ReportQuickbootLoad(
@@ -627,7 +769,8 @@ void AvdExtendedUniverse::SyncGuestTimeToHost() {
             std::vector<adb::AdbShellRunner::CommandFn>{[]() {
                 return absl::StrCat("cmd alarm set-time ", absl::ToUnixMillis(absl::Now()));
             }},
-            adb::AdbShellRunner::kBootRetry, "", [serial = props_->serial_number](const absl::Status& s) {
+            adb::AdbShellRunner::kBootRetry, "",
+            [serial = ResolveAdbSerialNumber(*props_)](const absl::Status& s) {
                 if (s.ok()) {
                     LOG(INFO) << "Updated guest system time via ADB after snapshot restore.";
                 } else if (absl::IsUnauthenticated(s)) {
@@ -661,9 +804,89 @@ void AvdExtendedUniverse::StartGuestMultiDisplayService() {
     });
 }
 
+void AvdExtendedUniverse::EnableDeviceSkinOverlay() {
+    const std::string& overlay = Props().device_skin_overlay;
+    if (overlay.empty()) {
+        return;
+    }
+    const bool valid = std::all_of(overlay.begin(), overlay.end(), [](unsigned char c) {
+        return absl::ascii_isalnum(c) || c == '_';
+    });
+    if (!valid) {
+        LOG(WARNING) << "Ignoring invalid device_skin_overlay '" << overlay
+                     << "': expected only ASCII letters, digits, and underscores.";
+        return;
+    }
+    // Mirrors classic QEMU's miscPipeSetAndroidOverlay(): discover installed
+    // `com.*.<overlay>` RRO packages in the guest and enable each exclusively
+    // for both the current user and user 0.
+    const std::string cmd = absl::StrCat(
+            "cmd overlay list | while read -r line; do "
+            "pkg=${line##* }; "
+            "case \"$pkg\" in com.*.",
+            overlay,
+            ") cmd overlay enable-exclusive --user current --category \"$pkg\"; "
+            "cmd overlay enable-exclusive --user 0 --category \"$pkg\";; "
+            "esac; done");
+    adb_shell_->Run({cmd}, adb::AdbShellRunner::kBootRetry, "device_skin_overlay",
+                    [overlay](const absl::Status& s) {
+                        if (s.ok()) {
+                            LOG(INFO) << "Requested device skin overlay '" << overlay
+                                      << "' via ADB.";
+                        } else if (!absl::IsCancelled(s)) {
+                            LOG(WARNING) << "Failed to enable device skin overlay '" << overlay
+                                         << "' via ADB; device cutouts and display features from "
+                                            "RRO overlays may be unavailable in the guest: "
+                                         << s;
+                        }
+                    });
+}
+
+void AvdExtendedUniverse::PublishFoldableDisplayFeatures() {
+    const absl::StatusOr<std::optional<std::string>> features =
+            sensors::FormatFoldableDisplayFeatures(Props().hw_config);
+    if (!features.ok()) {
+        LOG(WARNING) << "Failed to format foldable display_features from AVD config: "
+                     << features.status();
+        return;
+    }
+    if (!features->has_value()) {
+        return;
+    }
+    const std::string& value = **features;
+    const std::string cmd = absl::StrCat("settings put global display_features '", value, "'");
+    adb_shell_->Run({cmd}, adb::AdbShellRunner::kBootRetry, "display_features",
+                    [value](const absl::Status& s) {
+                        if (s.ok()) {
+                            LOG(INFO) << "Published foldable display_features='" << value
+                                      << "' via ADB.";
+                        } else if (!absl::IsCancelled(s)) {
+                            LOG(WARNING) << "Failed to publish foldable display_features='" << value
+                                         << "' via ADB; FoldingFeature will be unavailable in the "
+                                            "guest: "
+                                         << s;
+                        }
+                    });
+}
+
+void AvdExtendedUniverse::UpdateSnapshotsCrashAnnotation(
+        std::string_view last_op, std::optional<bool> last_op_ok,
+        std::optional<bool> config_mismatch) const {
+    android::crashreport::CrashReporter::Get().SetAnnotation(
+            android::crashreport::kAnnotationSnapshots,
+            android::crashreport::FormatSnapshotsForCrashAnnotation({
+                .enabled = props_->snapshots_enabled,
+                .snapshot_version = props_->snapshot_version,
+                .last_op = last_op,
+                .last_op_ok = last_op_ok,
+                .config_mismatch = config_mismatch,
+            }));
+}
+
 absl::Status AvdExtendedUniverse::OnPostLoad() {
     snapshot_loaded_ = true;
     guest_status_.OnPostLoad();
+    UpdateSnapshotsCrashAnnotation("load", /*last_op_ok=*/true, std::nullopt);
 
     if (props_->snapshot_update_time) {
         SyncGuestTimeToHost();

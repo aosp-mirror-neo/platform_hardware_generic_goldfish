@@ -16,28 +16,45 @@
 #include <chrono>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #include "absl/log/log.h"
 
 #include "android/crashreport/crash_system.h"
 #include "android/crashreport/crash_uploader.h"
-#include "client/settings.h"
+#include "android/goldfish/config_dirs.h"
 
 namespace android {
 namespace crashreport {
+namespace {
+
+void PrintIneligibleSkipNotice(const crashpad::UUID& uuid) {
+    std::cout << "Skipped report " << uuid.ToString()
+              << ": minidump does not carry eligible upload_consent ('always' or 'ask'). Run "
+                 "'crashreport --erase' to delete all local reports."
+              << std::endl;
+}
+
+}  // namespace
 
 bool CrashReportManager::Initialize() {
     if (mDb) return true;  // Already initialized
 
-    auto database_path = android::crashreport::CrashSystem::EnsureDatabaseDirectory(
-            android::crashreport::CrashSystem::DatabaseDirectory());
+    const std::filesystem::path raw_db_dir =
+            android::crashreport::CrashSystem::ResolveDatabaseDirectory(
+                    android::goldfish::ConfigDirs::GetTempDirectory());
+    auto database_path = android::crashreport::CrashSystem::CheckDatabaseDirectory(raw_db_dir);
     if (!database_path.ok()) {
-        LOG(ERROR) << "Failed to prepare crash database directory: " << database_path.status();
+        LOG(ERROR) << "Failed to locate crash database directory: " << database_path.status()
+                   << ". Set " << kCrashDatabaseEnvVar
+                   << " to an existing crash report database directory.";
         return false;
     }
     for (int i = 0; !mDb && i < 5; i++) {
-        mDb = crashpad::CrashReportDatabase::Initialize(::base::FilePath(*database_path));
+        mDb = crashpad::CrashReportDatabase::InitializeWithoutCreating(
+                ::base::FilePath(*database_path));
         if (!mDb) {
             LOG(ERROR) << "Failed to initialize crash database, retrying in 1 second...";
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -62,6 +79,27 @@ std::vector<crashpad::CrashReportDatabase::Report> CrashReportManager::GetAllRep
     mDb->GetPendingReports(&pendingReports);
     reports.insert(reports.end(), pendingReports.begin(), pendingReports.end());
     return reports;
+}
+
+std::vector<ListedCrashReport> CrashReportManager::GetListedReports() {
+    if (!mDb) {
+        LOG(WARNING) << "Database not initialized!";
+        return {};
+    }
+    std::vector<crashpad::CrashReportDatabase::Report> completed_reports;
+    std::vector<crashpad::CrashReportDatabase::Report> pending_reports;
+    mDb->GetCompletedReports(&completed_reports);
+    mDb->GetPendingReports(&pending_reports);
+
+    std::vector<ListedCrashReport> listed;
+    listed.reserve(completed_reports.size() + pending_reports.size());
+    for (auto& report : completed_reports) {
+        listed.push_back({.report = std::move(report), .completed = true});
+    }
+    for (auto& report : pending_reports) {
+        listed.push_back({.report = std::move(report), .completed = false});
+    }
+    return listed;
 }
 
 bool CrashReportManager::DeleteReport(const crashpad::UUID& uuid) {
@@ -108,26 +146,34 @@ bool CrashReportManager::UploadCrashReports() {
         return true;
     }
 
-    bool original_enabled = false;
-    mDb->GetSettings()->GetUploadsEnabled(&original_enabled);
-    mDb->GetSettings()->SetUploadsEnabled(true);
-
+    // Uploads go straight through ProcessPendingReport(), so the database's
+    // uploads-enabled setting stays off and no crashpad_handler uploads meanwhile.
     std::cout << "Checking reports for upload..." << std::endl;
     int requested_count = 0;
     std::vector<crashpad::UUID> attempted_uploads;
     for (const auto& report : reports) {
         if (!report.uploaded) {
-            attempted_uploads.push_back(report.uuid);
             mDb->RequestUpload(report.uuid);
             std::cout << "Attempting to upload report " << report.uuid.ToString() << "..."
                       << std::endl;
             auto result = android::crashreport::ProcessPendingReport(mDb.get(), report);
             if (result == android::crashreport::UploadResult::kSuccess) {
+                attempted_uploads.push_back(report.uuid);
                 std::cout << "Successfully uploaded report " << report.uuid.ToString() << std::endl;
                 requested_count++;
+            } else if (result == android::crashreport::UploadResult::kSkippedOptOut) {
+                PrintIneligibleSkipNotice(report.uuid);
             } else {
-                std::cerr << "Failed to upload report " << report.uuid.ToString()
-                          << " (Error: " << static_cast<int>(result) << ")" << std::endl;
+                const std::string_view guidance =
+                        result == android::crashreport::UploadResult::kRetry
+                                ? "Check network connectivity and retry with 'crashreport "
+                                  "--upload', or run 'crashreport --erase' to delete all local "
+                                  "reports."
+                                : "Inspect with 'crashreport --list' or run 'crashreport --erase' "
+                                  "to delete all local reports.";
+                std::cerr << "Failed to upload report " << report.uuid.ToString() << ": "
+                          << android::crashreport::UploadResultToString(result) << ". " << guidance
+                          << std::endl;
             }
         }
     }
@@ -154,8 +200,6 @@ bool CrashReportManager::UploadCrashReports() {
             }
         }
     }
-
-    mDb->GetSettings()->SetUploadsEnabled(original_enabled);
 
     return true;
 }

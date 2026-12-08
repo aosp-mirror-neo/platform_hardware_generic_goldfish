@@ -5,6 +5,9 @@ socket-like communication between the Host and Guest. **Location:**
 `hardware/generic/goldfish/emulator/plugin/vsock_goldfish` **Namespace:** `goldfish::vsock` (C++),
 `goldfish_virtio_vsock_*` (C)
 
+> [!IMPORTANT]
+> **Agent Playbook:** Before modifying vsock flow control, locking, or snapshots, read [`AGENTS.md`](AGENTS.md) for Android guest kernel TX credit invariants (CVE-2026-23086), `mStateMutex` unlock / `QEMUFile` re-entrancy rules, and snapshot wire compatibility.
+
 ## Integration Guide
 
 | Class / Interface           | Bazel Target           | Header Path                     | Description                                                     |
@@ -43,6 +46,7 @@ The system acts as a bridge:
 
 - **QEMU Main Loop:** The critical path (`realize`, `onPacketReceive`, `sendPackets`) is executed on
   the QEMU main thread (or AioContext).
-- **Thread Safety:** The `GoldfishVirtioVsockDevice` uses a `std::recursive_mutex` (`mStateMutex`)
-  to protect its stream map, allowing Host Services to call `SendAsync` or `Connect` from arbitrary
-  threads safely.
+- **Thread Safety:** `GoldfishVirtioVsockDevice` uses a non-recursive `absl::Mutex` (`mStateMutex`)
+  to protect its stream map and pending queue, releasing it via `MutexUnlock` around `IPlug`
+  callbacks and scoping it to in-memory serialization before `QEMUFile` snapshot writes (see
+  [AGENTS.md](AGENTS.md) §3).

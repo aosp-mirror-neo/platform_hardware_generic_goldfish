@@ -17,9 +17,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -46,14 +44,18 @@
 #include "android/status/status_matcher_macros.h"
 #include "emulator/launcher/check/checks_internal.h"
 #include "emulator/launcher/gpu_info.h"
+#include "emulator/launcher/gpu_selection.h"
+#include "emulator/launcher/testing/gpu_test_helpers.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::android::base::operator""_MiB;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::NiceMock;
@@ -61,28 +63,21 @@ using ::testing::Return;
 
 using CompatInfo = android_studio::EmulatorCompatibilityInfo;
 using ::goldfish::gpu::VulkanGpuDeviceInfo;
+using ::goldfish::gpu::testing::MakeTestVulkanGpu;
+using ::goldfish::gpu::testing::PackNvidiaDriverVersion;
 using ::goldfish::metrics::testing::FakeMetricsWriter;
 
 VulkanGpuDeviceInfo MakeGpuInfo(std::string_view name, uint32_t vendor_id, uint32_t api_version,
                                 uint32_t driver_version, uint64_t vram_mib = 8192ULL,
                                 uint32_t max_allocs = 8192U) {
-    VulkanGpuDeviceInfo info;
-    info.properties.vendorID = vendor_id;
-    info.properties.apiVersion = api_version;
-    info.properties.driverVersion = driver_version;
-    info.properties.limits.maxMemoryAllocationCount = max_allocs;
-    const size_t copy_len = std::min(name.size(), sizeof(info.properties.deviceName) - 1);
-    std::memcpy(info.properties.deviceName, name.data(), copy_len);
-    info.properties.deviceName[copy_len] = '\0';
-    info.device_local_memory_bytes = vram_mib * 1024ULL * 1024ULL;
-    info.has_external_memory = true;
-    info.has_swapchain = true;
-    info.has_sampler_ycbcr_conversion = true;
-    return info;
-}
-
-uint32_t PackNvidiaDriver(uint32_t major, uint32_t minor, uint32_t patch = 0U) {
-    return ((major & 0x3ffU) << 22) | ((minor & 0xffU) << 14) | ((patch & 0xffU) << 6);
+    return MakeTestVulkanGpu({
+        .name = name,
+        .vendor_id = vendor_id,
+        .api_version = api_version,
+        .driver_version = driver_version,
+        .vram = vram_mib * 1_MiB,
+        .max_memory_allocation_count = max_allocs,
+    });
 }
 
 class DelayedMetricsWriter : public FakeMetricsWriter {
@@ -108,7 +103,7 @@ class CompatibilityCheckTest : public ::testing::Test {
         sys_.SetOsType(android::base::OsType::kLinux);
         sys_.SetCpuCoreCount(8);
         ON_CALL(avd_, Name()).WillByDefault(Return("Pixel_9_API_36"));
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         ON_CALL(avd_, ApiLevel()).WillByDefault(Return(36));
         ON_CALL(avd_, Arch()).WillByDefault(Return(Avd::CpuArchitecture::kArm));
     }
@@ -118,7 +113,7 @@ class CompatibilityCheckTest : public ::testing::Test {
             .avd = avd_,
             .opts = opts_,
             .feature_flags = feature_flags_,
-            .selected_renderer = "lavapipe",
+            .gpu_selection = {.emu_renderer = "lavapipe"},
             .host = HostEnvironmentProbes::Default(),
         };
     }
@@ -148,15 +143,15 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
     // Non-XR AVD running lavapipe (including auto fallback) emits no compatibility issue.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "lavapipe";
+        ctx.gpu_selection.emu_renderer = "lavapipe";
         EXPECT_THAT(internal::CheckHardwareGpu(ctx), IsEmpty());
     }
 
     // XR AVD forced onto lavapipe fails with GPU_CHECK_DISABLED.
     {
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "lavapipe";
+        ctx.gpu_selection.emu_renderer = "lavapipe";
         const auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_EQ(issues[0].severity, CompatibilitySeverity::kError);
@@ -166,9 +161,9 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
     // Mac Intel on XR fails; Apple Silicon on XR succeeds.
     {
         sys_.SetOsType(android::base::OsType::kMac);
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
+        ctx.gpu_selection.emu_renderer = "host";
         ctx.host.is_apple_silicon = false;
         const auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
@@ -183,17 +178,17 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckSoftwareVsXrAndMacOs) {
 TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThresholds) {
     sys_.SetOsType(android::base::OsType::kWindows);
 
-    // -no-guest-angle skips Vulkan capability checks even without a probed host GPU.
+    // Disabling GuestAngle skips Vulkan capability checks even without a probed host GPU.
     {
-        AndroidOptions no_angle_opts = opts_;
-        no_angle_opts.no_guest_angle = true;
+        FeatureFlags no_angle_flags = feature_flags_;
+        no_angle_flags.SetEnabledOverride(android_studio::EmulatorFeatureFlagState::GUEST_ANGLE,
+                                          false);
         auto ctx = DefaultContext();
         CompatibilityContext custom_ctx{
             .avd = avd_,
-            .opts = no_angle_opts,
-            .feature_flags = feature_flags_,
-            .selected_renderer = "host",
-            .active_host_gpu = std::nullopt,
+            .opts = opts_,
+            .feature_flags = no_angle_flags,
+            .gpu_selection = {.emu_renderer = "host", .selected_host_gpu = std::nullopt},
             .host = ctx.host,
         };
         EXPECT_THAT(internal::CheckHardwareGpu(custom_ctx), IsEmpty());
@@ -202,8 +197,8 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
     // Missing host GPU -> NO_VULKAN error.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu = std::nullopt;
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu = std::nullopt;
         const auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_EQ(issues[0].severity, CompatibilitySeverity::kError);
@@ -213,18 +208,18 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
     // Missing external memory, swapchain (unless -no-vulkan-composition), and YCbCr conversion.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
+        ctx.gpu_selection.emu_renderer = "host";
         auto gpu = MakeGpuInfo("NVIDIA RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                               PackNvidiaDriver(553U, 35U));
+                               PackNvidiaDriverVersion(553U, 35U));
         gpu.has_external_memory = false;
-        ctx.active_host_gpu = gpu;
+        ctx.gpu_selection.selected_host_gpu = gpu;
         auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_THAT(issues[0].user_message, HasSubstr("external memory"));
 
         gpu.has_external_memory = true;
         gpu.has_swapchain = false;
-        ctx.active_host_gpu = gpu;
+        ctx.gpu_selection.selected_host_gpu = gpu;
         issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_THAT(issues[0].user_message, HasSubstr("VulkanNativeSwapchain"));
@@ -235,15 +230,14 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
             .avd = avd_,
             .opts = no_vk_comp_opts,
             .feature_flags = feature_flags_,
-            .selected_renderer = "host",
-            .active_host_gpu = gpu,
+            .gpu_selection = {.emu_renderer = "host", .selected_host_gpu = gpu},
             .host = ctx.host,
         };
         EXPECT_THAT(internal::CheckHardwareGpu(no_vk_comp_ctx), IsEmpty());
 
         gpu.has_swapchain = true;
         gpu.has_sampler_ycbcr_conversion = false;
-        ctx.active_host_gpu = gpu;
+        ctx.gpu_selection.selected_host_gpu = gpu;
         issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_THAT(issues[0].user_message, HasSubstr("YCbCr"));
@@ -252,9 +246,10 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
     // NVIDIA 553.34 fails, 553.35 passes.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu = MakeGpuInfo("RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                                          PackNvidiaDriver(553U, 34U));
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
+                MakeGpuInfo("RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
+                            PackNvidiaDriverVersion(553U, 34U));
         const auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_EQ(issues[0].severity, CompatibilitySeverity::kError);
@@ -262,21 +257,22 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
                   CompatInfo::AVD_COMPATIBILITY_CHECK_GPU_CHECK_UNSUPPORTED_VULKAN_VERSION);
         EXPECT_THAT(issues[0].user_message, HasSubstr("553.35.0"));
 
-        ctx.active_host_gpu = MakeGpuInfo("RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                                          PackNvidiaDriver(553U, 35U));
+        ctx.gpu_selection.selected_host_gpu =
+                MakeGpuInfo("RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
+                            PackNvidiaDriverVersion(553U, 35U));
         EXPECT_THAT(internal::CheckHardwareGpu(ctx), IsEmpty());
     }
 
     // Windows AMD Vulkan < 1.3.0 fails, >= 1.3.0 passes.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu =
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("Radeon RX 7800", 0x1002U, VK_MAKE_API_VERSION(0, 1, 2, 250),
                             VK_MAKE_API_VERSION(0, 24, 1, 0));
         EXPECT_EQ(internal::CheckHardwareGpu(ctx).size(), 1U);
 
-        ctx.active_host_gpu =
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("Radeon RX 7800", 0x1002U, VK_MAKE_API_VERSION(0, 1, 3, 0),
                             VK_MAKE_API_VERSION(0, 24, 1, 0));
         EXPECT_THAT(internal::CheckHardwareGpu(ctx), IsEmpty());
@@ -285,13 +281,15 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
     // Windows Intel Vulkan < 1.3.240 fails, >= 1.3.240 passes.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu = MakeGpuInfo("Arc A770", 0x8086U, VK_MAKE_API_VERSION(0, 1, 3, 239),
-                                          VK_MAKE_API_VERSION(0, 31, 0, 101));
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
+                MakeGpuInfo("Arc A770", 0x8086U, VK_MAKE_API_VERSION(0, 1, 3, 239),
+                            VK_MAKE_API_VERSION(0, 31, 0, 101));
         EXPECT_EQ(internal::CheckHardwareGpu(ctx).size(), 1U);
 
-        ctx.active_host_gpu = MakeGpuInfo("Arc A770", 0x8086U, VK_MAKE_API_VERSION(0, 1, 3, 240),
-                                          VK_MAKE_API_VERSION(0, 31, 0, 101));
+        ctx.gpu_selection.selected_host_gpu =
+                MakeGpuInfo("Arc A770", 0x8086U, VK_MAKE_API_VERSION(0, 1, 3, 240),
+                            VK_MAKE_API_VERSION(0, 31, 0, 101));
         EXPECT_THAT(internal::CheckHardwareGpu(ctx), IsEmpty());
     }
 
@@ -299,8 +297,8 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckVulkanExtensionsAndDriverThreshol
     {
         sys_.SetOsType(android::base::OsType::kLinux);
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu =
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("AMD Custom GPU 0405 (RADV VANGOGH)", 0x1002U,
                             VK_MAKE_API_VERSION(0, 1, 3, 250), VK_MAKE_API_VERSION(0, 24, 0, 0));
         const auto issues = internal::CheckHardwareGpu(ctx);
@@ -314,12 +312,12 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
 
     // Non-XR phone warns when maxMemoryAllocationCount < 4096.
     {
-        ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kPhone));
+        ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kPhone));
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu =
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("NVIDIA RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                            PackNvidiaDriver(553U, 35U), /*vram_mib=*/8192ULL,
+                            PackNvidiaDriverVersion(553U, 35U), /*vram_mib=*/8192ULL,
                             /*max_allocs=*/2048U);
         const auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
@@ -327,24 +325,24 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
         EXPECT_THAT(issues[0].user_message, HasSubstr("suggested: 4096"));
     }
 
-    ON_CALL(avd_, GetDeviceType()).WillByDefault(Return(DeviceType::kXr));
+    ON_CALL(avd_, DeviceType()).WillByDefault(Return(DeviceType::kXr));
 
     // NVIDIA XR VRAM: < 2000 MiB Error, < 4000 MiB Warning.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu =
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("NVIDIA RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                            PackNvidiaDriver(553U, 35U), /*vram_mib=*/1500ULL,
+                            PackNvidiaDriverVersion(553U, 35U), /*vram_mib=*/1500ULL,
                             /*max_allocs=*/4096U);
         auto issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
         EXPECT_EQ(issues[0].severity, CompatibilitySeverity::kError);
         EXPECT_THAT(issues[0].user_message, HasSubstr("minimum required: 2000 MB"));
 
-        ctx.active_host_gpu =
+        ctx.gpu_selection.selected_host_gpu =
                 MakeGpuInfo("NVIDIA RTX 4080", 0x10deU, VK_MAKE_API_VERSION(0, 1, 3, 250),
-                            PackNvidiaDriver(553U, 35U), /*vram_mib=*/3000ULL,
+                            PackNvidiaDriverVersion(553U, 35U), /*vram_mib=*/3000ULL,
                             /*max_allocs=*/4096U);
         issues = internal::CheckHardwareGpu(ctx);
         ASSERT_EQ(issues.size(), 1U);
@@ -355,8 +353,8 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
     // AMD XR VRAM: < 4000 MiB Error, < 8000 MiB Warning, + maxMemoryAllocationCount < 8192 Warning.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu = MakeGpuInfo(
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu = MakeGpuInfo(
                 "AMD Radeon RX 6600", 0x1002U, VK_MAKE_API_VERSION(0, 1, 3, 250),
                 VK_MAKE_API_VERSION(0, 24, 0, 0), /*vram_mib=*/3500ULL, /*max_allocs=*/8192U);
         auto issues = internal::CheckHardwareGpu(ctx);
@@ -365,7 +363,7 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
         EXPECT_EQ(issues[0].check,
                   CompatInfo::AVD_COMPATIBILITY_CHECK_GPU_CHECK_INSUFFICIENT_MEMORY);
 
-        ctx.active_host_gpu = MakeGpuInfo(
+        ctx.gpu_selection.selected_host_gpu = MakeGpuInfo(
                 "AMD Radeon RX 6600", 0x1002U, VK_MAKE_API_VERSION(0, 1, 3, 250),
                 VK_MAKE_API_VERSION(0, 24, 0, 0), /*vram_mib=*/6000ULL, /*max_allocs=*/4096U);
         issues = internal::CheckHardwareGpu(ctx);
@@ -379,8 +377,8 @@ TEST_F(CompatibilityCheckTest, HardwareGpuCheckXrVramVendorAndMaxAllocations) {
     // Intel on XR emits unsupported vendor warning.
     {
         auto ctx = DefaultContext();
-        ctx.selected_renderer = "host";
-        ctx.active_host_gpu = MakeGpuInfo(
+        ctx.gpu_selection.emu_renderer = "host";
+        ctx.gpu_selection.selected_host_gpu = MakeGpuInfo(
                 "Intel Arc A770", 0x8086U, VK_MAKE_API_VERSION(0, 1, 3, 250),
                 VK_MAKE_API_VERSION(0, 24, 0, 0), /*vram_mib=*/16000ULL, /*max_allocs=*/8192U);
         const auto issues = internal::CheckHardwareGpu(ctx);

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -22,6 +23,12 @@
 #include "device.h"
 
 namespace android::goldfish {
+
+// Developer overrides of the host video decoders, read by the launcher and
+// handed to the plugin as avdstart properties (hw_video_decode,
+// vaapi_device).
+inline constexpr std::string_view kHwVideoDecodeEnv = "ANDROID_EMU_MEDIA_HW_DECODE";
+inline constexpr std::string_view kVaapiDeviceEnv = "ANDROID_EMU_VAAPI_DEVICE";
 
 class AvdInfoDevice : public Device {
   public:

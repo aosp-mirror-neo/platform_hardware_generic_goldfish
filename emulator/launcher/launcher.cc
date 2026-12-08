@@ -29,13 +29,19 @@
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/substitute.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
+#include "android/crashreport/crash_annotations.h"
+#include "android/crashreport/crash_reporter.h"
+#include "android/crashreport/crash_system.h"
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/goldfish/avd.h"
@@ -43,6 +49,7 @@
 #include "android/goldfish/input_paths.h"
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
+#include "exit_classifier.h"
 #include "goldfish/async/async_socket_server.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_process_launcher.h"
@@ -59,16 +66,80 @@
 #include "goldfish/network/endpoint.h"
 #include "goldfish/timezone/host_timezone.h"
 #include "host_info.h"
-#include "launch_fishtank.h"
+#include "launch_device_hub.h"
 #include "launch_netsimd.h"
 #include "launch_qemu/emulator_config.h"
 #include "launch_qemu/launch_qemu.h"
 #include "launch_qemu/snapshot_device.h"
+#include "launcher_crash_annotations.h"
 #include "legacy_console_controller.h"
 #include "logging.h"
+#include "output_buffer.h"
 
 namespace android::goldfish {
 namespace {
+
+constexpr int kMinTcpPort = 1;
+constexpr int kMaxTcpPort = 65535;
+constexpr int kMaxPortsRangeStart = kMaxTcpPort - 1;
+constexpr int kMinPortsRangeEnd = kMinTcpPort + 1;
+constexpr int kDefaultPortsRangeStart = 5554;
+constexpr int kDefaultPortsRangeEnd = 5585;
+
+static_assert(kDefaultPortsRangeStart >= kMinTcpPort &&
+              kDefaultPortsRangeStart <= kMaxPortsRangeStart);
+static_assert(kDefaultPortsRangeEnd >= kMinPortsRangeEnd && kDefaultPortsRangeEnd <= kMaxTcpPort);
+static_assert(kDefaultPortsRangeStart < kDefaultPortsRangeEnd);
+
+struct PortRange {
+    int start = -1;
+    int end = -1;
+};
+
+// Parses and validates "-ports-search-range <start>,<end>" (half-open
+// [start, end)), returning the default range [5554, 5585) when raw_value is
+// null.
+absl::StatusOr<PortRange> ParsePortsSearchRangeOption(const char* raw_value) {
+    if (raw_value == nullptr) {
+        return PortRange{.start = kDefaultPortsRangeStart, .end = kDefaultPortsRangeEnd};
+    }
+    const std::vector<std::string_view> parts = absl::StrSplit(raw_value, ',');
+    if (parts.size() != 2) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse -ports-search-range '", raw_value,
+                             "': expected '<start>,<end>' (e.g. 5554,5585)."));
+    }
+    PortRange range;
+    if (!absl::SimpleAtoi(parts[0], &range.start)) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse start port from -ports-search-range '", raw_value,
+                             "': expected an integer TCP port in [", kMinTcpPort, ", ",
+                             kMaxPortsRangeStart, "]."));
+    }
+    if (!absl::SimpleAtoi(parts[1], &range.end)) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to parse end port from -ports-search-range '", raw_value,
+                             "': expected an integer TCP port in [", kMinPortsRangeEnd, ", ",
+                             kMaxTcpPort, "]."));
+    }
+    if (range.start < kMinTcpPort || range.start > kMaxPortsRangeStart) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Invalid -ports-search-range start value ", range.start,
+                             ": port must be in [", kMinTcpPort, ", ", kMaxPortsRangeStart, "]."));
+    }
+    if (range.end < kMinPortsRangeEnd || range.end > kMaxTcpPort) {
+        return absl::InvalidArgumentError(absl::StrCat("Invalid -ports-search-range end value ",
+                                                       range.end, ": port must be in [",
+                                                       kMinPortsRangeEnd, ", ", kMaxTcpPort, "]."));
+    }
+    if (range.start >= range.end) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Invalid -ports-search-range [", range.start, ", ", range.end,
+                             "): start (", range.start, ") must be less than end (", range.end,
+                             ") so at least one console/ADB port pair fits in the range."));
+    }
+    return range;
+}
 
 absl::Status send_emulator_grpc_shutdown(int serial_number,
                                          const std::filesystem::path& discovery_directory) {
@@ -115,12 +186,57 @@ bool ShouldUseNetsim(const LauncherConfig& config) {
     return has_endpoint_override || config.emulator_paths.HasNetsim();
 }
 
+void FillMissingField(std::string& dst, std::string&& fallback) {
+    if (dst.empty()) {
+        dst = std::move(fallback);
+    }
+}
+
+LauncherConfig CompleteCrashAnnotations(LauncherConfig config) {
+    auto& ann = config.crash_annotations;
+    if (ann.core_version.empty() || ann.update_channel.empty() || ann.host_arch.empty() ||
+        ann.cpu_brand.empty() || ann.host_env.empty()) {
+        android::crashreport::SessionCrashAnnotations host_fallback;
+        PopulateHostCrashAnnotations(host_fallback);
+        FillMissingField(ann.core_version, std::move(host_fallback.core_version));
+        FillMissingField(ann.update_channel, std::move(host_fallback.update_channel));
+        FillMissingField(ann.host_arch, std::move(host_fallback.host_arch));
+        FillMissingField(ann.cpu_brand, std::move(host_fallback.cpu_brand));
+        FillMissingField(ann.host_env, std::move(host_fallback.host_env));
+    }
+    if (config.avd &&
+        (ann.hypervisor.empty() || ann.avd_summary.empty() || ann.system_image_build.empty() ||
+         ann.gpu_mode.empty() || ann.vulkan_icd.empty() ||
+         (config.gpu_selection.active_vulkan_gpu.has_value() && ann.active_vulkan_gpu.empty()) ||
+         (!config.gpu_selection.host_gpus.empty() && ann.host_gpus.empty()))) {
+        android::crashreport::SessionCrashAnnotations avd_fallback;
+        PopulateAvdAndGpuCrashAnnotations(avd_fallback, *config.avd, config.gpu_selection);
+        FillMissingField(ann.hypervisor, std::move(avd_fallback.hypervisor));
+        FillMissingField(ann.avd_summary, std::move(avd_fallback.avd_summary));
+        FillMissingField(ann.system_image_build, std::move(avd_fallback.system_image_build));
+        FillMissingField(ann.gpu_mode, std::move(avd_fallback.gpu_mode));
+        FillMissingField(ann.vulkan_icd, std::move(avd_fallback.vulkan_icd));
+        FillMissingField(ann.active_vulkan_gpu, std::move(avd_fallback.active_vulkan_gpu));
+        FillMissingField(ann.host_gpus, std::move(avd_fallback.host_gpus));
+    }
+    ann.AttachToCrashReporter();
+    return config;
+}
+
+void SetCrashPhase(std::string_view phase, bool exit_started) {
+    auto& crash_reporter = android::crashreport::CrashReporter::Get();
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationSessionPhase, phase);
+    crash_reporter.SetAnnotation(android::crashreport::kAnnotationExitStarted,
+                                 exit_started ? "true" : "false");
+}
+
 class Launcher {
   public:
     Launcher(LauncherConfig config)
-            : config_(std::move(config))
+            : config_(CompleteCrashAnnotations(std::move(config)))
             , use_netsim_(ShouldUseNetsim(config_))
             , host_timezone_(::goldfish::timezone::GetHostTimezone()) {
+        SetCrashPhase("LAUNCHER", /*exit_started=*/false);
         config_.signal_handlers->SetCallback(
                 [this](int signal) { forwarding_signal_handler(signal); });
         config_.event_loop
@@ -129,10 +245,6 @@ class Launcher {
                         fail_startup(absl::Status(
                                 s.code(), absl::StrCat("Failed to set ports: ", s.message())));
                         return;
-                    }
-
-                    if (ShouldLaunchFishtank(config_.opts)) {
-                        config_.event_loop.Post([this] { launch_fishtank(); }).IgnoreError();
                     }
 
                     auto chardevs = std::make_shared<WhenAll<ChardevEndpoints>>(
@@ -156,21 +268,24 @@ class Launcher {
                             if (const char* ep = config_.opts.packet_streamer_endpoint; ep && *ep) {
                                 endpoint_override = ep;
                             }
-                            netsim::NetsimConnector connector([this] { return launch_netsimd(); },
-                                                              shutting_down_,
-                                                              std::move(endpoint_override));
+                            netsim::NetsimConnector connector(
+                                    [this] { return launch_netsimd(); }, shutting_down_,
+                                    std::move(endpoint_override),
+                                    config_.user_paths.netsim_discovery_directory);
 
                             if (auto connection = connector.Run(); connection.ok()) {
                                 config_.event_loop
-                                        .Post([this, conn = *std::move(connection),
+                                        .Post([this, res = *std::move(connection),
                                                chardevs = std::move(chardevs)]() mutable {
                                             VLOG(1) << "Launcher connection to netsim established";
                                             if (netsimd_connector_thread_.joinable()) {
                                                 netsimd_connector_thread_.join();
                                             }
-                                            netsimd_connection_ = std::move(conn);
-                                            chardevs->MutableResults().netsim =
+                                            netsimd_connection_ = std::move(res.grpc_client);
+                                            chardevs->MutableResults().netsim_grpc =
                                                     netsimd_connection_->GetEndpoint().target();
+                                            chardevs->MutableResults().netsim_websocket =
+                                                    std::move(res.ws_endpoint);
                                         })
                                         .IgnoreError();
                             } else if (!shutting_down_) {
@@ -218,6 +333,7 @@ class Launcher {
             startup_status_ = std::move(status);
         }
         if (auto* p = emulator_process_.get()) {
+            SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
             initiate_emulator_shutdown(*p, SIGTERM);
         } else {
             shutdown();
@@ -230,18 +346,20 @@ class Launcher {
             return;
         }
         qemu_shutdown_requested_ = true;
+        SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
+        device_hub_discovery_timer_.reset();
         if (quickboot_save_enabled_ && !shutdown_snapshot_lock_.has_value()) {
             shutdown_snapshot_lock_ = config_.avd_session_lock.AcquireShutdownSnapshotLock();
         }
         if (auto s = send_emulator_grpc_shutdown(ports_.serial_number,
                                                  config_.user_paths.discovery_directory);
             !s.ok()) {
+            const int child_sig = NormalizeKillSignalForChild(fallback_signal);
             LOG(WARNING) << "Graceful gRPC shutdown failed; falling back to forceful kill with "
                             "signal: "
-                         << fallback_signal << " - " << s;
-            // Note that: on Windows, this does not send a signal but instead calls
-            // TerminateProcess().
-            emulator_proc.Kill(fallback_signal);
+                         << child_sig << " (from " << fallback_signal << ") - " << s;
+            // Note that on Windows this terminates the child via TerminateProcess().
+            emulator_proc.Kill(child_sig);
         }
         qemu_shutdown_timeout_ = config_.event_loop.ScheduleDelayed(
                 [this] {
@@ -315,16 +433,25 @@ class Launcher {
     }
 
     absl::Status hunt_for_free_telnet_port(
-            ::goldfish::telnet::LegacyConsoleController& console_controller) {
-        constexpr int kStartingPort = 5554;
-        for (int port = kStartingPort; port < 5585; port += 2) {
+            ::goldfish::telnet::LegacyConsoleController& console_controller,
+            const PortRange ports_range) {
+        int port = ports_range.start;
+        for (; port < ports_range.end; port += 2) {
             if (auto s = console_controller.Start(port); s.ok()) {
                 ports_.serial_number = port;
                 ports_.adb_port = port + 1;
                 return absl::OkStatus();
             }
         }
-        return absl::UnavailableError("No available emulator serial console port (5554-5584)");
+        const int last_console_port = port - 2;
+        const std::string probed_ports =
+                ports_range.start == last_console_port
+                        ? absl::StrCat(ports_range.start)
+                        : absl::StrCat(ports_range.start, "-", last_console_port);
+        return absl::UnavailableError(absl::StrCat(
+                "No available emulator serial console port (", probed_ports, ") in range [",
+                ports_range.start, ", ", ports_range.end,
+                "). Close a running emulator or adjust -ports-search-range (or pass -port)."));
     }
 
     absl::Status setup_emulator_ports(const AndroidOptions& opts,
@@ -366,7 +493,9 @@ class Launcher {
                 return s;
             }
         } else {
-            RETURN_IF_ERROR(hunt_for_free_telnet_port(*console_controller));
+            ASSIGN_OR_RETURN(const PortRange ports_range,
+                             ParsePortsSearchRangeOption(opts.ports_search_range));
+            RETURN_IF_ERROR(hunt_for_free_telnet_port(*console_controller, ports_range));
         }
 
         if (ports_.adb_port < 5555 || ports_.adb_port > 5585) {
@@ -383,43 +512,100 @@ class Launcher {
         return absl::OkStatus();
     }
 
-    void fishtank_exit(int64_t exit_status, int term_signal) {
-        fishtank_process_.reset();
-        // `CheckAndLogFishtankExit` logs the exit and returns a non-OK status
-        // if Fishtank exited unexpectedly (outside launcher shutdown),
-        // indicating that the emulator session should fail or stop.
-        if (absl::Status status = ::goldfish::launcher::fishtank::CheckAndLogFishtankExit(
-                    exit_status, term_signal,
-                    /*shutdown_in_progress=*/shutting_down_ || qemu_shutdown_requested_);
-            !status.ok()) {
-            fail_or_stop_emulator(std::move(status));
+    static constexpr absl::Duration kDeviceHubDiscoveryPollInterval = absl::Milliseconds(50);
+
+    bool is_qemu_discovery_ready() const {
+        if (qemu_pid_ <= 0 || config_.user_paths.discovery_directory.empty()) {
+            return false;
         }
+        const std::filesystem::path discovery_file =
+                config_.user_paths.discovery_directory / absl::StrCat("pid_", qemu_pid_, ".ini");
+        if (!android::base::file::exists(discovery_file)) {
+            return false;
+        }
+        auto size = android::base::file::file_size(discovery_file);
+        return size.ok() && size->Bytes() > 0;
     }
 
-    void launch_fishtank() {
-        if (shutting_down_) {
+    void schedule_device_hub_launch() {
+        const absl::Time deadline = absl::Now() + config_.device_hub_discovery_timeout;
+        device_hub_discovery_timer_ = config_.event_loop.ScheduleRepeating(
+                [this, deadline]() -> bool {
+                    if (shutting_down_ || qemu_shutdown_requested_ || !emulator_process_) {
+                        return false;
+                    }
+                    if (is_qemu_discovery_ready()) {
+                        launch_device_hub();
+                        return false;
+                    }
+                    if (absl::Now() >= deadline) {
+                        const std::filesystem::path discovery_file =
+                                config_.user_paths.discovery_directory /
+                                absl::StrCat("pid_", qemu_pid_, ".ini");
+                        LOG(WARNING)
+                                << "Timed out after "
+                                << absl::FormatDuration(config_.device_hub_discovery_timeout)
+                                << " waiting for emulator discovery file '"
+                                << discovery_file.string()
+                                << "' before launching Android Device Hub; emulator continues "
+                                   "running without UI. Re-run with '-verbose' to inspect QEMU "
+                                   "gRPC startup logs, or pass '-no-window' to run headless.";
+                        return false;
+                    }
+                    return true;
+                },
+                absl::ZeroDuration(), kDeviceHubDiscoveryPollInterval);
+    }
+
+    void device_hub_exit(int64_t exit_status, int term_signal) {
+        device_hub_process_.reset();
+        const OutputBuffer::Contents output = device_hub_output_.Take();
+        const bool shutdown_in_progress = shutting_down_ || qemu_shutdown_requested_;
+        ::goldfish::launcher::device_hub::LogLaunchExit(
+                exit_status, term_signal, shutdown_in_progress,
+                config_.emulator_paths.android_cli_binary, output);
+    }
+
+    void launch_device_hub() {
+        if (shutting_down_ || qemu_shutdown_requested_) {
             return;
         }
-        if (auto fishtank_config = ::goldfish::launcher::fishtank::LaunchConfig(
-                    config_.emulator_paths.fishtank_binary, config_.avd->Name(),
-                    ports_.serial_number, config_.opts);
-            fishtank_config.ok()) {
-            if (auto s = config_.process_launcher->Launch(
-                        *std::move(fishtank_config),
-                        [this](int64_t status, int signal) { fishtank_exit(status, signal); });
-                s.ok()) {
-                fishtank_process_ = *std::move(s);
-                LOG(INFO) << "Running fishtank as pid: " << fishtank_process_->GetPid();
-            } else {
-                fail_startup(absl::Status(s.status().code(),
-                                          absl::StrCat("Fatal error whilst launching fishtank: ",
-                                                       s.status().message())));
-            }
-        } else {
-            fail_startup(absl::Status(fishtank_config.status().code(),
-                                      absl::StrCat("Fatal error whilst launching fishtank: ",
-                                                   fishtank_config.status().message())));
+        device_hub_output_.Clear();
+        const ::goldfish::launcher::device_hub::LaunchOptions launch_options{
+            .android_cli_binary = config_.emulator_paths.android_cli_binary,
+            .sdk_directory = config_.user_paths.sdk_directory,
+            .discovery_directory = config_.user_paths.discovery_directory,
+            .excluded_library_dirs =
+                    {
+                        config_.emulator_paths.library_directory,
+                        config_.emulator_paths.lib64_directory,
+                    },
+            .disable_metrics = !config_.metrics_writer_config.user_upload_consent,
+            .verbose = config_.opts.verbose != 0,
+            .output_callback = [this](std::string_view chunk) { device_hub_output_.Append(chunk); },
+        };
+        auto device_hub_config =
+                ::goldfish::launcher::device_hub::BuildLaunchConfig(launch_options);
+        if (!device_hub_config.ok()) {
+            LOG(WARNING) << "Failed to configure Android Device Hub launch: "
+                         << device_hub_config.status().message()
+                         << " Emulator continues running without UI.";
+            return;
         }
+        auto proc = config_.process_launcher->Launch(
+                *std::move(device_hub_config),
+                [this](int64_t status, int signal) { device_hub_exit(status, signal); });
+        if (!proc.ok()) {
+            LOG(WARNING) << "Failed to launch Android Device Hub via '"
+                         << config_.emulator_paths.android_cli_binary.string()
+                         << " device hub': " << proc.status().message()
+                         << ". Verify executable permissions and network access to download "
+                            "Android CLI and Android Device Hub, or pass '-no-window' to run "
+                            "headless. Emulator continues running without UI.";
+            return;
+        }
+        device_hub_process_ = *std::move(proc);
+        LOG(INFO) << "Running 'android device hub' as pid: " << device_hub_process_->GetPid();
     }
 
     void netsimd_exit(int64_t exit_status, int term_signal) {
@@ -448,40 +634,50 @@ class Launcher {
         });
     }
 
+    void finalize_qemu_spool_files() const {
+        if (config_.metrics_writer_config.type == ::goldfish::metrics::MetricsWriterType::kStudio &&
+            qemu_pid_ > 0 && !config_.metrics_writer_config.studio_spool_dir.empty() &&
+            config_.metrics_reporter) {
+            ::goldfish::metrics::StudioFileMetricsWriter::FinalizeProcessFiles(
+                    config_.metrics_writer_config.studio_spool_dir,
+                    config_.metrics_reporter->session_id(), static_cast<uint32_t>(qemu_pid_));
+        }
+    }
+
+    bool has_qemu_minidump() const {
+        if (!config_.metrics_reporter || config_.crash_system == nullptr) {
+            return false;
+        }
+        const auto reports = config_.crash_system->GetReportsBySession();
+        const auto it = reports.find(config_.metrics_reporter->session_id());
+        return it != reports.end() &&
+               it->second.process_type != android::crashreport::ProcessType::kLauncher;
+    }
+
     void emulator_exit(int64_t exit_status, int term_signal) {
         LOG(INFO) << "emulator exited with status " << exit_status << ", signal " << term_signal;
         qemu_shutdown_requested_ = false;
         qemu_shutdown_timeout_.reset();
+        device_hub_discovery_timer_.reset();
         emulator_exit_status_ = static_cast<int>(exit_status);
         emulator_process_.reset();
 
-        // Send a final ping with the crash status and finalize QEMU's .open
-        // spool files on clean exit.
-        // NOTE(b/476380758): Temporarily gate FinalizeProcessFiles on clean
-        // QEMU exits here so crashed QEMU .open spool files stay on disk for
-        // next-launch crash recovery until live crash classification lands in a
-        // follow-up CL in this stack.
-        if (exit_status == 0 && term_signal == 0 && config_.metrics_reporter) {
-            if (config_.metrics_writer_config.type ==
-                        ::goldfish::metrics::MetricsWriterType::kStudio &&
-                qemu_pid_ > 0 && !config_.metrics_writer_config.studio_spool_dir.empty()) {
-                ::goldfish::metrics::StudioFileMetricsWriter::FinalizeProcessFiles(
-                        config_.metrics_writer_config.studio_spool_dir,
-                        config_.metrics_reporter->session_id(), static_cast<uint32_t>(qemu_pid_));
-            }
-            config_.metrics_reporter->Report([](android_studio::AndroidStudioEvent& event) {
-                event.mutable_emulator_details()->set_crashes(kMetricsCrashesNone);
+        finalize_qemu_spool_files();
+
+        const bool confirmed_crash = IsConfirmedCrashExit({
+            .exit_status = exit_status,
+            .term_signal = term_signal,
+            .has_minidump =
+                    ShouldCheckMinidumpForExit(exit_status, term_signal) && has_qemu_minidump(),
+        });
+        const int64_t crashes = confirmed_crash ? kMetricsCrashesConfirmed : kMetricsCrashesNone;
+        LOG(INFO) << "Emulator exit crashes=" << crashes;
+
+        if (config_.metrics_reporter) {
+            config_.metrics_reporter->Report([crashes](android_studio::AndroidStudioEvent& event) {
+                event.mutable_emulator_details()->set_crashes(crashes);
             });
         }
-        // TODO(b/476380758): Temporarily disable reporting crashes = 2 (kMetricsCrashesUncleanExit)
-        // on unclean QEMU exit to stop misleading crash counts on dashboards (which sum `crashes`
-        // and conflate real crashes with kills/error exits). Follow up with accurate crash
-        // reporting.
-        // else {
-        //     config_.metrics_reporter->Report([](android_studio::AndroidStudioEvent& event) {
-        //         event.mutable_emulator_details()->set_crashes(kMetricsCrashesUncleanExit);
-        //     });
-        // }
 
         shutdown();
     }
@@ -506,13 +702,22 @@ class Launcher {
                                            qemu_opts,
                                            config_.feature_flags,
                                            config_.gpu_selection,
-                                           host_timezone_}};
+                                           host_timezone_,
+                                           config_.crash_annotations}};
 
         if (auto emulator_config = emulator.launch_config(); emulator_config.ok()) {
             if (const auto* snapshot = emulator.get<SnapshotDevice>("snapshot")) {
                 quickboot_save_enabled_ =
                         (snapshot->save_status() == SnapshotDevice::SaveStatus::kSaving);
+                android::crashreport::CrashReporter::Get().SetAnnotation(
+                        android::crashreport::kAnnotationSnapshots,
+                        android::crashreport::FormatSnapshotsForCrashAnnotation({
+                            .enabled = snapshot->snapshots_enabled(),
+                            .snapshot_version = kSnapshotVersion,
+                            .quickboot = snapshot->is_enabled(),
+                        }));
             }
+
             if (auto s = config_.process_launcher->Launch(
                         *std::move(emulator_config),
                         [this](int64_t status, int signal) { emulator_exit(status, signal); });
@@ -520,8 +725,12 @@ class Launcher {
                 emulator_process_ = *std::move(s);
                 qemu_pid_ = emulator_process_->GetPid();
                 LOG(INFO) << "Running emulator as pid: " << qemu_pid_;
+                SetCrashPhase("INIT_GENERAL", /*exit_started=*/false);
                 report_host_info_metrics();
                 report_quickboot_metrics(emulator);
+                if (ShouldLaunchDeviceHub(config_.opts)) {
+                    schedule_device_hub_launch();
+                }
             } else {
                 fail_startup(
                         absl::Status(s.status().code(),
@@ -556,9 +765,12 @@ class Launcher {
         if (shutting_down_.exchange(true)) {
             return;
         }
+        SetCrashPhase("EXIT_GENERAL", /*exit_started=*/true);
 
-        // Shutdown fishtank if it's running.
-        if (auto* p = fishtank_process_.get()) {
+        device_hub_discovery_timer_.reset();
+        // Shut down an in-flight `android device hub` launcher subprocess if
+        // it has not finished handing off to the detached ADH app yet.
+        if (auto* p = device_hub_process_.get()) {
             p->Kill(SIGTERM);
         }
 
@@ -609,9 +821,13 @@ class Launcher {
 
     std::thread netsimd_connector_thread_;
 
-    std::unique_ptr<::goldfish::async::ManagedProcess> fishtank_process_;
+    // Declared before `device_hub_process_` so `~Launcher()` destroys the child
+    // process (cancelling pipe callbacks) before destroying the output buffer.
+    OutputBuffer device_hub_output_{OutputBuffer::kDefaultCapacity};
+    std::unique_ptr<::goldfish::async::ManagedProcess> device_hub_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> netsimd_process_;
     std::unique_ptr<::goldfish::async::ManagedProcess> emulator_process_;
+    ::goldfish::async::EventLoop::ScopedTimer device_hub_discovery_timer_;
     ::goldfish::async::EventLoop::ScopedTimer qemu_shutdown_timeout_;
     std::shared_ptr<ModemSimulatorService> modem_simulator_service_;
 

@@ -77,8 +77,9 @@ void PopulateMetadata(const AvdProperties& props, const HardwareConfig& hw, Devi
     meta->set_server_implementation("goldfish-grpc-v2");
     meta->set_cpu_architecture(props.avd_abi.empty() ? "x86_64" : props.avd_abi);
     meta->set_cpu_core_count(hw.hw_cpu_ncore > 0 ? hw.hw_cpu_ncore : 1);
-    meta->set_total_ram_bytes(static_cast<int64_t>(hw.hw_ramSize > 0 ? hw.hw_ramSize : 2048) *
-                              1024 * 1024);
+    meta->set_total_ram_bytes(hw.hw_ramSize.Bytes() > 0
+                                      ? static_cast<int64_t>(hw.hw_ramSize.Bytes())
+                                      : static_cast<int64_t>(2048ULL * 1024 * 1024));
     meta->set_supports_play_store(hw.PlayStore_enabled);
     meta->set_manufacturer("Google");
     meta->set_brand("Google");

@@ -14,6 +14,8 @@
 
 #include "android/emulation/control/service_forwarder_impl.h"
 
+#include <string_view>
+
 #include "absl/log/log.h"
 
 namespace android::emulation::forwarding {
@@ -51,6 +53,19 @@ std::optional<Endpoint> ServiceForwarderImpl::GetEndpoint(const std::string& ser
         return it->second;
     }
     return std::nullopt;
+}
+
+bool ServiceForwarderImpl::RemoveEndpointIfTargetMatches(std::string_view service_uri,
+                                                         std::string_view expected_target) {
+    const absl::MutexLock lock(&mutex_);
+    const auto it = rules_.find(service_uri);
+    if (it == rules_.end() || it->second.target() != expected_target) {
+        return false;
+    }
+    rules_.erase(it);
+    LOG(INFO) << "Removed unreachable forwarding endpoint for URI: " << service_uri
+              << " target: " << expected_target;
+    return true;
 }
 
 }  // namespace android::emulation::forwarding

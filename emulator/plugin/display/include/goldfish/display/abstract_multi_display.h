@@ -150,17 +150,13 @@ class IMultiDisplay : public LoopBoundCallbackSource<DisplayEvent> {
      *        to unfolded state first and then to other display mode afterwards;
      *        so it should not be run in qemu main thread, vcpu thread or event looper
      */
-    virtual void SetDisplayMode(uint32_t mode, uint32_t width, uint32_t height, uint32_t dpi,
-                                uint32_t guest_mode_id) = 0;
+    virtual void SetDisplayMode(sensors::PhysicalModel::DisplayMode mode, uint32_t width,
+                                uint32_t height, uint32_t dpi, uint32_t guest_mode_id) = 0;
 
     /**
      * @brief Gets the current display mode.
      */
-    virtual uint32_t GetDisplayMode() const = 0;
-
-    // Resizable AVD display modes (DisplayModeValue in emulator_controller.proto).
-    static constexpr uint32_t kDisplayModePhone = 0;
-    static constexpr uint32_t kDisplayModeFoldable = 1;
+    virtual sensors::PhysicalModel::DisplayMode GetDisplayMode() const = 0;
 
     /**
      * @brief Erases an IDisplay object from the managed collection and destroys it.

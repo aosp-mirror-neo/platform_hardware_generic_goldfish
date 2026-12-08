@@ -49,6 +49,28 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "terminate_self",
+    srcs = ["terminate_self.cc"],
+    hdrs = ["include/android/process/terminate_self.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "terminate_self_test",
+    size = "small",
+    srcs = ["terminate_self_test.cc"],
+    linkopts = select({
+        "@platforms//os:macos": ["-undefined error"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":terminate_self",
+        "//emulator/libs/test:googletest_main",
+    ],
+)
+
 cc_binary_with_manifest(
     name = "sleep_emu",
     srcs = ["sleep.cc"],
@@ -56,6 +78,8 @@ cc_binary_with_manifest(
     deps = [
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/flags:parse",
+        "@abseil-cpp//absl/time",
+        "@libuv",
     ],
 )
 
@@ -89,6 +113,8 @@ clang_tidy_test(
         ":process",
         ":sleep_emu",
         ":process_unittests",
+        ":terminate_self",
+        ":terminate_self_test",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

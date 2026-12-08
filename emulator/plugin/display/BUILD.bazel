@@ -17,6 +17,8 @@ cc_library(
     name = "image_writer_test_utils",
     testonly = True,
     hdrs = ["image_writer_test_utils.h"],
+    includes = ["."],
+    visibility = ["//emulator/plugin:__subpackages__"],
     deps = [
         "@abseil-cpp//absl/time",
     ],
@@ -122,6 +124,7 @@ cc_library(
         "//emulator/libs/async:async_api",
         "//emulator/libs/base",
         "//emulator/libs/display_pipeline:core",
+        "//emulator/libs/display_pipeline:cpu_pipeline",
         "//emulator/libs/eventing",
         "//emulator/libs/perfetto:init",
         "@abseil-cpp//absl/base:core_headers",
@@ -331,12 +334,14 @@ cc_test(
     visibility = ["//visibility:public"],
     deps = [
         ":display",
+        ":image_writer_test_utils",
         ":test-display",
         "//emulator/libs/archive:DequeArchive",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/async:libuv_event_loop",
         "//emulator/libs/async:threaded_event_loop",
         "//emulator/libs/display_pipeline:core",
+        "//emulator/libs/display_pipeline:cpu_pipeline",
         "//emulator/libs/hardware_config:fake_hardware_config",
         "//emulator/libs/sensors:physical_model",
         "//emulator/libs/status_macros:status_matcher_macros",
@@ -359,6 +364,28 @@ cc_test(
     ],
 )
 
+cc_binary_with_manifest(
+    name = "display_get_pixels_perf",
+    testonly = True,
+    srcs = ["display_get_pixels_perf.cc"],
+    tags = ["benchmark"],
+    deps = [
+        ":base",
+        ":image_writer_test_utils",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
+        "//emulator/libs/display_pipeline:core",
+        "//emulator/libs/display_pipeline:cpu_pipeline",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+        "@google_benchmark//:benchmark",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
 clang_tidy_test(
     name = "tidy",
     targets = [
@@ -375,6 +402,7 @@ clang_tidy_test(
         ":write_png_test",
         ":base",
         ":display",
+        ":display_get_pixels_perf",
         ":display_unittests",
     ],
     tidy_config_file = "//:clang_tidy_config",

@@ -1,6 +1,7 @@
 import argparse
 import os
 from pathlib import Path
+import posixpath
 import stat
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
+from emulator.tests import windows_pe_deps
 from python.runfiles import Runfiles
 
 ARGS = argparse.Namespace()
@@ -23,6 +25,9 @@ POSIX_MODE_SHIFT = 16
 POSIX_PERM_MASK = 0o777
 DEFAULT_EXEC_MODE = 0o755
 SHARED_LIB_SUFFIXES = (".dll", ".dylib", ".so")
+MACOS_FRAMEWORK_MARKER = ".app/Contents/Frameworks/"
+FRAMEWORK_DIR_SUFFIX = ".framework/"
+MAX_SYMLINK_DEPTH = 8
 LOADER_ENV_VARS = (
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
@@ -44,6 +49,81 @@ def find_symlinks(zf: zipfile.ZipFile) -> list[tuple[str, str]]:
     return symlinks
 
 
+def _resolve_archive_symlink(
+    link_name: str,
+    target: str,
+    framework_prefix: str,
+    symlink_map: dict[str, str],
+    all_entries: set[str],
+) -> bool:
+    """Returns True if a relative symlink resolves within framework_prefix to an archive entry."""
+    if (
+        not target
+        or target == "<unreadable>"
+        or target.startswith("/")
+        or "\\" in target
+    ):
+        return False
+
+    cur = posixpath.normpath(posixpath.join(posixpath.dirname(link_name), target))
+    for _ in range(MAX_SYMLINK_DEPTH):
+        if not cur.startswith(framework_prefix):
+            return False
+        parts = cur[len(framework_prefix) :].split("/")
+        prefix = framework_prefix.rstrip("/")
+        rewritten = False
+        for idx, part in enumerate(parts):
+            prefix = f"{prefix}/{part}"
+            if prefix in symlink_map:
+                sub_target = symlink_map[prefix]
+                if (
+                    not sub_target
+                    or sub_target == "<unreadable>"
+                    or sub_target.startswith("/")
+                    or "\\" in sub_target
+                ):
+                    return False
+                resolved_prefix = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(prefix), sub_target)
+                )
+                rest = "/".join(parts[idx + 1 :])
+                cur = (
+                    posixpath.normpath(posixpath.join(resolved_prefix, rest))
+                    if rest
+                    else resolved_prefix
+                )
+                rewritten = True
+                break
+        if not rewritten:
+            return cur in all_entries or f"{cur}/" in all_entries
+    return False
+
+
+def find_unexpected_symlinks(zf: zipfile.ZipFile) -> list[tuple[str, str]]:
+    """Returns (filename, link_target) for any symlink outside valid macOS .framework bundles."""
+    symlinks = find_symlinks(zf)
+    if not symlinks:
+        return []
+    all_entries = set(zf.namelist())
+    symlink_map = dict(symlinks)
+    unexpected: list[tuple[str, str]] = []
+    for filename, target in symlinks:
+        fw_idx = filename.find(FRAMEWORK_DIR_SUFFIX)
+        if (
+            MACOS_FRAMEWORK_MARKER not in filename
+            or fw_idx == -1
+            or not _resolve_archive_symlink(
+                filename,
+                target,
+                filename[: fw_idx + len(FRAMEWORK_DIR_SUFFIX)],
+                symlink_map,
+                all_entries,
+            )
+        ):
+            unexpected.append((filename, target))
+    return unexpected
+
+
 def find_missing_exec_bits(zf: zipfile.ZipFile) -> list[tuple[str, int]]:
     """Returns a list of (filename, mode) for binaries missing executable permission bits."""
     missing: list[tuple[str, int]] = []
@@ -55,7 +135,7 @@ def find_missing_exec_bits(zf: zipfile.ZipFile) -> list[tuple[str, int]]:
         if (
             info.filename in KNOWN_EXECUTABLES
             or info.filename.startswith("emulator/bin/")
-        ) and not info.filename.endswith("/"):
+        ) and not info.filename.endswith("/") and not info.filename.lower().endswith(".dll"):
             if not (mode & 0o111):
                 missing.append((info.filename, mode))
     return missing
@@ -165,21 +245,20 @@ class ReleaseZipTest(unittest.TestCase):
             )
 
     def test_does_not_contain_symlinks(self):
-        """Verifies that the release archive contains no symbolic links."""
+        """Verifies that the release archive contains no unexpected or dangling symbolic links."""
         self.assertNotEqual(
             ARGS.release_zip_path, "", msg="--release_zip_path must be provided"
         )
         zip_path = _resolve_path(ARGS.release_zip_path)
         with zipfile.ZipFile(zip_path) as zf:
-            symlinks = find_symlinks(zf)
+            symlinks = find_unexpected_symlinks(zf)
 
         if symlinks:
             sample = "\n  ".join(f"{name} -> {target}" for name, target in symlinks[:20])
             total = len(symlinks)
             suffix = f"\n  ... and {total - 20} more" if total > 20 else ""
             self.fail(
-                f"Release archive contains {total} symbolic link(s) "
-                f"(expected regular files only):\n  {sample}{suffix}"
+                f"Release archive contains {total} unexpected symbolic link(s):\n  {sample}{suffix}"
             )
 
     def test_executables_have_exec_bit(self):
@@ -263,6 +342,26 @@ class ReleaseZipTest(unittest.TestCase):
             ),
         )
 
+    def test_windows_pe_dll_dependencies(self):
+        """Verifies all non-OS DLL dependencies of Windows PE binaries are packaged."""
+        self.assertNotEqual(
+            ARGS.release_zip_path, "", msg="--release_zip_path must be provided"
+        )
+        zip_path = _resolve_path(ARGS.release_zip_path)
+        with zipfile.ZipFile(zip_path) as zf:
+            if not windows_pe_deps.has_windows_pe_files(zf):
+                return
+            missing = windows_pe_deps.find_missing_windows_dll_dependencies(
+                zf, allow_debug_crt=ARGS.allow_debug_crt
+            )
+
+        if missing:
+            self.fail(
+                "Windows PE binaries in release archive have missing or "
+                "misplaced DLL dependencies:\n  "
+                + "\n  ".join(missing)
+            )
+
 
 def parse_args():
     """Parses the test arguments, removing these from sys.argv."""
@@ -276,6 +375,11 @@ def parse_args():
     parser.add_argument(
         "--expected_path",
         help="Path to the list of expected files.",
+    )
+    parser.add_argument(
+        "--allow_debug_crt",
+        action="store_true",
+        help="Allow unpackaged MSVC debug CRT DLLs (/MDd) for debug builds.",
     )
     global ARGS
     ARGS, extra_args = parser.parse_known_args()

@@ -14,22 +14,32 @@
 
 #include "goldfish/display/display.h"
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include "android/goldfish/fake_hardware_config.h"
+#include "android/status/status_matcher_macros.h"
 #include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/deque_archive.h"
 #include "goldfish/async/libuv_event_loop.h"
@@ -40,6 +50,7 @@
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/devices/test_connector_registry.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/display/cpu_read_pipeline.h"
 #include "goldfish/display/frame.h"
 #include "goldfish/display/test/fake_multi_display.h"
 #include "goldfish/display/virtual_display.h"
@@ -47,6 +58,7 @@
 #include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "goldfish/sensors/physical_model.h"
 #include "goldfish/system/testing/fake_clocks.h"
+#include "image_writer_test_utils.h"
 
 using goldfish::async::EventLoop;
 using goldfish::display::Dimensions;
@@ -77,6 +89,60 @@ class DummySlot final : public Slot {
     Dimensions dims_;
 };
 
+constexpr size_t kRgbaBytesPerPixel = 4U;
+constexpr std::array<uint8_t, 8> kPngSignature = {
+    0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU,
+};
+
+struct RecordedRgbaReads {
+    absl::Mutex mutex;
+    std::vector<const uint8_t*> dst_ptrs ABSL_GUARDED_BY(mutex);
+
+    void Record(const uint8_t* ptr) {
+        const absl::MutexLock lock(mutex);
+        dst_ptrs.push_back(ptr);
+    }
+
+    std::vector<const uint8_t*> Snapshot() {
+        const absl::MutexLock lock(mutex);
+        return dst_ptrs;
+    }
+};
+
+class RecordingRgbaSlot final : public Slot {
+  public:
+    RecordingRgbaSlot(Dimensions dims, std::shared_ptr<RecordedRgbaReads> reads)
+            : dims_(dims)
+            , pixels_(goldfish::display::test_utils::MakeSyntheticScreenshot(
+                      dims.width, dims.height, static_cast<unsigned int>(kRgbaBytesPerPixel)))
+            , reads_(std::move(reads)) {}
+
+    Dimensions size() const override { return dims_; }
+
+  protected:
+    absl::Status DoReadInto(const ReadRequest& read, const ReadTarget& dst) const override {
+        const auto* rgba = std::get_if<goldfish::display::Rgba8888Target>(&dst);
+        if (rgba == nullptr) {
+            return absl::InvalidArgumentError(
+                    "RecordingRgbaSlot requires an Rgba8888Target destination; pass "
+                    "PixelFormat::kPng or PixelFormat::kRgba8888.");
+        }
+        const size_t row_bytes = static_cast<size_t>(read.output.width) * kRgbaBytesPerPixel;
+        const size_t stride = (rgba->plane.stride == 0U) ? row_bytes : rgba->plane.stride;
+        for (uint32_t y = 0U; y < read.output.height; ++y) {
+            std::memcpy(rgba->plane.data.data() + (static_cast<size_t>(y) * stride),
+                        pixels_.data() + (static_cast<size_t>(y) * row_bytes), row_bytes);
+        }
+        reads_->Record(rgba->plane.data.data());
+        return absl::OkStatus();
+    }
+
+  private:
+    Dimensions dims_;
+    std::vector<uint8_t> pixels_;
+    std::shared_ptr<RecordedRgbaReads> reads_;
+};
+
 // Test Display implementation for unit testing.
 class TestDisplay : public IDisplay {
   public:
@@ -94,6 +160,10 @@ class TestDisplay : public IDisplay {
     void Incoming() {
         frames()->PublishFrame(SlotLease(std::make_unique<DummySlot>(GetDimensions())),
                                absl::Now());
+    }
+
+    void PublishSlot(std::unique_ptr<const Slot> slot) {
+        frames()->PublishFrame(SlotLease(std::move(slot)), absl::Now());
     }
 };
 
@@ -590,22 +660,146 @@ TEST_F(DisplayTest, MultiDisplayImplLoadAndResetKeepGpuActiveDisplayConfigInSync
     goldfish::archive::DequeArchive saved_in_tablet;
     saved_in_tablet << uint32_t{0} << uint32_t{0} << false << uint32_t{2};
     ASSERT_TRUE(multi_display->Load(saved_in_tablet).ok());
-    EXPECT_EQ(multi_display->GetDisplayMode(), 2U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 2);
 
     multi_display->Reset();
-    EXPECT_EQ(multi_display->GetDisplayMode(), 0U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kPhone);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
 
     // A mode GoldfishGpu knows nothing about leaves the GPU's active config alone.
     goldfish::archive::DequeArchive saved_in_unknown_mode;
     saved_in_unknown_mode << uint32_t{0} << uint32_t{0} << false << uint32_t{3};
     ASSERT_TRUE(multi_display->Load(saved_in_unknown_mode).ok());
-    EXPECT_EQ(multi_display->GetDisplayMode(), 3U);
+    EXPECT_EQ(multi_display->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kDesktop);
     EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
 
     qemu_loop->RunAll();
     main_loop->RunAll();
+}
+
+TEST_F(DisplayTest, GetPixelsPngReusesScratchPoolBufferAcrossCalls) {
+    using ::absl_testing::StatusIs;
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+    using ::testing::ElementsAreArray;
+    using ::testing::HasSubstr;
+
+    constexpr uint32_t kWidth = 640U;
+    constexpr uint32_t kHeight = 360U;
+    constexpr size_t kRgbaBytes = static_cast<size_t>(kWidth) * kHeight * kRgbaBytesPerPixel;
+    constexpr int kSteadyStateCalls = 20;
+
+    TestDisplay display(loop_.get(), 0U, kWidth, kHeight);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(std::make_unique<RecordingRgbaSlot>(Dimensions{kWidth, kHeight}, reads));
+
+    size_t c_pixels = 0U;
+    absl::StatusOr<FrameInfo> probe = display.GetPixels(
+            PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+            ImageRotation::kRotation0, nullptr, &c_pixels);
+    EXPECT_THAT(probe,
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("Buffer too small")));
+    ASSERT_GT(c_pixels, kPngSignature.size());
+    EXPECT_EQ(goldfish::display::internal::GetScratchPoolStatsForTesting().on_loan, 0U);
+
+    for (int i = 0; i < kSteadyStateCalls; ++i) {
+        size_t out_bytes = c_pixels;
+        std::vector<uint8_t> png_out(out_bytes);
+        absl::StatusOr<FrameInfo> info = display.GetPixels(
+                PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                ImageRotation::kRotation0, png_out.data(), &out_bytes);
+        ASSERT_OK(info);
+        EXPECT_EQ(info->dimensions, (Dimensions{kWidth, kHeight}));
+        EXPECT_EQ(info->format, PixelFormat::kPng);
+        ASSERT_EQ(out_bytes, c_pixels);
+        EXPECT_THAT(absl::MakeConstSpan(png_out).subspan(0, kPngSignature.size()),
+                    ElementsAreArray(kPngSignature));
+    }
+
+    const std::vector<const uint8_t*> ptrs = reads->Snapshot();
+    ASSERT_EQ(ptrs.size(), static_cast<size_t>(kSteadyStateCalls) + 1U);
+    for (int i = 0; i < kSteadyStateCalls; ++i) {
+        EXPECT_EQ(ptrs[static_cast<size_t>(i) + 1U], ptrs[1]);
+    }
+
+    const auto stats = goldfish::display::internal::GetScratchPoolStatsForTesting();
+    EXPECT_EQ(stats.on_loan, 0U);
+    EXPECT_EQ(stats.free_count, 1U);
+    EXPECT_EQ(stats.free_bytes, kRgbaBytes);
+}
+
+TEST_F(DisplayTest, GetPixelsPngInvalidGeometrySkipsScratchAllocation) {
+    using ::absl_testing::StatusIs;
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+
+    constexpr uint32_t kFrameSide = 64U;
+    constexpr int kUpscaledSide = 128;
+    constexpr size_t kInitialOutBytes = 4096U;
+
+    TestDisplay display(loop_.get(), 0U, kFrameSide, kFrameSide);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(
+            std::make_unique<RecordingRgbaSlot>(Dimensions{kFrameSide, kFrameSide}, reads));
+
+    size_t c_pixels = kInitialOutBytes;
+    std::vector<uint8_t> png_out(c_pixels);
+    absl::StatusOr<FrameInfo> res =
+            display.GetPixels(PixelFormat::kPng, kUpscaledSide, kUpscaledSide,
+                              ImageRotation::kRotation0, png_out.data(), &c_pixels);
+    EXPECT_THAT(res, StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_TRUE(reads->Snapshot().empty());
+    EXPECT_EQ(goldfish::display::internal::GetScratchPoolStatsForTesting().on_loan, 0U);
+}
+
+TEST_F(DisplayTest, GetPixelsPngConcurrentReadersReturnAllPooledScratchBuffers) {
+    using ::goldfish::display::FrameInfo;
+    using ::goldfish::display::PixelFormat;
+    using ::testing::ElementsAreArray;
+
+    constexpr uint32_t kWidth = 160U;
+    constexpr uint32_t kHeight = 90U;
+    constexpr int kThreadCount = 4;
+    constexpr int kCallsPerThread = 8;
+
+    TestDisplay display(loop_.get(), 0U, kWidth, kHeight);
+    auto reads = std::make_shared<RecordedRgbaReads>();
+    display.PublishSlot(std::make_unique<RecordingRgbaSlot>(Dimensions{kWidth, kHeight}, reads));
+
+    size_t png_capacity = 0U;
+    (void)display.GetPixels(PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                            ImageRotation::kRotation0, nullptr, &png_capacity);
+    ASSERT_GT(png_capacity, kPngSignature.size());
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreadCount);
+    for (int t = 0; t < kThreadCount; ++t) {
+        workers.emplace_back([&display, png_capacity]() {
+            std::vector<uint8_t> png_out(png_capacity);
+            for (int i = 0; i < kCallsPerThread; ++i) {
+                size_t out_bytes = png_capacity;
+                absl::StatusOr<FrameInfo> info = display.GetPixels(
+                        PixelFormat::kPng, static_cast<int>(kWidth), static_cast<int>(kHeight),
+                        ImageRotation::kRotation0, png_out.data(), &out_bytes);
+                ASSERT_OK(info);
+                ASSERT_EQ(out_bytes, png_capacity);
+                EXPECT_THAT(absl::MakeConstSpan(png_out).subspan(0, kPngSignature.size()),
+                            ElementsAreArray(kPngSignature));
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    EXPECT_EQ(reads->Snapshot().size(), static_cast<size_t>(kThreadCount * kCallsPerThread) + 1U);
+    const auto stats = goldfish::display::internal::GetScratchPoolStatsForTesting();
+    EXPECT_EQ(stats.on_loan, 0U);
+    EXPECT_LE(stats.free_count, static_cast<size_t>(kThreadCount));
 }
 
 // Resizable AVDs: what MultiDisplayImpl::SetDisplayMode tells the guest, through the AVD's ADB
@@ -671,20 +865,21 @@ class DisplayModeAdbTest : public ::testing::Test {
 };
 
 TEST_F(DisplayModeAdbTest, Api35SelectsSurfaceFlingerConfigDensityAndOrientationOverAdb) {
+    using DisplayMode = ::goldfish::sensors::PhysicalModel::DisplayMode;
     SetUpAvd(35);
     // TABLET (mode 2) of a 3-mode table: guest mode id 2 - 2 = 0.
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, /*guest_mode_id=*/0);
+    multi_display_->SetDisplayMode(DisplayMode::kTablet, 1920, 1200, 240, /*guest_mode_id=*/0);
     EXPECT_THAT(WaitForCommands(3),
                 ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
                                        "wm density 240",
                                        "cmd window set-ignore-orientation-request true"));
 
     // Re-selecting the current mode sends nothing.
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    multi_display_->SetDisplayMode(DisplayMode::kTablet, 1920, 1200, 240, 0);
     EXPECT_EQ(CommandsAfter(absl::Milliseconds(100)).size(), 3U);
 
     // Back to PHONE: orientation requests are honored again.
-    multi_display_->SetDisplayMode(0, 1080, 2400, 420, 2);
+    multi_display_->SetDisplayMode(DisplayMode::kPhone, 1080, 2400, 420, 2);
     EXPECT_THAT(WaitForCommands(6),
                 ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
                                        "wm density 240",
@@ -696,7 +891,8 @@ TEST_F(DisplayModeAdbTest, Api35SelectsSurfaceFlingerConfigDensityAndOrientation
 
 TEST_F(DisplayModeAdbTest, Api36LeavesTheSurfaceFlingerConfigToSetDisplay) {
     SetUpAvd(36);
-    multi_display_->SetDisplayMode(1, 2208, 1840, 420, 1);
+    multi_display_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable, 2208,
+                                   1840, 420, 1);
     EXPECT_THAT(WaitForCommands(2),
                 ::testing::ElementsAre("wm density 420",
                                        "cmd window set-ignore-orientation-request true"));
@@ -704,9 +900,11 @@ TEST_F(DisplayModeAdbTest, Api36LeavesTheSurfaceFlingerConfigToSetDisplay) {
 
 TEST_F(DisplayModeAdbTest, NothingIsSentBeforeTheGuestBooted) {
     SetUpAvd(35, /*booted=*/false);
-    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    multi_display_->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet, 1920,
+                                   1200, 240, 0);
     EXPECT_TRUE(CommandsAfter(absl::Milliseconds(100)).empty());
-    EXPECT_EQ(multi_display_->GetDisplayMode(), 2U);
+    EXPECT_EQ(multi_display_->GetDisplayMode(),
+              ::goldfish::sensors::PhysicalModel::DisplayMode::kTablet);
 }
 
 namespace {
@@ -772,6 +970,10 @@ TEST(VirtualDisplayApi36Test, CapturesLiveGoldfishGpuFramesOffQemuLoopWithoutReb
     props->serial_number = 5554;
     ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
 
+    // Declare before qemu_loop so they outlive its worker thread on scope exit.
+    absl::Notification unblock_qemu;
+    absl::Notification qemu_blocked;
+    absl::Notification qemu_unblocked;
     auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
     auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
     TestConnectorRegistry registry;
@@ -792,17 +994,17 @@ TEST(VirtualDisplayApi36Test, CapturesLiveGoldfishGpuFramesOffQemuLoopWithoutReb
 
     // Block qemu_loop completely during capture to prove VirtualDisplay never
     // runs CaptureSurface / ReadColorBuffer on qemu_loop (under the QEMU BQL).
-    absl::Notification unblock_qemu;
-    absl::Notification qemu_blocked;
     ASSERT_TRUE(qemu_loop
                         ->Post([&] {
                             qemu_blocked.Notify();
                             unblock_qemu.WaitForNotification();
+                            qemu_unblocked.Notify();
                         })
                         .ok());
     qemu_blocked.WaitForNotification();
     absl::Cleanup release_qemu = [&] {
         if (!unblock_qemu.HasBeenNotified()) unblock_qemu.Notify();
+        qemu_unblocked.WaitForNotification();
     };
 
     auto multi_display = IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), nullptr);
@@ -975,4 +1177,78 @@ TEST(VirtualDisplayApi36Test, SnapshotLoadReplacesPreLoadDisplaysAndPreservesCol
     auto restored_frame = d1->WaitForFreshFrame(absl::Now() + absl::Seconds(2));
     ASSERT_TRUE(restored_frame.ok()) << restored_frame.status();
     EXPECT_EQ(ReadRgbaFromFrame(*restored_frame), post_restore_pixels);
+}
+
+TEST(VirtualDisplayApi36Test, MultiDisplaySyncsPhysicalModelDisplayMode) {
+    using ::goldfish::archive::DequeArchive;
+    using ::goldfish::async::LibuvEventLoop;
+    using ::goldfish::async::ThreadedEventLoop;
+    using ::goldfish::display::IMultiDisplay;
+    using ::goldfish::sensors::FoldablePostures;
+
+    auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+    props->hw_config.hw_resizable_configs =
+            "phone-0-1080-2400-420,foldable-1-2208-1840-420,tablet-2-1920-1200-240";
+    props->hw_config.hw_sensor_hinge = true;
+    props->hw_config.hw_sensor_hinge_count = 1;
+    props->hw_config.hw_sensor_hinge_type = 1;
+    props->hw_config.hw_sensor_hinge_resizable_config = 1;
+    props->hw_config.hw_sensor_hinge_ranges = "0-180";
+    props->hw_config.hw_sensor_hinge_defaults = "180";
+    props->hw_config.hw_sensor_hinge_areas = "1104-0-0-1840";
+    props->hw_config.hw_sensor_posture_list = "1, 2, 3";
+    props->hw_config.hw_sensor_hinge_angles_posture_definitions = "0-30, 30-150, 150-180";
+    ::goldfish::avd::FakeAvdUniverse avd(std::move(props));
+    auto& pm = avd.GetSensorsPhysicalModel();
+
+    auto main_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("main_loop"));
+    auto qemu_loop = ThreadedEventLoop::Create(LibuvEventLoop::Create("qemu_loop"));
+    auto multi_display =
+            IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), pm.GetFoldableConfig());
+
+    // Boots in PHONE mode (0): folding is inactive.
+    EXPECT_FALSE(pm.IsFoldableActive());
+
+    // Switching to FOLDABLE mode (1) activates folding.
+    multi_display->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kFoldable, 2208,
+                                  1840, 420, 1);
+    EXPECT_TRUE(pm.IsFoldableActive());
+    pm.SetTargetPosture(static_cast<float>(FoldablePostures::kClosed),
+                        PhysicalInterpolation::kStep);
+    multi_display->SetFolded(true);
+    EXPECT_TRUE(multi_display->IsFolded());
+
+    // Save snapshot while in FOLDABLE mode, then Reset() back to PHONE mode (0).
+    DequeArchive md_archive;
+    ASSERT_TRUE(multi_display->Save(md_archive).ok());
+
+    multi_display->Reset();
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Loading the FOLDABLE-mode snapshot re-activates folding.
+    ASSERT_TRUE(multi_display->Load(md_archive).ok());
+    EXPECT_TRUE(pm.IsFoldableActive());
+    EXPECT_TRUE(multi_display->IsFolded());
+
+    // Switching out of FOLDABLE mode while in a non-closed posture (kHalfOpened) resets
+    // posture and hinge angle to kOpened and clears folded state.
+    pm.SetTargetHingeAngle0(90.0F, PhysicalInterpolation::kStep);
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kHalfOpened);
+    multi_display->SetDisplayMode(::goldfish::sensors::PhysicalModel::DisplayMode::kTablet, 1920,
+                                  1200, 240, 2);
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
+    EXPECT_EQ(pm.GetFoldablePosture(), FoldablePostures::kOpened);
+
+    // Loading a snapshot saved with is_folded_=true in a non-foldable display mode clears
+    // is_folded_ instead of trapping the AVD folded.
+    multi_display->SetFolded(true);
+    ASSERT_TRUE(multi_display->IsFolded());
+    DequeArchive bad_phone_archive;
+    ASSERT_TRUE(multi_display->Save(bad_phone_archive).ok());
+    ASSERT_TRUE(multi_display->Load(bad_phone_archive).ok());
+    EXPECT_FALSE(pm.IsFoldableActive());
+    EXPECT_FALSE(multi_display->IsFolded());
 }

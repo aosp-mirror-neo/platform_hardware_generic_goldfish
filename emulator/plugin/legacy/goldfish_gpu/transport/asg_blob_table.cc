@@ -93,6 +93,12 @@ void AsgConsumerEntry::SetConsumer(void* value) {
     consumer = value;
 }
 
+bool AsgConsumerEntry::MarkExitingAndHasConsumer() {
+    absl::MutexLock lock(&mu);
+    exiting = true;
+    return consumer != nullptr;
+}
+
 void* AsgConsumerEntry::TakeConsumerForDestroy() {
     absl::MutexLock lock(&mu);
     exiting = true;
@@ -142,6 +148,17 @@ std::vector<std::shared_ptr<AsgConsumerEntry>> AsgBlobTable::Registered() const 
     for (const auto& [handle, entry] : by_handle_) {
         out.push_back(entry);
     }
+    return out;
+}
+
+std::vector<std::shared_ptr<AsgConsumerEntry>> AsgBlobTable::RegisteredAndRetired() const {
+    absl::MutexLock lock(&mu_);
+    std::vector<std::shared_ptr<AsgConsumerEntry>> out;
+    out.reserve(by_handle_.size() + retired_.size());
+    for (const auto& [handle, entry] : by_handle_) {
+        out.push_back(entry);
+    }
+    out.insert(out.end(), retired_.begin(), retired_.end());
     return out;
 }
 
@@ -279,7 +296,7 @@ absl::Status AsgBlobTable::LoadEntry(gfxstream::Renderer* renderer, uint32_t id,
 }
 
 void AsgBlobTable::PauseAll(gfxstream::Renderer& renderer) {
-    for (const auto& entry : Registered()) {
+    for (const auto& entry : RegisteredAndRetired()) {
         if (void* consumer = entry->GetConsumer(); consumer != nullptr) {
             renderer.addressSpaceGraphicsConsumerPreSave(consumer);
             absl::MutexLock lock(&entry->mu);
@@ -290,7 +307,7 @@ void AsgBlobTable::PauseAll(gfxstream::Renderer& renderer) {
 }
 
 void AsgBlobTable::WaitAllPaused(gfxstream::Renderer& renderer, gfxstream::Stream* sink) const {
-    for (const auto& entry : Registered()) {
+    for (const auto& entry : RegisteredAndRetired()) {
         if (void* consumer = entry->GetConsumer(); consumer != nullptr) {
             renderer.addressSpaceGraphicsConsumerSave(consumer, sink);
         }
@@ -298,7 +315,7 @@ void AsgBlobTable::WaitAllPaused(gfxstream::Renderer& renderer, gfxstream::Strea
 }
 
 void AsgBlobTable::ResumeAll(gfxstream::Renderer& renderer) {
-    for (const auto& entry : Registered()) {
+    for (const auto& entry : RegisteredAndRetired()) {
         if (void* consumer = entry->GetConsumer(); consumer != nullptr) {
             {
                 absl::MutexLock lock(&entry->mu);
@@ -339,12 +356,7 @@ void AsgBlobTable::SaveEntry(gfxstream::Renderer* renderer, uint32_t id,
 }
 
 void AsgBlobTable::MarkAllExiting() {
-    std::vector<std::shared_ptr<AsgConsumerEntry>> entries = Registered();
-    {
-        absl::MutexLock lock(&mu_);
-        entries.insert(entries.end(), retired_.begin(), retired_.end());
-    }
-    for (const auto& entry : entries) {
+    for (const auto& entry : RegisteredAndRetired()) {
         absl::MutexLock lock(&entry->mu);
         entry->exiting = true;
     }

@@ -20,6 +20,7 @@ cc_library(
         "//emulator/crashreport:crash_system",
         "//emulator/crashreport:crash_uploader",
         "//emulator/crashreport:log_sanitizer",
+        "//emulator/libs/config_dirs",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/memory",
@@ -45,6 +46,28 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "crash_report_manager_test",
+    size = "small",
+    srcs = ["crash_report_manager_test.cc"],
+    # buildifier: leave-alone
+    deps = select({
+        "@platforms//os:windows": ["@aemu//windows:compat-hdrs"],
+        "//conditions:default": [],
+    }) + [
+        ":tool_lib",
+        "//emulator/crashreport:crash_system",
+        "//emulator/crashreport:crash_uploader",
+        "//emulator/crashreport:minidump_test_helpers",
+        "//emulator/crashreport:undef_crashpad_logging_macros",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@crashpad//client",
+        "@crashpad//third_party/mini_chromium:base",
+        "@crashpad//util",
+    ],
+)
+
 cc_binary_with_manifest(
     name = "crashreport",
     srcs = ["crashreport.cc"],
@@ -57,6 +80,7 @@ cc_binary_with_manifest(
     deps = [
         ":tool_lib",
         "//emulator/crashreport/tool/breadcrumbs",
+        "//emulator/libs/config_dirs",
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/flags:usage",
@@ -79,7 +103,7 @@ py_binary(
         "ANDROID_EMU_CRASH_REPORTING_DATABASE": "/tmp/crash-report.db",
     },
     deps = [
-        "//emulator/tools:symbol_zipper",
         "@bazel_tools//tools/python/runfiles",
+        "@breakpad//symbol_tools:symbol_zipper",
     ],
 )

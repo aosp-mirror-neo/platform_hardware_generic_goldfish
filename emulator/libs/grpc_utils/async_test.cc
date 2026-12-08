@@ -73,6 +73,29 @@ TEST(LibraryTest, CustomObjectDestruction) {
     EXPECT_EQ(global_destructor_calls, 1);
 }
 
+TEST(LibraryTest, AcquireExistingUniquePtrAndNullPtr) {
+    Library<CustomObject> my_library;
+    global_destructor_calls = 0;
+
+    std::unique_ptr<CustomObject> null_obj;
+    EXPECT_EQ(my_library.Acquire(std::move(null_obj)), nullptr);
+    EXPECT_TRUE(my_library.WaitUntilLibraryIsClear(std::chrono::milliseconds(1)));
+
+    auto obj = my_library.Acquire(std::make_unique<CustomObject>());
+    ASSERT_NE(obj, nullptr);
+    int count = 0;
+    my_library.ForEach([&count](CustomObject* o) {
+        o->Nothing();
+        ++count;
+    });
+    EXPECT_EQ(count, 1);
+    EXPECT_EQ(global_destructor_calls, 0);
+
+    obj.reset();
+    EXPECT_EQ(global_destructor_calls, 1);
+    EXPECT_TRUE(my_library.WaitUntilLibraryIsClear(std::chrono::milliseconds(1)));
+}
+
 TEST(LibraryTest, ForeachInvocation) {
     Library<CustomObject> my_library;
 

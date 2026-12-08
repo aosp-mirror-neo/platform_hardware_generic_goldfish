@@ -24,12 +24,11 @@
 #include "absl/log/log.h"
 
 #include "goldfish/devices/cable/cable.h"
+#include "test_socket.h"
 
 using namespace std::literals;
 using namespace goldfish::devices::camera;
 
-using goldfish::devices::cable::ISocket;
-using goldfish::devices::cable::PlugPtr;
 using goldfish::devices::cable::SocketPtr;
 using goldfish::imaging::AndroidPixelFormat;
 using goldfish::imaging::ImageFormat;
@@ -58,6 +57,8 @@ struct TestGralloc : public IGrallocDetails {
         }
     };
 
+    GrallocType GetType() const override { return GrallocType::kVirtioGpu; }
+
     ImageFormat GetImageFormat(const AndroidPixelFormat apf) const override {
         switch (apf) {
         case AndroidPixelFormat::kRgba8888:
@@ -69,6 +70,12 @@ struct TestGralloc : public IGrallocDetails {
         default:
             return ImageFormat::kNone;
         }
+    }
+
+    bool IsRangeValid(const std::string_view handle_str, const size_t size) const override {
+        (void)handle_str;
+        (void)size;
+        return true;
     }
 
     int Transfer(const std::string_view handle_str, const ImageRef& img) const override {
@@ -85,24 +92,6 @@ struct TestGralloc : public IGrallocDetails {
     }
 
     mutable std::vector<ImageTransfer> mTransfers;
-};
-
-struct TestSocket : public ISocket {
-    void SendAsync(const void* str, size_t size) override {
-        data.append(static_cast<const char*>(str), size);
-    }
-
-    PlugPtr SwitchPlug(PlugPtr newPlug) override {
-        plug.swap(newPlug);
-        return newPlug;
-    }
-
-    PlugPtr UnplugImpl() override { return std::move(plug); }
-
-    bool send(const std::string_view data) { return plug->OnReceive(data.data(), data.size()); }
-
-    PlugPtr plug;
-    std::string data;
 };
 
 struct CameraDeviceTest : public ::testing::Test {

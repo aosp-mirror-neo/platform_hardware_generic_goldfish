@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "android/emulation/control/simple_async_grpc.h"
 
+#include <gmock/gmock.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
@@ -25,7 +26,11 @@
 #include <thread>
 #include <vector>
 
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
+
 #include "android/emulation/control/grpc_event_stream_support.h"
+#include "android/emulation/control/library.h"
 #include "emulator_controller.grpc.pb.h"
 #include "goldfish/eventing/event_sources.h"
 
@@ -758,6 +763,7 @@ class RealGrpcServerTest : public ::testing::Test {
         service_.read_fn = nullptr;
         service_.reader_done_fn = nullptr;
         service_.stream_clipboard_fn = nullptr;
+        service_.get_clipboard_fn = nullptr;
     }
 
     class TestService : public EmulatorController::CallbackService {
@@ -790,6 +796,24 @@ class RealGrpcServerTest : public ::testing::Test {
                 return stream_clipboard_fn(context, request);
             }
             return new GenericEventStreamWriter<ClipData>(&clipboard_source);
+        }
+
+        static constexpr char kClipboardText[] = "clipboard_text";
+
+        std::function<grpc::ServerUnaryReactor*(grpc::CallbackServerContext*, ClipData*)>
+                get_clipboard_fn;
+
+        // Answers with kClipboardText unless get_clipboard_fn is set.
+        grpc::ServerUnaryReactor* getClipboard(grpc::CallbackServerContext* context,
+                                               const google::protobuf::Empty* /*request*/,
+                                               ClipData* response) override {
+            if (get_clipboard_fn) {
+                return get_clipboard_fn(context, response);
+            }
+            response->set_text(kClipboardText);
+            auto* reactor = context->DefaultReactor();
+            reactor->Finish(grpc::Status::OK);
+            return reactor;
         }
     };
 
@@ -1503,6 +1527,281 @@ TEST(SimpleAsyncGrpcTest, SimpleServerLambdaWriterConcurrentWritesAndFinish) {
         EXPECT_EQ(writer->finish_called_count, 1);
 
         writer->OnDone();
+    }
+}
+
+class FakeUnaryReactor {
+  public:
+    virtual ~FakeUnaryReactor() = default;
+    virtual void OnDone(const ::grpc::Status& status) = 0;
+
+    void StartCall() { start_call_called = true; }
+
+    bool start_call_called = false;
+};
+
+TEST(SimpleAsyncGrpcTest, SimpleClientLambdaUnaryInvokesCallbackAndSelfDeletes) {
+    struct TestReq {
+        std::string query;
+    };
+    struct TestResp {
+        std::string payload;
+    };
+
+    auto context = std::make_shared<::grpc::ClientContext>();
+    std::weak_ptr<::grpc::ClientContext> weak_context = context;
+
+    auto move_only = std::make_unique<int>(42);
+    int captured_val = 0;
+    std::string received_payload;
+    ::grpc::StatusCode received_code = ::grpc::StatusCode::UNKNOWN;
+    // Runs when the reactor destroys the callback: the context must not have been released yet.
+    bool context_outlived_callback = false;
+    std::shared_ptr<void> on_callback_destroyed(
+            nullptr, [&](void*) { context_outlived_callback = !weak_context.expired(); });
+
+    auto* reactor = new SimpleClientLambdaUnary<TestReq, TestResp, FakeUnaryReactor>(
+            std::move(context), TestReq{"测试_🚀_é"},
+            [ptr = std::move(move_only), probe = std::move(on_callback_destroyed), &captured_val,
+             &received_payload, &received_code,
+             &weak_context](const ::grpc::Status& status, TestResp&& resp) mutable {
+                // Context must remain alive until after the completion callback returns.
+                EXPECT_FALSE(weak_context.expired());
+                captured_val = *ptr;
+                received_code = status.error_code();
+                received_payload = std::move(resp.payload);
+            });
+
+    EXPECT_NE(reactor->context(), nullptr);
+    EXPECT_EQ(reactor->request()->query, "测试_🚀_é");
+    reactor->response()->payload = "응답_✨";
+    reactor->StartCall();
+    EXPECT_TRUE(reactor->start_call_called);
+
+    reactor->OnDone(::grpc::Status::OK);
+    EXPECT_EQ(captured_val, 42);
+    EXPECT_EQ(received_code, ::grpc::StatusCode::OK);
+    EXPECT_EQ(received_payload, "응답_✨");
+    EXPECT_TRUE(context_outlived_callback);
+    EXPECT_TRUE(weak_context.expired());
+}
+
+TEST(SimpleAsyncGrpcTest, SimpleClientLambdaUnaryCreatesContextAndToleratesEmptyCallback) {
+    struct TestReq {
+        std::shared_ptr<int> token;
+    };
+    struct TestResp {};
+
+    auto token = std::make_shared<int>(7);
+    const std::weak_ptr<int> request_alive = token;
+    auto* reactor = new SimpleClientLambdaUnary<TestReq, TestResp, FakeUnaryReactor>(
+            nullptr, TestReq{std::move(token)}, {});
+
+    // A null context is replaced by a ClientContext that the reactor owns.
+    EXPECT_NE(reactor->context(), nullptr);
+    EXPECT_FALSE(request_alive.expired());
+
+    // The empty callback is skipped, and the reactor still deletes itself with its request.
+    reactor->OnDone(::grpc::Status::CANCELLED);
+    EXPECT_TRUE(request_alive.expired());
+}
+
+TEST(SimpleAsyncGrpcTest, SimpleClientUnaryCallExecutesAsyncAndRejectsInvalidArguments) {
+    struct TestReq {
+        int input = 0;
+    };
+    struct TestResp {
+        int output = 0;
+    };
+    struct FakeStub {
+        struct async_interface {  // NOLINT(readability-identifier-naming)
+            virtual ~async_interface() = default;
+            virtual void Compute(::grpc::ClientContext* ctx, const TestReq* req, TestResp* resp,
+                                 FakeUnaryReactor* reactor) {
+                EXPECT_NE(ctx, nullptr);
+                resp->output = req->input * 2;
+                pending_reactor = reactor;
+            }
+            FakeUnaryReactor* pending_reactor = nullptr;
+        };
+
+        virtual ~FakeStub() {
+            if (destroyed != nullptr) {
+                *destroyed = true;
+            }
+        }
+        virtual async_interface* async() {  // NOLINT(readability-identifier-naming)
+            ++async_calls;
+            return async_enabled ? &async_stub : nullptr;
+        }
+
+        bool async_enabled = true;
+        int async_calls = 0;
+        bool* destroyed = nullptr;
+        async_interface async_stub;
+    };
+    using FakeMethod = void (FakeStub::async_interface::*)(::grpc::ClientContext*, const TestReq*,
+                                                           TestResp*, FakeUnaryReactor*);
+
+    // 1. Async path: asks the stub for async() once, starts the call, and keeps the stub alive
+    //    until the completion callback has returned.
+    bool stub_destroyed = false;
+    auto async_stub = std::make_unique<FakeStub>();
+    async_stub->destroyed = &stub_destroyed;
+    auto* raw_stub = async_stub.get();
+    int async_result = 0;
+    SimpleClientUnaryCall(
+            std::move(async_stub), std::make_shared<::grpc::ClientContext>(), TestReq{21},
+            &FakeStub::async_interface::Compute,
+            [&async_result, &stub_destroyed](const ::grpc::Status& status, TestResp&& resp) {
+                EXPECT_TRUE(status.ok());
+                EXPECT_FALSE(stub_destroyed);
+                async_result = resp.output;
+            });
+    EXPECT_EQ(raw_stub->async_calls, 1);
+    ASSERT_NE(raw_stub->async_stub.pending_reactor, nullptr);
+    EXPECT_TRUE(raw_stub->async_stub.pending_reactor->start_call_called);
+    EXPECT_FALSE(stub_destroyed);
+    raw_stub->async_stub.pending_reactor->OnDone(::grpc::Status::OK);
+    EXPECT_EQ(async_result, 42);
+    EXPECT_TRUE(stub_destroyed);
+
+    // 2. A null stub, a null stub->async(), and a null async_method are each rejected with
+    //    INVALID_ARGUMENT before this call returns, with a message that names the argument.
+    ::grpc::Status null_stub_status = ::grpc::Status::OK;
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            nullptr, nullptr, TestReq{7}, &FakeStub::async_interface::Compute,
+            [&null_stub_status](const ::grpc::Status& status, TestResp&& /*resp*/) {
+                null_stub_status = status;
+            });
+    EXPECT_EQ(null_stub_status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(null_stub_status.error_message(), ::testing::HasSubstr("stub is null"));
+
+    auto no_async_stub = std::make_unique<FakeStub>();
+    no_async_stub->async_enabled = false;
+    ::grpc::Status no_async_status = ::grpc::Status::OK;
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            std::move(no_async_stub), nullptr, TestReq{7}, &FakeStub::async_interface::Compute,
+            [&no_async_status](const ::grpc::Status& status, TestResp&& /*resp*/) {
+                no_async_status = status;
+            });
+    EXPECT_EQ(no_async_status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(no_async_status.error_message(),
+                ::testing::HasSubstr("stub->async() returned null"));
+
+    const FakeMethod null_method = nullptr;
+    ::grpc::Status null_method_status = ::grpc::Status::OK;
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            std::make_unique<FakeStub>(), nullptr, TestReq{7}, null_method,
+            [&null_method_status](const ::grpc::Status& status, TestResp&& /*resp*/) {
+                null_method_status = status;
+            });
+    EXPECT_EQ(null_method_status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(null_method_status.error_message(), ::testing::HasSubstr("async_method is null"));
+
+    // An empty on_done is skipped on each rejection path.
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            nullptr, nullptr, TestReq{7}, &FakeStub::async_interface::Compute, {});
+    auto no_async_no_cb_stub = std::make_unique<FakeStub>();
+    no_async_no_cb_stub->async_enabled = false;
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            std::move(no_async_no_cb_stub), nullptr, TestReq{7},
+            &FakeStub::async_interface::Compute, {});
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            std::make_unique<FakeStub>(), nullptr, TestReq{7}, null_method, {});
+
+    // 3. Null context and empty callback on async path are safely handled
+    auto null_cb_async_stub = std::make_unique<FakeStub>();
+    auto* raw_null_cb_async = null_cb_async_stub.get();
+    SimpleClientUnaryCall<FakeStub, TestReq, TestResp, FakeUnaryReactor>(
+            std::move(null_cb_async_stub), nullptr, TestReq{7},
+            &FakeStub::async_interface::Compute, {});
+    ASSERT_NE(raw_null_cb_async->async_stub.pending_reactor, nullptr);
+    raw_null_cb_async->async_stub.pending_reactor->OnDone(::grpc::Status::OK);
+}
+
+// What the real-server SimpleClientUnaryCall tests share with gRPC threads. A test deletes it only
+// if it passed: after a wait has timed out, gRPC can still call back into it.
+struct UnaryCallState {
+    Library<grpc::ClientContext> contexts;
+    absl::Notification server_started;
+    absl::Notification server_cancelled;
+    absl::Notification client_done;
+    grpc::Status client_status;
+    ClipData client_response;
+};
+
+constexpr absl::Duration kUnaryCallWait = absl::Seconds(10);
+
+// The reactor overload of EmulatorController::getClipboard (there is a std::function one too).
+constexpr void (EmulatorController::StubInterface::async_interface::*kGetClipboard)(
+        grpc::ClientContext*, const google::protobuf::Empty*, ClipData*,
+        grpc::ClientUnaryReactor*) =
+        &EmulatorController::StubInterface::async_interface::getClipboard;
+
+TEST_F(RealGrpcServerTest, SimpleClientUnaryCallDeliversTheResponse) {
+    auto* state = new UnaryCallState();
+    SimpleClientUnaryCall(EmulatorController::NewStub(channel_), nullptr, google::protobuf::Empty(),
+                          kGetClipboard, [state](const grpc::Status& status, ClipData&& response) {
+                              state->client_status = status;
+                              state->client_response = std::move(response);
+                              state->client_done.Notify();
+                          });
+
+    ASSERT_TRUE(state->client_done.WaitForNotificationWithTimeout(kUnaryCallWait));
+    EXPECT_TRUE(state->client_status.ok()) << state->client_status.error_message();
+    EXPECT_EQ(state->client_response.text(), TestService::kClipboardText);
+    if (!HasFailure()) {
+        delete state;
+    }
+}
+
+TEST_F(RealGrpcServerTest, SimpleClientUnaryCallIsCancelledThroughLibrary) {
+    // Server side of getClipboard: never answers, and finishes only once the RPC is cancelled.
+    class PendingUntilCancelled : public grpc::ServerUnaryReactor {
+      public:
+        explicit PendingUntilCancelled(UnaryCallState* state) : state_(state) {}
+        void OnCancel() override {
+            state_->server_cancelled.Notify();
+            Finish(grpc::Status::CANCELLED);
+        }
+        void OnDone() override { delete this; }
+
+      private:
+        UnaryCallState* state_;
+    };
+
+    auto* state = new UnaryCallState();
+    service_.get_clipboard_fn = [state](grpc::CallbackServerContext*, ClipData*) {
+        auto* reactor = new PendingUntilCancelled(state);
+        state->server_started.Notify();
+        return reactor;
+    };
+
+    auto context = state->contexts.Acquire(std::make_unique<grpc::ClientContext>());
+    SimpleClientUnaryCall(EmulatorController::NewStub(channel_), context, google::protobuf::Empty(),
+                          kGetClipboard,
+                          [state](const grpc::Status& status, ClipData&& /*response*/) {
+                              state->client_status = status;
+                              state->client_done.Notify();
+                          });
+
+    // Cancel through the tracked context once the call is in flight; nothing else finishes it.
+    EXPECT_TRUE(state->server_started.WaitForNotificationWithTimeout(kUnaryCallWait));
+    state->contexts.ForEach([](grpc::ClientContext* tracked) { tracked->TryCancel(); });
+    ASSERT_TRUE(state->client_done.WaitForNotificationWithTimeout(kUnaryCallWait));
+    EXPECT_EQ(state->client_status.error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_TRUE(state->server_cancelled.WaitForNotificationWithTimeout(kUnaryCallWait));
+
+    // The caller's copy of the context stays valid whether or not the reactor has deleted itself
+    // yet, so cancelling the completed RPC again is harmless. Once the caller lets go as well, the
+    // library is clear: the reactor released its reference.
+    context->TryCancel();
+    context.reset();
+    EXPECT_TRUE(
+            state->contexts.WaitUntilLibraryIsClear(absl::ToChronoMilliseconds(kUnaryCallWait)));
+    if (!HasFailure()) {
+        delete state;
     }
 }
 

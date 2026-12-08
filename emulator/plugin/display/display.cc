@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 
+#include "goldfish/display/cpu_read_pipeline.h"
 #include "goldfish/display/write_png.h"
 
 namespace goldfish::display {
@@ -162,20 +164,25 @@ absl::StatusOr<FrameInfo> IDisplay::GetPixels(PixelFormat fmt, int width, int he
     Dimensions out_dims{0, 0};
 
     if (fmt == PixelFormat::kPng) {
-        std::vector<uint8_t> rgba;
-        auto dims = frame->ReadInto(
+        std::optional<ScratchBuffer> rgba;
+        absl::StatusOr<Dimensions> dims = frame->ReadInto(
                 req, [&](const ReadLayout& layout) -> absl::StatusOr<Rgba8888Target> {
-                    rgba.resize(layout.total_bytes);
-                    return Rgba8888Target{.plane = Plane{.data = absl::MakeSpan(rgba)}};
+                    rgba.emplace(AcquireScratchBuffer(layout.total_bytes));
+                    return Rgba8888Target{
+                        .plane = Plane{.data = absl::MakeSpan(rgba->data(), layout.total_bytes)}};
                 });
         if (!dims.ok()) {
             return dims.status();
         }
         out_dims = *dims;
         std::vector<uint8_t> png_bytes;
-        if (!write_png(4, static_cast<int>(out_dims.width), static_cast<int>(out_dims.height),
-                       rgba.data(), png_bytes)) {
-            return absl::UnavailableError("Failed to create PNG screenshot!");
+        const bool png_ok = write_png(4U, out_dims.width, out_dims.height, rgba->data(), png_bytes);
+        rgba.reset();
+        if (!png_ok) {
+            return absl::UnavailableError(absl::StrFormat(
+                    "Failed to encode PNG screenshot for display %u (%ux%u): libpng write "
+                    "failed; retry with kRgba8888 or kRgb888.",
+                    display_id_, out_dims.width, out_dims.height));
         }
         if (pixel == nullptr || *c_pixels < png_bytes.size()) {
             const size_t old = *c_pixels;

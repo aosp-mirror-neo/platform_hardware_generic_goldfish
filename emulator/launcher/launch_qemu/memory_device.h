@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,7 @@ class MemoryDevice : public Device {
     std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;
 
   private:
-    uint64_t mMemorySizeMiB;
+    uint64_t mMemorySizeMiB = 0;
 };
 
 }  // namespace android::goldfish

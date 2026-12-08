@@ -11,7 +11,7 @@
 | `FakeHardwareConfig` | `@goldfish//emulator/libs/hardware_config:fake_hardware_config` | `test/android/goldfish/fake_hardware_config.h` | Test double for `HardwareConfig` used in launcher and drive configuration tests. |
 | `MemoryConfig` | `@goldfish//emulator/libs/hardware_config:hardware_config` | `include/android/goldfish/memory_config.h`, `memory_config.cc` | Validates and calculates RAM and memory limits (`@goldfish//emulator/libs/hardware_config:memory_config_test`). |
 | `DeviceType` | `@goldfish//emulator/libs/hardware_config:device_type` | `include/android/goldfish/device_type.h` | Enum for device categories (Phone, TV, Wear, etc.). |
-| `ConfigDirs` | `//emulator/launcher:config_dirs` | `include/android/goldfish/config_dirs.h` | Helpers to locate SDK, AVD, and Discovery directories. |
+| `ConfigDirs` | `@goldfish//emulator/libs/config_dirs` | `include/android/goldfish/config_dirs.h` | Helpers to locate SDK, AVD, user configuration, and temporary directories. |
 
 ## Critical Infrastructure
 * **Hardware Config Generation (`data/hardware-properties.ini`):** Uses `tools/gen-hw-config.py` (`@goldfish//emulator/libs/hardware_config:gen-hw-config`) to process `emulator/libs/hardware_config/data/hardware-properties.ini` and generate `include/avd/hw-config-defs.h`.

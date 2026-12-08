@@ -23,7 +23,9 @@
 | **display** | Virtual display and Pixman framebuffer backend. | [Architecture](display/ARCHITECTURE.md) |
 | **audio** | QEMU guest audio capture and WebRTC audio bridge. | [Architecture](audio/ARCHITECTURE.md) |
 | **wasapi** | Windows WASAPI audio backend (`AudioMixengBackend`). | [Architecture](wasapi/ARCHITECTURE.md) |
-| **hal** | Hardware Abstraction Layer devices (GPS, Sensors, Camera, Vehicle, Multi-Display, virtio-gpu-gfxstream). | [Architecture](hal/ARCHITECTURE.md) |
+| **media** | Shared GPU-agnostic FFmpeg video decoder/encoder core for API <= 36 and API >= 37 transports. | [README](media/README.md) |
+| **hal** | Hardware Abstraction Layer devices (GPS, Sensors, Camera, Vehicle, Multi-Display, XR, virtio-gpu-gfxstream). | [Architecture](hal/ARCHITECTURE.md) |
+| **legacy** | Legacy API <= 36 devices (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `logcat_pipe`, `goldfish_gpu`, `common`). | [Architecture](legacy/ARCHITECTURE.md) |
 | **legacy/goldfish_gpu** | gfxstream renderer host for API <= 36 guests (`goldfish_pipe` / `goldfish_address_space` / `goldfish_sync` transport, snapshots). | [Architecture](legacy/goldfish_gpu/ARCHITECTURE.md) |
 
 ### Control & Management
@@ -34,3 +36,7 @@
 | **grpc** | Emulator Controller gRPC service. | [Architecture](grpc/ARCHITECTURE.md) |
 | **vminterface** | VM Control API (`VmOperations`). | [Architecture](vminterface/ARCHITECTURE.md) |
 | **system** | System abstractions (Time). | [Architecture](system/ARCHITECTURE.md) |
+
+## Temporary Directory Policy
+
+All temporary files created by emulator plugins must live under `AvdProperties::tmp_dir` (passed by the launcher via the `avdstart` device's `tmp_dir` QOM property). Do not read `ANDROID_TMP`, depend on `//emulator/libs/config_dirs`, or call OS temporary-directory APIs directly from plugin code. The launcher also sets `TMPDIR`, `TEMP`, and `TMP` in QEMU's child environment to the same private directory for upstream QEMU and third-party libraries.

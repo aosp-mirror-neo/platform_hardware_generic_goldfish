@@ -254,6 +254,20 @@ class FakeVirtioVsockBackend {
         }
     }
 
+    // Pushes a Guest -> Host RW transfer kicking the virtqueue after every
+    // packet (`packet_size` <= 64 KiB), matching real KVM ioeventfd wakes from
+    // Linux's virtio_transport_send_pkt_work.
+    void PushGuestToHostPerPacketKick(uint32_t host_port, const char* data, size_t total_size,
+                                      size_t packet_size, uint32_t guest_port) {
+        size_t offset = 0;
+        while (offset < total_size) {
+            const size_t step = std::min(packet_size, total_size - offset);
+            const size_t sent =
+                    PushGuestToHostWindowBatch(host_port, data + offset, step, guest_port);
+            offset += sent;
+        }
+    }
+
     uint32_t guest_rx_bytes() const { return guest_rx_bytes_; }
     uint64_t host_credit_updates() const { return host_credit_updates_; }
 
@@ -422,6 +436,64 @@ void BM_VsockGuestToHostDirect(benchmark::State& state) {
                             static_cast<int64_t>(payload_size));
 }
 
+// 3b. Guest -> Host with per-packet virtqueue kicks (64 KiB skb packets on
+// adb pull, or 24-byte A_OKAY replies on adb push).
+void BmVsockGuestToHostPerPacketKick(benchmark::State& state) {
+    const auto total_size = static_cast<size_t>(state.range(0));
+    const auto packet_size = static_cast<size_t>(state.range(1));
+    const std::vector<char> payload(total_size, 'G');
+
+    FakeVirtioVsockBackend backend;
+    auto* plug = new NoopPlug();
+    SocketPtr socket = Connect(kAdbGuestPort, PlugPtr(plug));
+    const uint32_t host_port = backend.AcceptLastConnectionRequest();
+
+    const uint64_t start_credits = backend.host_credit_updates();
+    for (auto _ : state) {
+        backend.PushGuestToHostPerPacketKick(host_port, payload.data(), payload.size(), packet_size,
+                                             kAdbGuestPort);
+    }
+
+    state.counters["credit_updates_per_iter"] =
+            benchmark::Counter(static_cast<double>(backend.host_credit_updates() - start_credits) /
+                                       static_cast<double>(state.iterations()),
+                               benchmark::Counter::kDefaults);
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                            static_cast<int64_t>(total_size));
+}
+
+// 3c. Bidirectional adb push round-trip: 64 KiB Host -> Guest WRTE followed by
+// 24-byte Guest -> Host A_OKAY ACK + virtqueue kick across 1 MiB.
+void BmVsockAdbPushWrteOkayRoundTrip(benchmark::State& state) {
+    constexpr size_t kTotalBytes = 1U << 20;
+    constexpr size_t kWrteChunkSize = 64U << 10;
+    constexpr size_t kOkaySize = 24U;
+    const std::vector<char> wrte_payload = MakeValidAdbPacket(kWrteChunkSize);
+    const std::vector<char> okay_reply(kOkaySize, 'K');
+
+    FakeVirtioVsockBackend backend;
+    auto* plug = new NoopPlug();
+    SocketPtr socket = Connect(kAdbGuestPort, PlugPtr(plug));
+    const uint32_t host_port = backend.AcceptLastConnectionRequest();
+
+    const uint64_t start_credits = backend.host_credit_updates();
+    for (auto _ : state) {
+        for (size_t sent = 0; sent < kTotalBytes; sent += kWrteChunkSize) {
+            socket->SendAsync(wrte_payload.data(), wrte_payload.size());
+            backend.AcknowledgeGuestRx(host_port);
+            backend.PushGuestToHostPerPacketKick(host_port, okay_reply.data(), okay_reply.size(),
+                                                 okay_reply.size(), kAdbGuestPort);
+        }
+    }
+
+    state.counters["credit_updates_per_mib"] =
+            benchmark::Counter(static_cast<double>(backend.host_credit_updates() - start_credits) /
+                                       static_cast<double>(state.iterations()),
+                               benchmark::Counter::kDefaults);
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                            static_cast<int64_t>(kTotalBytes));
+}
+
 // Helper HalPlug for benchmarking the full HalPlugFactory + MarshallingHalSocket
 // + HalPlugToIPlugAdapter pipeline used by vsock_port_fwd.cc (ADB forwarding).
 class BenchmarkHalPlug : public HalPlug {
@@ -558,6 +630,13 @@ BENCHMARK(BM_VsockHostToGuestStreamScaling)->Arg(0)->Arg(8)->Arg(32)->Arg(128);
 BENCHMARK(BM_VsockSmallPacketStreamScaling)->Arg(0)->Arg(8)->Arg(32)->Arg(128);
 
 BENCHMARK(BM_VsockGuestToHostDirect)->RangeMultiplier(4)->Range(4 << 10, 1 << 20);
+
+BENCHMARK(BmVsockGuestToHostPerPacketKick)
+        ->Args({1 << 20, 64 << 10})
+        ->Args({1 << 20, 16 << 10})
+        ->Args({1 << 20, 4 << 10});
+
+BENCHMARK(BmVsockAdbPushWrteOkayRoundTrip);
 
 BENCHMARK(BM_VsockGuestToHostHalPlugAdapter)
         ->RangeMultiplier(4)

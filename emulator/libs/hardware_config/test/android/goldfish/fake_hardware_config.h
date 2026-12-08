@@ -30,7 +30,7 @@ class FakeHardwareConfig {
         HardwareConfig hw;
         hw.hw_cpu_arch = "arm64";
         hw.hw_cpu_ncore = 4;
-        hw.hw_ramSize = 2048;
+        hw.hw_ramSize = 2048_MiB;
         hw.hw_screen = "multi-touch";
         hw.hw_mainKeys = false;
         hw.hw_trackBall = false;
@@ -100,7 +100,7 @@ class FakeHardwareConfig {
         hw.hw_initialOrientation = "portrait";
         hw.hw_camera_back = "virtualscene";
         hw.hw_camera_front = "emulated";
-        hw.vm_heapSize = 512;
+        hw.vm_heapSize = 512_MiB;
         hw.hw_sensors_light = true;
         hw.hw_sensors_pressure = true;
         hw.hw_sensors_humidity = true;

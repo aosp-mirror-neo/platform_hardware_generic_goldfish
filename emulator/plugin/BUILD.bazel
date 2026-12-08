@@ -44,9 +44,11 @@ cc_exported_shared_library(
         "//conditions:default": [],
     }) + [
         "//emulator/crashreport:breadcrumb",
+        "//emulator/crashreport:crash_annotations",
         "//emulator/crashreport:crash_reporter",
         "//emulator/crashreport:crash_system",
         "//emulator/crashreport:debug",
+        "//emulator/crashreport:log_sanitizer",
         "//emulator/libs/logging:color_log_sink",
         "//emulator/libs/perfetto:init",
         "//emulator/libs/perfetto:qemu_trace_bridge",
@@ -78,5 +80,6 @@ cc_exported_shared_library(
         "@abseil-cpp//absl/log:structured",
         "@qemu//:aemu_func_defs",
         "@qemu//:qemu-headers-exported",
+        "@qemu//:qemu-version-header",
     ],
 )

@@ -145,7 +145,8 @@ void AdbShellRunner::RunCommand(const std::shared_ptr<State>& state, size_t inde
         // gets to supersede this job before its next command.
         posted = state->loop->Post([state, next = index + 1]() { RunCommand(state, next, 0); },
                                    "AdbShellRunner::Next");
-    } else if (absl::IsUnauthenticated(status) || attempt + 1 >= job.retry.attempts) {
+    } else if (absl::IsUnauthenticated(status) || absl::IsDeadlineExceeded(status) ||
+               attempt + 1 >= job.retry.attempts) {
         Finish(state, status);
         return;
     } else {

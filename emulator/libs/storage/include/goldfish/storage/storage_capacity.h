@@ -163,12 +163,23 @@ class StorageCapacity {
     std::string String() const;
 
     /**
-     * @brief Parses a string representation of storage capacity.
+     * @brief Parses a string representation of storage capacity, treating bare
+     * numbers without a unit suffix as bytes.
      * @param str The string representation of storage capacity.
      * @return An absl::StatusOr containing the parsed storage capacity on
      * success, or an error status on failure.
      */
     static absl::StatusOr<StorageCapacity> Parse(std::string_view str);
+
+    /**
+     * @brief Parses a string representation of storage capacity, interpreting
+     * bare numbers without a unit suffix in `default_unit`.
+     * @param str The string representation of storage capacity.
+     * @param default_unit The unit assumed when `str` has no unit suffix.
+     * @return An absl::StatusOr containing the parsed storage capacity on
+     * success, or an error status on failure.
+     */
+    static absl::StatusOr<StorageCapacity> Parse(std::string_view str, Unit default_unit);
 
     // Comparison operators
     constexpr bool operator==(const StorageCapacity& rhs) const noexcept {

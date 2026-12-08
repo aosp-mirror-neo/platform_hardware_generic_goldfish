@@ -61,6 +61,8 @@ absl::Status ReadValue(archive::IReader& r, Location& val) {
                 absl::StrCat("Failed to load Location from snapshot: satellite count (",
                              loaded.satellites, ") is negative; expected >= 0."));
     }
+    // Snapshots don't store the signal switch, so keep its current position.
+    loaded.signal_enabled = val.signal_enabled;
     val = loaded;
     return absl::OkStatus();
 }

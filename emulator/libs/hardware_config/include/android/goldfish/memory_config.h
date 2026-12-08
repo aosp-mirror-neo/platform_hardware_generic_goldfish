@@ -13,13 +13,12 @@
 // limitations under the License.
 #pragma once
 
-#include <cstdint>
-
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
 #include "android/goldfish/device_type.h"
 #include "android/goldfish/hardware_config.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 
@@ -46,11 +45,11 @@ class MemoryConfig {
      * @param hw The hardware configuration.
      * @param api_level The API level of the AVD.
      * @param device_type The device type of the AVD.
-     * @return The minimum RAM size in megabytes, or an error status if the API level is
-     * unsupported.
+     * @return The minimum RAM size, or an error status if the API level is unsupported.
      */
-    static absl::StatusOr<int> CalculateMinimumRam(const HardwareConfig& hw, int api_level,
-                                                   DeviceType device_type);
+    static absl::StatusOr<StorageCapacity> CalculateMinimumRam(const HardwareConfig& hw,
+                                                               int api_level,
+                                                               DeviceType device_type);
 };
 
 }  // namespace android::goldfish

@@ -30,6 +30,7 @@
 #include "absl/time/time.h"
 
 #include "android/goldfish/vm_interface.h"
+#include "android/process/terminate_self.h"
 #include "fake_vm_operations.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "hypervisor_service.pb.h"
@@ -185,6 +186,7 @@ TEST_F(HypervisorServiceTest, StopVmRejectsUnsupportedMode) {
 }
 
 TEST_F(HypervisorServiceTest, StopVmTerminateKillsProcessImmediately) {
+#ifdef GTEST_HAS_DEATH_TEST
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     vm_operations_.SetRunState(EmuRunState::SaveVm);
 
@@ -193,8 +195,12 @@ TEST_F(HypervisorServiceTest, StopVmTerminateKillsProcessImmediately) {
     stop_req.set_reason("Integration test bailout");
     VmState state;
     ServerContext stop_ctx;
-    EXPECT_DEATH_IF_SUPPORTED((void)hypervisor_service_->StopVm(&stop_ctx, &stop_req, &state),
-                              "Integration test bailout");
+    EXPECT_EXIT((void)hypervisor_service_->StopVm(&stop_ctx, &stop_req, &state),
+                ::testing::ExitedWithCode(::android::base::kExitCodeTerminatedByRpc),
+                "Integration test bailout");
+#else
+    GTEST_SKIP() << "Death tests are not supported on this platform.";
+#endif
 }
 
 TEST_F(HypervisorServiceTest, StopVmCrashGeneratesCrashWithReason) {
@@ -307,8 +313,9 @@ TEST_F(HypervisorServiceTest, ListSnapshotsReportsAndFiltersCompatibility) {
     compatible_req.set_compatible_only(true);
     ListSnapshotsResponse compatible_resp;
     ServerContext compatible_ctx;
-    ASSERT_TRUE(hypervisor_service_->ListSnapshots(&compatible_ctx, &compatible_req, &compatible_resp)
-                        .ok());
+    ASSERT_TRUE(
+            hypervisor_service_->ListSnapshots(&compatible_ctx, &compatible_req, &compatible_resp)
+                    .ok());
     ASSERT_EQ(compatible_resp.snapshots_size(), 1);
     EXPECT_EQ(compatible_resp.snapshots(0).snapshot_id(), "current");
 

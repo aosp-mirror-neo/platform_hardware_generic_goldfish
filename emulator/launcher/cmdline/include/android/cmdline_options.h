@@ -166,6 +166,9 @@ OPT_PARAM(audio, "<backend>", "use specific audio backend")
 OPT_PARAM_OBSOLETE(radio, "<device>")
 OPT_PARAM(port, "<port>", "TCP port that will be used for the console")
 OPT_PARAM(ports, "<consoleport>,<adbport>", "TCP ports used for the console and adb bridge")
+OPT_PARAM(ports_search_range, "<start>,<end>",
+          "half-open TCP port range [start, end) searched for a free console port "
+          "(default 5554,5585)")
 OPT_PARAM(modem_simulator_port, "<port>", "TCP port that will be used for android modem simulator")
 OPT_PARAM(onion, "<image>", "use overlay PNG image over screen")
 OPT_PARAM(onion_alpha, "<%age>", "specify onion-skin translucency")
@@ -338,8 +341,10 @@ OPT_FLAG(no_mouse_reposition,
          "Do not reposition the mouse to emulator window center if mouse "
          "pointer gets out of the window.")
 
-OPT_FLAG(no_guest_angle, "Disable ANGLE as the guest system GLES driver.")
 OPT_FLAG(no_vulkan_composition, "Disable Vulkan host compositon.")
+OPT_FLAG(no_hw_video_decode,
+         "Decode and encode guest video (c2.goldfish.* codecs) on the host CPU instead of the "
+         "host GPU (VideoToolbox, D3D11VA/MF, NVDEC/NVENC, VAAPI).")
 
 OPT_PARAM(systemui_renderer, "<option list>",
           "Set guest side renderer backend. Available options: skiagl, skiavk, skiavkthreaded, "
@@ -422,7 +427,7 @@ OPT_FLAG(no_ethernet,
 OPT_PARAM(android_serialno, "<android serialno>",
           "Set customized android serial number. The value of this field must "
           "be encodable as 7-bit ASCII and match the regular expression "
-          "“^[a-zA-Z0-9._-,]+$”.")
+          "\"^[a-zA-Z0-9._,-]+$\".")
 OPT_PARAM(vmodule, "<vmodules>", "per-module log verbosity level.")
 
 OPT_FLAG(qemu_telnet, "enable qemu telnet monitor")
@@ -444,7 +449,7 @@ OPT_FLAG(no_netsim_modem, "disable netsim cellular modem and fall back to modem 
 OPT_FLAG(netsim_stdout, "send netsim output to stdout")
 OPT_PARAM(netsim_startup_timeout, "<timeout>",
           "set the netsimd startup timeout (e.g. 30s or 30000ms)")
-OPT_FLAG(fishtank_stdout, "send fishtank output to stdout")
+OPT_FLAG_OBSOLETE(fishtank_stdout)
 OPT_FLAG(verbose_grpc, "verbose grpc logging")
 OPT_FLAG(strict_snapshot_load, "fail if snapshot loading fails")
 

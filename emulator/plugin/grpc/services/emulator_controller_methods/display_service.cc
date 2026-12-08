@@ -20,10 +20,12 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -150,6 +152,7 @@ DisplayServiceImpl::DisplayServiceImpl(::goldfish::display::IMultiDisplay* displ
                 MakeScopedCallback(*posture_listener, [this](const FoldablePostures& posture) {
                     const bool is_closed = (posture == FoldablePostures::kClosed);
                     mMultiDisplay.SetFolded(is_closed);
+                    fold_state_changed_.FireEvent(is_closed);
 
                     fireDisplayConfigurationsChanged();
                     FirePostureNotification(posture);
@@ -260,6 +263,7 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
 
     ::goldfish::display::SharedDisplay display;
     const bool hw_sensor_hinge = ::goldfish::avd::GetAvd().Props().hw_config.hw_sensor_hinge;
+    const bool foldable_primary = hw_sensor_hinge && request->display() == 0;
     while (!context->IsCancelled()) {
         auto res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
         if (res.ok()) {
@@ -281,78 +285,213 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
         return AbslStatusToGrpcStatus(allocator.status());
     }
 
-    absl::Mutex wait_mu;
-    ::goldfish::display::FrameId latest_frame_id ABSL_GUARDED_BY(wait_mu) = 0;
-    ::goldfish::display::FrameId seen_frame_id ABSL_GUARDED_BY(wait_mu) = 0;
-    ImageRotation latest_rotation ABSL_GUARDED_BY(wait_mu) = display->GetRotation();
-    uint64_t aux_event_seq ABSL_GUARDED_BY(wait_mu) = 0;
-    uint64_t seen_aux_seq ABSL_GUARDED_BY(wait_mu) = 0;
-
-    auto bump_aux_seq = [&wait_mu, &aux_event_seq]() {
-        const absl::MutexLock lock(&wait_mu);
-        ++aux_event_seq;
+    struct DisplayFrameState {
+        ::goldfish::display::FrameId latest_frame_id = 0;
+        ::goldfish::display::FrameId seen_frame_id = 0;
+        ImageRotation latest_rotation = ImageRotation::kRotation0;
+        bool rotation_changed = false;
     };
-
-    auto listener = display->AddFrameListener(
-            [&wait_mu, &latest_frame_id, &latest_rotation, &aux_event_seq](const FrameEvent& ev) {
-                const absl::MutexLock lock(&wait_mu);
-                latest_frame_id = std::max(latest_frame_id, ev.frame_id);
-                if (ev.rotation != latest_rotation) {
-                    latest_rotation = ev.rotation;
-                    ++aux_event_seq;
-                }
-            });
-
-    struct AuxDisplayListener {
+    struct WatchedDisplay {
         std::shared_ptr<IDisplay> display;
         IDisplay::ScopedFrameListener listener;
     };
-    std::array<AuxDisplayListener, 2> aux_listeners;
-    if (hw_sensor_hinge) {
-        for (uint32_t id = 0; id < aux_listeners.size(); ++id) {
+
+    // Declare synchronization state before all callbacks and frame listeners so RAII destruction
+    // synchronously drains every callback before wait_mu or display_states are destroyed.
+    absl::Mutex wait_mu;
+    absl::flat_hash_map<uint32_t, DisplayFrameState> display_states ABSL_GUARDED_BY(wait_mu);
+    uint64_t fold_event_seq ABSL_GUARDED_BY(wait_mu) = 0;
+    uint64_t seen_fold_seq ABSL_GUARDED_BY(wait_mu) = 0;
+    bool displays_dirty ABSL_GUARDED_BY(wait_mu) = false;
+
+    absl::flat_hash_map<uint32_t, WatchedDisplay> watched;
+    constexpr uint32_t kFoldableDisplayCount = 2;
+
+    auto attach_display = [&](uint32_t id, std::shared_ptr<IDisplay> target) {
+        if (auto it = watched.find(id); it != watched.end() && it->second.display == target) {
+            return;
+        }
+        // Detach any replaced listener outside wait_mu to avoid lock inversion with DisplayFrames.
+        watched.erase(id);
+        const ImageRotation initial_rotation = target->GetRotation();
+        {
+            const absl::MutexLock lock(&wait_mu);
+            display_states[id] = DisplayFrameState{
+                .latest_frame_id = 0,
+                .seen_frame_id = 0,
+                .latest_rotation = initial_rotation,
+                .rotation_changed = false,
+            };
+        }
+        auto scoped_listener =
+                target->AddFrameListener([&wait_mu, &display_states, id](const FrameEvent& ev) {
+                    const absl::MutexLock lock(&wait_mu);
+                    auto it = display_states.find(id);
+                    if (it == display_states.end()) {
+                        return;
+                    }
+                    it->second.latest_frame_id = std::max(it->second.latest_frame_id, ev.frame_id);
+                    if (ev.rotation != it->second.latest_rotation) {
+                        it->second.latest_rotation = ev.rotation;
+                        it->second.rotation_changed = true;
+                    }
+                });
+        watched.emplace(id, WatchedDisplay{
+                                .display = std::move(target),
+                                .listener = std::move(scoped_listener),
+                            });
+    };
+
+    auto detach_display = [&](uint32_t id) {
+        watched.erase(id);
+        const absl::MutexLock lock(&wait_mu);
+        display_states.erase(id);
+    };
+
+    auto sync_foldable_displays = [&]() {
+        for (uint32_t id = 0; id < kFoldableDisplayCount; ++id) {
             if (auto screen = mMultiDisplay.GetDisplay(id); screen.ok()) {
-                if (auto aux_display = screen->lock(); aux_display && aux_display != display) {
-                    aux_listeners[id] = {
-                        .display = aux_display,
-                        .listener = aux_display->AddFrameListener(
-                                [&bump_aux_seq](const FrameEvent&) { bump_aux_seq(); }),
-                    };
+                if (auto target = screen->lock()) {
+                    attach_display(id, std::move(target));
+                    continue;
                 }
             }
+            detach_display(id);
         }
+    };
+
+    auto multi_display_sub =
+            foldable_primary
+                    ? MakeScopedCallback(mMultiDisplay,
+                                         [&wait_mu, &displays_dirty](
+                                                 const ::goldfish::display::DisplayEvent& ev) {
+                                             bool relevant = false;
+                                             if (ev.IsAddedEvent()) {
+                                                 if (auto added = ev.Display().lock()) {
+                                                     relevant = added->Id() < kFoldableDisplayCount;
+                                                 }
+                                             } else if (ev.IsDeletedEvent()) {
+                                                 relevant = ev.DisplayId() < kFoldableDisplayCount;
+                                             }
+                                             if (relevant) {
+                                                 const absl::MutexLock lock(&wait_mu);
+                                                 displays_dirty = true;
+                                             }
+                                         })
+                    : nullptr;
+
+    auto fold_sub = foldable_primary
+                            ? MakeScopedCallback(fold_state_changed_,
+                                                 [&wait_mu, &fold_event_seq](bool /*folded*/) {
+                                                     const absl::MutexLock lock(&wait_mu);
+                                                     ++fold_event_seq;
+                                                 })
+                            : nullptr;
+
+    if (foldable_primary) {
+        sync_foldable_displays();
+    } else {
+        attach_display(display->Id(), display);
     }
+
+    auto is_primary_removed = [&]() {
+        if (!foldable_primary) {
+            return display->AcquireLatestFrame().removed;
+        }
+        if (auto it = watched.find(0); it != watched.end()) {
+            return it->second.display->AcquireLatestFrame().removed;
+        }
+        return watched.empty() && display->AcquireLatestFrame().removed;
+    };
 
     bool first_time = true;
     bool retry = false;  // The last read failed in a way the next frame fixes.
-    uint64_t last_seq = 0;
-    uint64_t total_dropped = 0;
+    std::optional<uint32_t> last_sent_display_id;
+    FrameDropTracker drop_tracker;
     absl::Time last_frame_time = absl::Now();
     while (client_available && !context->IsCancelled()) {
-        if (display->AcquireLatestFrame().removed) {
+        if (is_primary_removed()) {
             return MakeStreamDisplayRemovedStatus(request->display());
         }
 
         constexpr auto kTimeToWaitForFrame = absl::Milliseconds(125);
         const bool retrying = std::exchange(retry, false);
-        bool frames_arrived = first_time;
+        bool woke_by_event = first_time;
+        bool wake_by_fold = false;
+        bool need_sync = false;
+        std::array<uint32_t, kFoldableDisplayCount> woken_displays{};
+        size_t woken_count = 0;
+
         if (!first_time || retrying) {
             const absl::MutexLock lock(&wait_mu);
             auto cond = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(wait_mu) {
-                return latest_frame_id > seen_frame_id || aux_event_seq > seen_aux_seq;
+                if (displays_dirty || fold_event_seq > seen_fold_seq) {
+                    return true;
+                }
+                for (const auto& [id, state] : display_states) {
+                    if (state.latest_frame_id > state.seen_frame_id || state.rotation_changed) {
+                        return true;
+                    }
+                }
+                return false;
             };
-            frames_arrived = wait_mu.AwaitWithTimeout(absl::Condition(&cond), kTimeToWaitForFrame);
-            seen_frame_id = std::max(seen_frame_id, latest_frame_id);
-            seen_aux_seq = aux_event_seq;
+            woke_by_event = wait_mu.AwaitWithTimeout(absl::Condition(&cond), kTimeToWaitForFrame);
+            wake_by_fold = fold_event_seq > seen_fold_seq;
+            seen_fold_seq = fold_event_seq;
+            need_sync = std::exchange(displays_dirty, false);
+            for (auto& [id, state] : display_states) {
+                const bool has_frame = state.latest_frame_id > state.seen_frame_id;
+                const bool has_rotation = std::exchange(state.rotation_changed, false);
+                if (has_frame || has_rotation) {
+                    state.seen_frame_id = std::max(state.seen_frame_id, state.latest_frame_id);
+                    if (woken_count < woken_displays.size()) {
+                        woken_displays[woken_count++] = id;
+                    }
+                }
+            }
         } else {
             const absl::MutexLock lock(&wait_mu);
-            seen_aux_seq = aux_event_seq;
+            seen_fold_seq = fold_event_seq;
+            need_sync = std::exchange(displays_dirty, false);
         }
 
-        if (display->AcquireLatestFrame().removed) {
+        bool should_read = first_time || retrying || wake_by_fold;
+        if (foldable_primary) {
+            auto active_res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
+            const bool active_unwatched = [&]() {
+                if (!active_res.ok()) {
+                    return false;
+                }
+                const auto it = watched.find((*active_res)->Id());
+                return it == watched.end() || it->second.display != *active_res;
+            }();
+            if (need_sync || active_unwatched) {
+                sync_foldable_displays();
+                active_res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
+            }
+            if (active_res.ok()) {
+                const uint32_t active_id = (*active_res)->Id();
+                if (last_sent_display_id.has_value() && *last_sent_display_id != active_id) {
+                    should_read = true;
+                }
+                for (size_t i = 0; i < woken_count; ++i) {
+                    if (woken_displays[i] == active_id) {
+                        should_read = true;
+                        break;
+                    }
+                }
+            } else if (woke_by_event) {
+                should_read = true;
+            }
+        } else if (woken_count > 0) {
+            should_read = true;
+        }
+
+        if (is_primary_removed()) {
             return MakeStreamDisplayRemovedStatus(request->display());
         }
 
-        if ((frames_arrived || first_time || retrying) && !context->IsCancelled()) {
+        if (should_read && !context->IsCancelled()) {
             auto status = getScreenshot(context, request, &reply, *allocator);
             // UNAVAILABLE: no frame yet, or a device reset or snapshot load
             // fenced the frame; a new one replaces it.
@@ -365,11 +504,15 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
                 return status;
             }
 
+            const uint32_t reply_display_id = reply.format().display();
+            const auto reply_seq = static_cast<::goldfish::display::FrameId>(reply.seq());
             {
                 const absl::MutexLock lock(&wait_mu);
-                seen_frame_id = std::max(seen_frame_id,
-                                         static_cast<::goldfish::display::FrameId>(reply.seq()));
+                if (auto it = display_states.find(reply_display_id); it != display_states.end()) {
+                    it->second.seen_frame_id = std::max(it->second.seen_frame_id, reply_seq);
+                }
             }
+            last_sent_display_id = reply_display_id;
             first_time = false;
             // The size of the image might change due to rotation or scaling.
 
@@ -381,14 +524,16 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
             bool empty_frame = reply.format().width() == 0;
             const uint64_t current_seq = reply.seq();
             if (TRACE_EVENT_CATEGORY_ENABLED("display")) {
-                if (last_seq != 0 && current_seq > last_seq + 1) {
-                    const uint64_t dropped = current_seq - last_seq - 1;
-                    total_dropped += dropped;
-                    TRACE_COUNTER("display", "dropped_frames", total_dropped);
+                const uint64_t prev_seq = drop_tracker.last_seq;
+                if (const uint64_t dropped =
+                            drop_tracker.RecordFrame(reply_display_id, current_seq);
+                    dropped > 0) {
+                    TRACE_COUNTER("display", "dropped_frames", drop_tracker.total_dropped);
                     TRACE_EVENT_INSTANT("display", "FrameDropped", "dropped_count", dropped,
-                                        "last_seq", last_seq, "current_seq", current_seq);
+                                        "last_seq", prev_seq, "current_seq", current_seq);
                 }
-                last_seq = current_seq;
+            } else if (drop_tracker.last_display_id.has_value()) {
+                drop_tracker.Reset();
             }
 
             if (!context->IsCancelled() && (!last_frame_was_empty || !empty_frame)) {
@@ -557,13 +702,12 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
             return AbslStatusToGrpcStatus(dims.status());
         }
         out_dims = *dims;
-        std::vector<uint8_t> png_bytes;
-        const bool png_ok =
-                needs_side_channel
-                        ? ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
-                                                         rgba->data(), png_bytes)
-                        : ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
-                                                         rgba->data(), *reply->mutable_image());
+        // Stage into *reply->mutable_image() even for MMAP: streamScreenshot
+        // reuses a single Image reply across frames, so clearing png_out after
+        // copying to SharedMemory keeps wire size 0 while retaining capacity.
+        std::string& png_out = *reply->mutable_image();
+        const bool png_ok = ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                           rgba->data(), png_out);
         rgba.reset();
         if (!png_ok) {
             return Status(grpc::StatusCode::INTERNAL,
@@ -573,11 +717,13 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
                                           display->Id(), out_dims.width, out_dims.height));
         }
         if (needs_side_channel) {
-            auto allocated_pixels = allocator(reply, png_bytes.size());
+            absl::StatusOr<uint8_t*> allocated_pixels = allocator(reply, png_out.size());
             if (!allocated_pixels.ok()) {
+                png_out.clear();
                 return AbslStatusToGrpcStatus(allocated_pixels.status());
             }
-            std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
+            std::memcpy(*allocated_pixels, png_out.data(), png_out.size());
+            png_out.clear();
         }
     } else {
         const ReadFormat read_fmt =
@@ -783,8 +929,9 @@ void DisplayServiceImpl::ApplyResizableConfig(
         const ::goldfish::parsing::ResizableDisplayConfig& config) {
     const uint32_t total_modes = static_cast<uint32_t>(resizable_configs_.size());
     const uint32_t guest_mode_id = total_modes - 1 - config.id;
-    ::goldfish::legacy::GetGoldfishGpu().SetDisplayActiveConfig(static_cast<int>(config.id));
-    mMultiDisplay.SetDisplayMode(config.id, config.width, config.height, config.dpi, guest_mode_id);
+    mMultiDisplay.SetDisplayMode(
+            static_cast<::goldfish::sensors::PhysicalModel::DisplayMode>(config.id), config.width,
+            config.height, config.dpi, guest_mode_id);
 }
 
 Status DisplayServiceImpl::setDisplayMode(ServerContext* context, const DisplayMode* request,

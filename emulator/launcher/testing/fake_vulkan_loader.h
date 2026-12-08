@@ -80,6 +80,7 @@ class FakeVulkanLoader : public ::goldfish::gvk::IMetaLoader {
     }
 
     size_t instances_created() const { return instances_created_.load(); }
+    uint32_t observed_instance_api_version() const { return observed_instance_api_version_.load(); }
     bool instance_destroyed() const {
         const size_t created = instances_created_.load();
         return created > 0 && created == instances_destroyed_.load();
@@ -102,8 +103,11 @@ class FakeVulkanLoader : public ::goldfish::gvk::IMetaLoader {
     }
 
   private:
-    VkInstance createInstance(const VkInstanceCreateInfo& /*create_info*/) const override
+    VkInstance createInstance(const VkInstanceCreateInfo& create_info) const override
             ABSL_LOCKS_EXCLUDED(obs_mu_) {
+        if (create_info.pApplicationInfo != nullptr) {
+            observed_instance_api_version_.store(create_info.pApplicationInfo->apiVersion);
+        }
         {
             const absl::MutexLock lock(obs_mu_);
             observed_vk_driver_files_ =
@@ -316,6 +320,7 @@ class FakeVulkanLoader : public ::goldfish::gvk::IMetaLoader {
     std::vector<FakePhysicalDevice> software_devices_;
     mutable std::atomic<size_t> instances_created_{0};
     mutable std::atomic<size_t> instances_destroyed_{0};
+    mutable std::atomic<uint32_t> observed_instance_api_version_{0};
     mutable absl::Mutex obs_mu_;
     mutable std::string observed_vk_driver_files_ ABSL_GUARDED_BY(obs_mu_);
     mutable std::string observed_vk_icd_filenames_ ABSL_GUARDED_BY(obs_mu_);

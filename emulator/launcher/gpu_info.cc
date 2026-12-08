@@ -91,6 +91,11 @@ std::string_view GetIcdJsonFilename(std::string_view vk_icd) {
 
 }  // namespace
 
+std::string FormatVulkanVersion(uint32_t version) {
+    return absl::StrFormat("%u.%u.%u", VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version),
+                           VK_API_VERSION_PATCH(version));
+}
+
 std::string_view GetHostVulkanIcd() {
 #if defined(__APPLE__)
     // Use KosmicKrisp as the default Vulkan ICD on macOS, allow changing to MoltenVK with an
@@ -158,13 +163,14 @@ std::vector<VulkanGpuDeviceInfo> ProbeVulkanGpuDevices(const std::filesystem::pa
 
     const uint32_t instance_version = loader->enumerateInstanceVersion();
     if (instance_version < VK_MAKE_API_VERSION(0, 1, 1, 0)) {
-        LOG(WARNING) << absl::StrFormat(
-                "Vulkan instance version too low: %d.%d.%d (expected >= 1.1.0)",
-                VK_API_VERSION_MAJOR(instance_version), VK_API_VERSION_MINOR(instance_version),
-                VK_API_VERSION_PATCH(instance_version));
+        LOG(WARNING) << absl::StrFormat("Vulkan instance version too low: %s (expected >= 1.1.0)",
+                                        FormatVulkanVersion(instance_version));
         return {};
     }
 
+    // Request the loader's reported instance version (matching
+    // VkDecoderGlobalState::on_vkCreateInstance) so portability ICDs such as MoltenVK do not clamp
+    // VkPhysicalDeviceProperties::apiVersion down to 1.1.0 when probing device capabilities.
     const VkApplicationInfo app_info = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
@@ -172,7 +178,7 @@ std::vector<VulkanGpuDeviceInfo> ProbeVulkanGpuDevices(const std::filesystem::pa
         .applicationVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
         .pEngineName = "android_emulator",
         .engineVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
-        .apiVersion = VK_MAKE_API_VERSION(0, 1, 1, 0),
+        .apiVersion = instance_version,
     };
 
     VkInstanceCreateInfo create_info = {

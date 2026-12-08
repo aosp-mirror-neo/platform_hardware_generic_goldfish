@@ -45,6 +45,7 @@ struct VSockFwdDev {
     void* forwarder_impl;
     OnVsockHostConnectFn on_connect;
     SnifferFactory data_sniffer_factory;
+    bool wait_for_boot;
 };
 
 void vsock_port_fwd_register_types(void);

@@ -22,11 +22,17 @@
 
 #include "android/goldfish/hardware_config.h"
 #include "android/status/status_matcher_macros.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::android::base::operator""_B;
+using ::android::base::operator""_GiB;
+using ::android::base::operator""_KiB;
+using ::android::base::operator""_MiB;
+using ::android::base::operator""_TiB;
 using ::testing::HasSubstr;
 
 class MemoryConfigTest : public ::testing::Test {
@@ -39,135 +45,149 @@ class MemoryConfigTest : public ::testing::Test {
         hw.hw_lcd_width = 1080;
         hw.hw_lcd_height = 1920;
         hw.hw_lcd_density = 420;
-        hw.hw_ramSize = 2048;
-        hw.vm_heapSize = 128;
+        hw.hw_ramSize = 2048_MiB;
+        hw.vm_heapSize = 128_MiB;
     }
 };
 
 TEST_F(MemoryConfigTest, Basic) {
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 21, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_EQ(hw.hw_ramSize, 1024);
+    EXPECT_EQ(hw.hw_ramSize, 1024_MiB);
 }
 
 TEST_F(MemoryConfigTest, Default) {
-    hw.hw_ramSize = 0;
+    hw.hw_ramSize = 0_B;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_EQ(hw.hw_ramSize, 2048);
+    EXPECT_EQ(hw.hw_ramSize, 2048_MiB);
+}
+
+TEST_F(MemoryConfigTest, SubMiBRamEnforcesMinimum) {
+    hw.hw_ramSize = 512_KiB;
+    ASSERT_OK(MemoryConfig::FinalizeRamAndHeapSize(hw, 21, DeviceType::kPhone));
+    EXPECT_EQ(hw.hw_ramSize, 1024_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api34Minimum) {
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 34, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    // Minimum for API 34 is 2560
-    EXPECT_EQ(hw.hw_ramSize, 2560);
+    // Minimum for API 34 is 2560 MiB
+    EXPECT_EQ(hw.hw_ramSize, 2560_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api34FoldableMinimum) {
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
     hw.hw_sensor_hinge = true;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 34, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    // Minimum for API 34 Foldable is 4096
-    EXPECT_EQ(hw.hw_ramSize, 4096);
+    // Minimum for API 34 Foldable is 4096 MiB
+    EXPECT_EQ(hw.hw_ramSize, 4096_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api34LargeScreenMinimum) {
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
     hw.hw_lcd_width = 2000;
     hw.hw_lcd_height = 2000;  // 4M pixels > 3M
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 34, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    // Minimum for API 34 Large Screen is 4096
-    EXPECT_EQ(hw.hw_ramSize, 4096);
+    // Minimum for API 34 Large Screen is 4096 MiB
+    EXPECT_EQ(hw.hw_ramSize, 4096_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api37Minimum) {
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 37, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    // Minimum for API 37 is 4096
-    EXPECT_EQ(hw.hw_ramSize, 4096);
+    // Minimum for API 37 is 4096 MiB
+    EXPECT_EQ(hw.hw_ramSize, 4096_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api37WearMinimumCappedAt2048) {
-    hw.hw_ramSize = 1536;
+    hw.hw_ramSize = 1536_MiB;
     hw.hw_lcd_width = 454;
     hw.hw_lcd_height = 454;
     hw.hw_lcd_density = 320;
     ASSERT_OK(MemoryConfig::FinalizeRamAndHeapSize(hw, 37, DeviceType::kWear));
-    EXPECT_EQ(hw.hw_ramSize, 2048);
-    EXPECT_EQ(hw.vm_heapSize, 512);
+    EXPECT_EQ(hw.hw_ramSize, 2048_MiB);
+    EXPECT_EQ(hw.vm_heapSize, 512_MiB);
 }
 
 TEST_F(MemoryConfigTest, Api30XrMinimumEnforces4096) {
-    hw.hw_ramSize = 2048;
+    hw.hw_ramSize = 2048_MiB;
     ASSERT_OK(MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kXr));
-    EXPECT_EQ(hw.hw_ramSize, 4096);
+    EXPECT_EQ(hw.hw_ramSize, 4096_MiB);
 }
 
 TEST_F(MemoryConfigTest, BasicHeapSize) {
-    hw.hw_ramSize = 2048;
+    hw.hw_ramSize = 2048_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
 
     // Exact values might depend on internal tables, but we expect it to increase.
-    EXPECT_GE(hw.vm_heapSize, 128);
-    EXPECT_LE(hw.vm_heapSize, 576);
+    EXPECT_GE(hw.vm_heapSize, 128_MiB);
+    EXPECT_LE(hw.vm_heapSize, 576_MiB);
 }
 
 TEST_F(MemoryConfigTest, SmallRamForcesSmallHeap) {
-    hw.hw_ramSize = 512;
-    hw.vm_heapSize = 256;
+    hw.hw_ramSize = 512_MiB;
+    hw.vm_heapSize = 256_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 21, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_GE(hw.vm_heapSize, 32);
+    EXPECT_GE(hw.vm_heapSize, 32_MiB);
 }
 
 TEST_F(MemoryConfigTest, HeapSizeIncreasesRam) {
     // If we have a large heap requirement, it should push up RAM.
-    hw.hw_ramSize = 64;
+    hw.hw_ramSize = 64_MiB;
     hw.hw_lcd_density = 640;  // XXXHDPI
     hw.hw_lcd_width = 2000;
     hw.hw_lcd_height = 3000;  // Large screen
 
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_GE(hw.hw_ramSize, hw.vm_heapSize * 2);
+    EXPECT_GE(hw.hw_ramSize, hw.vm_heapSize * 2ULL);
 }
 
 TEST_F(MemoryConfigTest, CappedHeapSize) {
-    hw.hw_ramSize = 8192;  // 8GB RAM
-    hw.vm_heapSize = 1024;
+    hw.hw_ramSize = 8_GiB;
+    hw.vm_heapSize = 1024_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    // Should be capped at 576
-    EXPECT_EQ(hw.vm_heapSize, 576);
+    // Should be capped at 576 MiB
+    EXPECT_EQ(hw.vm_heapSize, 576_MiB);
+}
+
+TEST_F(MemoryConfigTest, VeryLargeRamCapsHeapWithoutOverflow) {
+    hw.hw_ramSize = 2_TiB;
+    hw.vm_heapSize = 256_MiB;
+    ASSERT_OK(MemoryConfig::FinalizeRamAndHeapSize(hw, 34, DeviceType::kPhone));
+    EXPECT_EQ(hw.hw_ramSize, 2_TiB);
+    EXPECT_EQ(hw.vm_heapSize, 576_MiB);
 }
 
 TEST_F(MemoryConfigTest, LowDensitySmallHeap) {
-    hw.hw_ramSize = 1024;
+    hw.hw_ramSize = 1024_MiB;
     hw.hw_lcd_density = 120;  // LDPI
     hw.hw_lcd_width = 320;
     hw.hw_lcd_height = 480;
-    hw.vm_heapSize = 256;
+    hw.vm_heapSize = 256_MiB;
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 23, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_EQ(hw.vm_heapSize, 256);
+    EXPECT_EQ(hw.vm_heapSize, 256_MiB);
 }
 
 TEST_F(MemoryConfigTest, HighDensityLargeHeap) {
-    hw.hw_ramSize = 4096;
+    hw.hw_ramSize = 4_GiB;
     hw.hw_lcd_density = 640;  // XXXHDPI
     hw.hw_lcd_width = 1440;
     hw.hw_lcd_height = 2560;
-    hw.vm_heapSize = 32;  // Too small
+    hw.vm_heapSize = 32_MiB;  // Too small
     auto status = MemoryConfig::FinalizeRamAndHeapSize(hw, 30, DeviceType::kPhone);
     EXPECT_TRUE(status.ok());
-    EXPECT_GE(hw.vm_heapSize, 256);
+    EXPECT_GE(hw.vm_heapSize, 256_MiB);
 }
 
 TEST_F(MemoryConfigTest, XlargeScreenMinHeapByApiLevel) {
@@ -175,43 +195,48 @@ TEST_F(MemoryConfigTest, XlargeScreenMinHeapByApiLevel) {
     hw.hw_lcd_height = 3000;
     hw.hw_lcd_density = 420;  // ~8.58" diagonal -> LCD_SIZE_XLARGE
 
-    hw.hw_ramSize = 1024;
-    hw.vm_heapSize = 64;
+    hw.hw_ramSize = 1024_MiB;
+    hw.vm_heapSize = 64_MiB;
     EXPECT_TRUE(MemoryConfig::FinalizeRamAndHeapSize(hw, 23, DeviceType::kPhone).ok());
-    EXPECT_EQ(hw.vm_heapSize, 336);
+    EXPECT_EQ(hw.vm_heapSize, 336_MiB);
 
-    hw.hw_ramSize = 1024;
-    hw.vm_heapSize = 64;
+    hw.hw_ramSize = 1024_MiB;
+    hw.vm_heapSize = 64_MiB;
     EXPECT_TRUE(MemoryConfig::FinalizeRamAndHeapSize(hw, 22, DeviceType::kPhone).ok());
-    EXPECT_EQ(hw.vm_heapSize, 288);
+    EXPECT_EQ(hw.vm_heapSize, 288_MiB);
 
-    hw.hw_ramSize = 1024;
-    hw.vm_heapSize = 64;
+    hw.hw_ramSize = 1024_MiB;
+    hw.vm_heapSize = 64_MiB;
     EXPECT_TRUE(MemoryConfig::FinalizeRamAndHeapSize(hw, 21, DeviceType::kPhone).ok());
-    EXPECT_EQ(hw.vm_heapSize, 288);
+    EXPECT_EQ(hw.vm_heapSize, 288_MiB);
 }
 
 TEST_F(MemoryConfigTest, CalculateMinimumRam_ApiLevels) {
-    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 21, DeviceType::kPhone), IsOkAndHolds(1024));
-    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 26, DeviceType::kPhone), IsOkAndHolds(1536));
-    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 29, DeviceType::kPhone), IsOkAndHolds(2048));
-    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 34, DeviceType::kPhone), IsOkAndHolds(2560));
-    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 37, DeviceType::kPhone), IsOkAndHolds(4096));
+    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 21, DeviceType::kPhone),
+                IsOkAndHolds(1024_MiB));
+    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 26, DeviceType::kPhone),
+                IsOkAndHolds(1536_MiB));
+    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 29, DeviceType::kPhone),
+                IsOkAndHolds(2048_MiB));
+    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 34, DeviceType::kPhone),
+                IsOkAndHolds(2560_MiB));
+    EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 37, DeviceType::kPhone),
+                IsOkAndHolds(4096_MiB));
 }
 
 TEST_F(MemoryConfigTest, CalculateMinimumRam_DeviceType) {
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 30, DeviceType::kTv),
-                IsOkAndHolds(2048));  // API 30 requires 2048, which is > 1024
+                IsOkAndHolds(2048_MiB));  // API 30 requires 2048 MiB, which is > 1024 MiB
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 21, DeviceType::kTv),
-                IsOkAndHolds(1024));  // API 21 requires 1024
+                IsOkAndHolds(1024_MiB));  // API 21 requires 1024 MiB
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 21, DeviceType::kXr),
-                IsOkAndHolds(4096));  // XR requires 4096
+                IsOkAndHolds(4096_MiB));  // XR requires 4096 MiB
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 37, DeviceType::kWear),
-                IsOkAndHolds(2048));  // Wear capped at 2048 even for API 37
+                IsOkAndHolds(2048_MiB));  // Wear capped at 2048 MiB even for API 37
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 26, DeviceType::kWear),
-                IsOkAndHolds(1536));  // Wear retains lower min_ram for older APIs
+                IsOkAndHolds(1536_MiB));  // Wear retains lower min_ram for older APIs
     EXPECT_THAT(MemoryConfig::CalculateMinimumRam(hw, 37, DeviceType::kUnknown),
-                IsOkAndHolds(4096));  // Unknown falls back to API-level minimum
+                IsOkAndHolds(4096_MiB));  // Unknown falls back to API-level minimum
 }
 
 TEST_F(MemoryConfigTest, CalculateMinimumRam_ErrorOnLowApi) {

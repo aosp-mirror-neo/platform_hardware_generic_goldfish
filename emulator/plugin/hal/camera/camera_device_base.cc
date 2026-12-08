@@ -15,17 +15,17 @@
 
 #include "goldfish/devices/camera/camera_device_base.h"
 
+#include <utility>
+
 #include "absl/log/log.h"
 
 namespace goldfish::devices::camera {
 
 CameraDeviceBase::CameraDeviceBase(SocketPtr socket, void* imageProvider,
-                                   const CameraImageProviderVtbl& vtbl,
-                                   GrallocDetailsPtr grallocDetails)
+                                   const CameraImageProviderVtbl& vtbl)
         : CameraProtocolBase(std::move(socket))
         , mImageProvider(imageProvider)
-        , mImageProviderVtbl(vtbl)
-        , mGrallocDetails(std::move(grallocDetails)) {}
+        , mImageProviderVtbl(vtbl) {}
 
 CameraDeviceBase::~CameraDeviceBase() {
     (mImageProviderVtbl.dctor)(mImageProvider);
@@ -58,23 +58,6 @@ bool CameraDeviceBase::captureImpl(const CameraImageProviderCaptureOpts& opts,
 
 void CameraDeviceBase::stopCapturingImpl() const {
     (mImageProviderVtbl.stop)(mImageProvider);
-}
-
-ImageFormat CameraDeviceBase::getImageFormatFromAndroid(AndroidPixelFormat fmt) const {
-    return mGrallocDetails->GetImageFormat(fmt);
-}
-
-int CameraDeviceBase::imageSink(const CameraImageProviderStreamCaptureInfo& sci,
-                                const void* framebufferPtr, const size_t framebufferSize) const {
-    using imaging::ImageRef;
-    using imaging::Rect;
-
-    const CameraImageProviderStreamConfig& cfg = *sci.cfg;
-
-    return mGrallocDetails->Transfer(*static_cast<const std::string_view*>(sci.bufOpaque),
-                                     ImageRef(static_cast<ImageFormat>(cfg.format),
-                                              Rect<uint32_t>(cfg.size.width, cfg.size.height),
-                                              framebufferPtr, framebufferSize));
 }
 
 int CameraDeviceBase::imageSinkStatic(void* that, const CameraImageProviderStreamCaptureInfo* sci,

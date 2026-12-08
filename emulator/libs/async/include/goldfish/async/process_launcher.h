@@ -23,6 +23,8 @@
 
 namespace goldfish::async {
 
+// Handle to a launched child process. `Kill()` and destruction must run on the
+// owning event loop's thread (unless the loop has already shut down).
 class ManagedProcess {
   public:
     virtual ~ManagedProcess() = default;

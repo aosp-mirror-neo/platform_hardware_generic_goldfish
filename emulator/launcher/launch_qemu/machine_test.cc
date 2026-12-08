@@ -73,11 +73,13 @@ TEST(Machine, Basic_arm64) {
                 testing::ElementsAre(testing::Eq("-machine"), testing::Eq("goldfish-arm")));
 }
 
-TEST(Machine, LegacyGoldfishDevicesBelowApi37) {
+TEST(Machine, LegacyGoldfishDevicesBelowApi37WithoutMinigbm) {
+    using S = android_studio::EmulatorFeatureFlagState;
     auto launcher_path = std::filesystem::temp_directory_path();
     base::TestSystem sys(launcher_path);
 
     FakeEmulator emu;
+    emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
     EXPECT_CALL(emu.mock_avd(), Arch())
             .Times(1)
             .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
@@ -90,11 +92,50 @@ TEST(Machine, LegacyGoldfishDevicesBelowApi37) {
                                      testing::Eq("goldfish,goldfish-pipe=on,goldfish-sync=on")));
 }
 
+TEST(Machine, VirtioGpuWithMinigbmBelowApi37OmitsLegacyGoldfishDevices) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    auto launcher_path = std::filesystem::temp_directory_path();
+    base::TestSystem sys(launcher_path);
+
+    // API 34 (e.g. XR) with Minigbm uses virtio-gpu and virtio-vsock, so
+    // neither goldfish-pipe nor goldfish-sync should be attached.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(34));
+
+        Machine dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(testing::Eq("-machine"), testing::Eq("goldfish-arm")));
+    }
+
+    // Below API 31, virtio-vsock is unavailable so goldfish-pipe stays on for
+    // non-GPU HALs/ADB/logcat while legacy goldfish-sync stays off.
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, true);
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(30));
+
+        Machine dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(testing::Eq("-machine"),
+                                         testing::Eq("goldfish,goldfish-pipe=on")));
+    }
+}
+
 TEST(Machine, LegacyGoldfishEventsBelowApi29) {
+    using S = android_studio::EmulatorFeatureFlagState;
     auto launcher_path = std::filesystem::temp_directory_path();
     base::TestSystem sys(launcher_path);
 
     FakeEmulator emu28;
+    emu28.feature_flags().SetEnabledOverride(S::MINIGBM, false);
     EXPECT_CALL(emu28.mock_avd(), Arch())
             .Times(1)
             .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
@@ -109,6 +150,7 @@ TEST(Machine, LegacyGoldfishEventsBelowApi29) {
                     testing::Eq("goldfish,goldfish-pipe=on,goldfish-sync=on,goldfish-events=on")));
 
     FakeEmulator emu29;
+    emu29.feature_flags().SetEnabledOverride(S::MINIGBM, false);
     EXPECT_CALL(emu29.mock_avd(), Arch())
             .Times(1)
             .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));

@@ -17,10 +17,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from emulator.tools.symbol_zipper import (
+from python.runfiles import Runfiles
+from symbol_tools.symbol_zipper import (
     symbol_destination,
 )
-from python.runfiles import Runfiles
 
 
 def main():

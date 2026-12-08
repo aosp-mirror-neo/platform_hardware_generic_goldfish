@@ -3,6 +3,7 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_license//rules:license.bzl", "license")
+load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
 package(
     default_applicable_licenses = ["//emulator:license"],
@@ -67,6 +68,16 @@ cc_library(
     ],
 )
 
+# Flat O(1) slot index and active BAR-range table for virtio-gpu-gfxstream.
+# Pure C with no QEMU dependency so it can be unit-tested and benchmarked directly.
+cc_library(
+    name = "virtio_gpu_slot_index",
+    srcs = ["virtio_gpu_slot_index.c"],
+    hdrs = ["virtio_gpu_slot_index.h"],
+    linkstatic = True,
+    visibility = ["//visibility:private"],
+)
+
 # The virtio-gpu-gfxstream QEMU device (VirtIOGPU subclass) and its PCI transport.
 cc_library(
     name = "virtio_gpu_gfxstream",
@@ -80,6 +91,7 @@ cc_library(
     includes = ["include"],
     deps = [
         ":gfxstream_renderer",
+        ":virtio_gpu_slot_index",
         "@pixman//:pixman-1",
         "@qemu//:qemu-headers-exported",
     ],
@@ -100,6 +112,7 @@ cc_library(
     linkstatic = True,
     deps = [
         ":gfxstream_renderer",
+        ":virtio_gpu_slot_index",
         "@pixman//:pixman-1",
         "@qemu//:qemu-headers-exported",
     ],
@@ -232,14 +245,39 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "virtio_gpu_slot_index_test",
+    size = "small",
+    srcs = ["virtio_gpu_slot_index_test.cc"],
+    deps = [
+        ":virtio_gpu_slot_index",
+        "//emulator/libs/test:googletest_main",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_binary_with_manifest(
+    name = "virtio_gpu_slot_index_perf",
+    srcs = ["virtio_gpu_slot_index_perf.cc"],
+    tags = ["benchmark"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":virtio_gpu_slot_index",
+        "@google_benchmark//:benchmark",
+    ],
+)
+
 clang_tidy_test(
     name = "tidy",
     targets = [
         ":gfxstream_backend_loader",
         ":gfxstream_renderer",
+        ":virtio_gpu_slot_index",
         ":virtio_gpu_glue",
         ":gfxstream_backend_loader_fake_test",
         ":gfxstream_renderer_test",
+        ":virtio_gpu_slot_index_test",
+        ":virtio_gpu_slot_index_perf",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

@@ -24,7 +24,10 @@ cc_library(
     ],
     deps = select({
         "@platforms//os:windows": ["//emulator/libs/windows:win32_utils"],
-        "//conditions:default": [],
+        "//conditions:default": [
+            "//emulator/libs/file:scoped_fd",
+            "//emulator/libs/system:eintr_wrapper",
+        ],
     }) + [
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",

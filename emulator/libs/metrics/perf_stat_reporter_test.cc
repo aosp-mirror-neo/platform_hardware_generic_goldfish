@@ -21,9 +21,12 @@
 #include "android/goldfish/fake_hardware_config.h"
 #include "android/goldfish/hardware_config.h"
 #include "goldfish/async/testing/test_event_loop.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace goldfish::metrics {
 
+using android::base::operator""_B;
+using android::base::operator""_MiB;
 using android::base::TestSystem;
 using android_studio::AndroidStudioEvent;
 using android_studio::EmulatorPerformanceStats;
@@ -38,7 +41,7 @@ TEST(PerfStatReporterTest, FillPerformanceStats) {
     test_system.SetProcessTimes(times);
 
     auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
-    hw.hw_ramSize = 1024;  // 1GB
+    hw.hw_ramSize = 1024_MiB;  // 1GB
 
     auto main_loop = TestEventLoop::Create();
     std::vector<goldfish::async::EventLoop*> vcpu_loops;
@@ -66,7 +69,7 @@ TEST(PerfStatReporterTest, FillPerformanceStats) {
 TEST(PerfStatReporterTest, FillMemUsageComplete) {
     TestSystem test_system("/tmp");
     auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
-    hw.hw_ramSize = 512;
+    hw.hw_ramSize = 512_MiB;
 
     auto main_loop = TestEventLoop::Create();
     std::vector<goldfish::async::EventLoop*> vcpu_loops;
@@ -111,7 +114,7 @@ TEST(PerfStatReporterTest, FillCpuUsageWithVCpus) {
 TEST(PerfStatReporterTest, FillPerfStatsRamSizeZero) {
     TestSystem test_system("/tmp");
     auto hw = android::goldfish::FakeHardwareConfig::GetHwConfig();
-    hw.hw_ramSize = 0;
+    hw.hw_ramSize = 0_B;
 
     auto main_loop = TestEventLoop::Create();
     std::vector<goldfish::async::EventLoop*> vcpu_loops;

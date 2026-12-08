@@ -15,6 +15,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -37,6 +38,11 @@ class ServiceForwarderImpl final : public ServiceForwarder::Service {
 
     // Thread-safe lookup for a service URI.
     std::optional<Endpoint> GetEndpoint(const std::string& service_uri) const;
+
+    // Removes the forwarding rule for `service_uri` if its registered target
+    // matches `expected_target`. Returns true if an entry was removed.
+    bool RemoveEndpointIfTargetMatches(std::string_view service_uri,
+                                       std::string_view expected_target);
 
   private:
     mutable absl::Mutex mutex_;

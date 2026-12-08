@@ -20,7 +20,7 @@
 
 #include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/absl_status_translate.h"
-#include "android/process/process.h"
+#include "android/process/terminate_self.h"
 
 namespace android {
 namespace emulation {
@@ -33,17 +33,15 @@ Status VmServiceImpl::setVmState(const VmRunState& request) {
         return AbslStatusToGrpcStatus(vm_->Reset());
     case VmRunState::SHUTDOWN:
         return AbslStatusToGrpcStatus(vm_->Shutdown());
-    case VmRunState::TERMINATE: {
+    case VmRunState::TERMINATE:
         LOG(ERROR) << "Received request to terminate the emulator process immediately. No "
                       "cleanup will be performed.";
-        android::base::Process::Me()->Terminate();
-    }; break;
+        android::base::TerminateCurrentProcessImmediate(android::base::kExitCodeTerminatedByRpc);
     case VmRunState::INTERNAL_ERROR: {
         constexpr std::string_view kCrashReason =
                 "Crash requested via EmulatorController.setVmState";
         LOG(ERROR) << "Received request to crash the emulator process: " << kCrashReason;
         ::android::crashreport::CrashReporter::Get().Die(kCrashReason);
-        break;
     }
     case VmRunState::PAUSED:
         return AbslStatusToGrpcStatus(vm_->Pause());
@@ -61,9 +59,7 @@ Status VmServiceImpl::setVmState(const VmRunState& request) {
                                    " (", static_cast<int>(state),
                                    "): expected START, STOP, PAUSED, RUNNING, "
                                    "RESET, RESTART, SHUTDOWN, TERMINATE, or INTERNAL_ERROR."));
-    };
-
-    return Status::OK;
+    }
 }
 
 Status VmServiceImpl::getVmState(VmRunState* reply) {
