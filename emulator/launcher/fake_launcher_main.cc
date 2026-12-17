@@ -18,8 +18,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "foo" && std::string(argv[2]) == "bar") {
         return 43;
     }
-    if (argc == 3 && std::string(argv[1]) == "-no-window" &&
-        std::string(argv[2]) == "-qt-hide-window") {
+    if (argc == 2 && std::string(argv[1]) == "-qt-hide-window") {
         return 44;
     }
     return 42;
