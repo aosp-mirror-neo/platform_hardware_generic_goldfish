@@ -33,7 +33,6 @@
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
 #include "emulator_controller.pb.h"
-#include "goldfish/discovery/emulator_advertisement.h"
 #include "gsm_commands.h"
 #include "screen_record_commands.h"
 #include "snapshot_commands.h"
@@ -1306,9 +1305,7 @@ LegacyConsoleBridge::SharedClient() const {
         ASSIGN_OR_RETURN(client_, client_provider_());
         return client_;
     }
-    ASSIGN_OR_RETURN(const auto advertisement,
-                     discovery::EmulatorAdvertisement::Create(discovery_directory_));
-    ASSIGN_OR_RETURN(client_, ConsoleContext::CreateClient(port_, advertisement));
+    ASSIGN_OR_RETURN(client_, ConsoleContext::CreateClient(port_, discovery_directory_));
     return client_;
 }
 

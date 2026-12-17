@@ -211,18 +211,16 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_Succeeds) {
 
     auto checker = [](fs::path my_file, fs::path discovery_file) { return true; };
 
-    auto ad = goldfish::discovery::EmulatorAdvertisement::Create(tmpDir.path(), checker);
-    ASSERT_THAT(ad, IsOk());
-
     // Write fake advertisement manually with random PID to avoid self-filtering
     fs::path fake_ad_file = tmpDir.path() / absl::StrFormat("pid_%d.ini", std::rand());
     ASSERT_THAT(android::base::file::CreatePrivateFileExclusive(fake_ad_file,
                                                                 "name=test-emu\ngrpc.port=8554\n"),
                 IsOk());
 
-    auto clientOrStatus = EmulatorGrpcClientBuilder()
-                                  .ForDiscoveredEmulator({{"name", "test-emu"}}, *ad)
-                                  .BuildBlocking();
+    auto clientOrStatus =
+            EmulatorGrpcClientBuilder()
+                    .ForDiscoveredEmulator({{"name", "test-emu"}}, tmpDir.path(), checker)
+                    .BuildBlocking();
     ASSERT_THAT(clientOrStatus, IsOk());
     auto client = std::move(*clientOrStatus);
     ASSERT_NE(client, nullptr);
@@ -234,18 +232,16 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_NoMatch_Fails) {
 
     auto checker = [](fs::path my_file, fs::path discovery_file) { return true; };
 
-    auto ad = goldfish::discovery::EmulatorAdvertisement::Create(tmpDir.path(), checker);
-    ASSERT_THAT(ad, IsOk());
-
     // Write fake advertisement manually with random PID to avoid self-filtering
     fs::path fake_ad_file = tmpDir.path() / absl::StrFormat("pid_%d.ini", std::rand());
     ASSERT_THAT(android::base::file::CreatePrivateFileExclusive(fake_ad_file,
                                                                 "name=test-emu\ngrpc.port=8554\n"),
                 IsOk());
 
-    auto clientOrStatus = EmulatorGrpcClientBuilder()
-                                  .ForDiscoveredEmulator({{"name", "other-emu"}}, *ad)
-                                  .BuildBlocking();
+    auto clientOrStatus =
+            EmulatorGrpcClientBuilder()
+                    .ForDiscoveredEmulator({{"name", "other-emu"}}, tmpDir.path(), checker)
+                    .BuildBlocking();
 
     EXPECT_FALSE(clientOrStatus.ok());
 }

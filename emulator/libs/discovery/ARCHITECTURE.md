@@ -7,7 +7,8 @@
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `EmulatorAdvertisement` | `:emulator_advertisement` | `include/goldfish/discovery/emulator_advertisement.h` | Parses and writes discovery `.ini` files for active emulator processes. |
+| `EmulatorAdvertisement` | `:emulator_advertisement` | `include/goldfish/discovery/emulator_advertisement.h` | RAII owner for an emulator's `pid_<pid>.ini` file and `<pid>/` JWK directory (removes and garbage-collects on destruction). |
+| `DiscoverRunningEmulators` / `DiscoverEmulatorWithProperties` | `:emulator_advertisement` | `include/goldfish/discovery/emulator_advertisement.h` | Read-only free functions for querying active emulator discovery files without constructing an RAII advertiser. |
 | `BuildDiscoveryCmdline`, `EncodeCmdlineTags`, `DecodeCmdlineTags` | `:discovery_cmdline` | `include/goldfish/discovery/discovery_cmdline.h` | Encodes/decodes repeatable `-tag` metadata and builds the quoted discovery `cmdline` string. |
 
 ## Critical Infrastructure
@@ -16,8 +17,7 @@
 * **Process Lifecycle Binding:** Discovery files are removed upon clean shutdown or cleaned up on stale PID detection.
 
 ## Dependencies
-* **Filesystem & Config:** `//emulator/libs/ini_file`, `//emulator/libs/system`.
-* **Networking:** `//emulator/libs/sockets`.
+* **Filesystem & Config:** `//emulator/libs/file`, `//emulator/libs/ini_file`, `//emulator/libs/process`.
 * **Abseil:** `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`.
 
 ## Threading Model

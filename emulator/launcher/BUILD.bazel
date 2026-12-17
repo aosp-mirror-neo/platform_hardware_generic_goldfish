@@ -1064,7 +1064,6 @@ cc_library(
         "//emulator/libs/async:libuv_signal_handlers",
         "//emulator/libs/async:libuv_sockets",
         "//emulator/libs/cpu",
-        "//emulator/libs/discovery:emulator_advertisement",
         "//emulator/libs/file",
         "//emulator/libs/file:file_lock",
         "//emulator/libs/grpc_client",
