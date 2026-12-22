@@ -162,7 +162,6 @@ cc_library(
         ":line_command_handler",
         ":snapshot_commands",
         ":telnet_auth",
-        "//emulator/libs/discovery:emulator_advertisement",
         "//emulator/libs/grpc_client",
         "//emulator/libs/grpc_utils:absl_translate",
         "//emulator/libs/metrics",

@@ -1625,8 +1625,7 @@ static void help_tag(stralloc_t* out) {
            " recorded in order as \"-tag\" \"<value>\" pairs in the running emulator\n"
            " discovery file cmdline.\n"
            " AVDs that run on the legacy emulator do not record the tag. For those,\n"
-           " including -tag Studio also adds -qt-hide-window while keeping -no-window\n"
-           " unchanged.\n\n");
+           " including -tag Studio replaces -no-window with -qt-hide-window.\n\n");
 }
 
 #define help_no_skin NULL          // NOLINT(readability-identifier-naming)

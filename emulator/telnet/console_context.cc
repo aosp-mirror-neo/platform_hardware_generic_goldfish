@@ -34,10 +34,10 @@ namespace goldfish::telnet {
 using android::goldfish::IniFile;
 
 absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
-ConsoleContext::CreateClient(int port, const discovery::EmulatorAdvertisement& advertisement) {
+ConsoleContext::CreateClient(int port, const std::filesystem::path& discovery_directory) {
     auto client = android::emulation::control::EmulatorGrpcClientBuilder()
                           .ForDiscoveredEmulator({{"port.serial", std::to_string(port)}},
-                                                 advertisement)
+                                                 discovery_directory)
                           .BuildBlocking();
     if (!client.ok()) {
         LOG(ERROR) << "Failed to build gRPC client for emulator on serial port " << port << ": "
@@ -69,16 +69,12 @@ ConsoleContext::Client() {
         return client_;
     }
 
-    ASSIGN_OR_RETURN(const auto advertisement,
-                     discovery::EmulatorAdvertisement::Create(discovery_directory_));
-    ASSIGN_OR_RETURN(client_, CreateClient(port_, advertisement));
+    ASSIGN_OR_RETURN(client_, CreateClient(port_, discovery_directory_));
     return client_;
 }
 
 absl::StatusOr<std::vector<std::filesystem::path>> ConsoleContext::DiscoverRunningEmulators() {
-    ASSIGN_OR_RETURN(const auto advertisement,
-                     discovery::EmulatorAdvertisement::Create(discovery_directory_));
-    return advertisement.DiscoverRunningEmulators();
+    return discovery::DiscoverRunningEmulators(discovery_directory_);
 }
 
 absl::StatusOr<DiscoveredEmulator> ConsoleContext::DiscoverEmulatorWithProperties(

@@ -221,26 +221,26 @@ TEST(TrampolineTest, translateQemu2ArgsLeavesArgsUnchangedWithoutTag) {
                 ElementsAre("@wear_avd", "-no-window", "-tags", "Studio", "-tagStudio"));
 }
 
-TEST(TrampolineTest, translateQemu2ArgsAddsQtHideWindowForStudioTagAndKeepsNoWindow) {
+TEST(TrampolineTest, translateQemu2ArgsReplacesNoWindowWithQtHideWindowForStudioTag) {
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "Studio"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-tag", "Studio"}),
                 ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args({"-tag", "Studio", "-no-window", "@wear_avd", "-no-window"}),
-                ElementsAre("-no-window", "@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     // Avoid duplicating -qt-hide-window when already present before or after -tag.
     EXPECT_THAT(
             TranslateQemu2Args({"@wear_avd", "-qt-hide-window", "-no-window", "-tag", "Studio"}),
-            ElementsAre("@wear_avd", "-qt-hide-window", "-no-window"));
+            ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(
             TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "Studio", "-qt-hide-window"}),
-            ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+            ElementsAre("@wear_avd", "-qt-hide-window"));
     // A trailing dangling -tag after a valid pair is left untouched without reading out of bounds.
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "Studio", "-tag"}),
-                ElementsAre("@wear_avd", "-no-window", "-tag", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-tag", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args(
                         {"@wear_avd", "-no-window", "-tag", "Studio", "-tag", "-qemu", "-cpu"}),
-                ElementsAre("@wear_avd", "-no-window", "-tag", "-qt-hide-window", "-qemu", "-cpu"));
+                ElementsAre("@wear_avd", "-tag", "-qt-hide-window", "-qemu", "-cpu"));
 }
 
 TEST(TrampolineTest, translateQemu2ArgsStripsNonStudioTagAndKeepsNoWindow) {
@@ -261,32 +261,35 @@ TEST(TrampolineTest, translateQemu2ArgsStripsNonStudioTagAndKeepsNoWindow) {
 TEST(TrampolineTest, translateQemu2ArgsMatchesAnyStudioTagAmongRepeatedTags) {
     EXPECT_THAT(TranslateQemu2Args(
                         {"@wear_avd", "-no-window", "-tag", "experimental", "-tag", "Studio"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args(
                         {"@wear_avd", "-no-window", "-tag", "Studio", "-tag", "experimental"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "Studio", "-tag", ""}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args(
                         {"@wear_avd", "-no-window", "-tag", "a", "-tag", "Studio", "-tag", "b"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     // Tag values that look like flags are consumed as values, not parsed as options.
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "-no-window"}),
                 ElementsAre("@wear_avd", "-no-window"));
     EXPECT_THAT(TranslateQemu2Args(
+                        {"@wear_avd", "-no-window", "-tag", "-no-window", "-tag", "Studio"}),
+                ElementsAre("@wear_avd", "-qt-hide-window"));
+    EXPECT_THAT(TranslateQemu2Args(
                         {"@wear_avd", "-no-window", "-tag", "-qt-hide-window", "-tag", "Studio"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "-tag", "-tag", "Studio"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window"));
+                ElementsAre("@wear_avd", "-qt-hide-window"));
 }
 
 TEST(TrampolineTest, translateQemu2ArgsStopsAtQemuPassthrough) {
-    // Arguments after -qemu (including -tag) are passed verbatim; inserted -qt-hide-window precedes
-    // -qemu.
+    // Arguments after -qemu (including -tag and -no-window) are passed verbatim; inserted
+    // -qt-hide-window precedes -qemu.
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-tag", "Studio", "-qemu", "-tag",
                                     "Keep", "-no-window", "-append", "foo=bar"}),
-                ElementsAre("@wear_avd", "-no-window", "-qt-hide-window", "-qemu", "-tag", "Keep",
-                            "-no-window", "-append", "foo=bar"));
+                ElementsAre("@wear_avd", "-qt-hide-window", "-qemu", "-tag", "Keep", "-no-window",
+                            "-append", "foo=bar"));
     // A -tag Studio appearing only after -qemu does not trigger translation.
     EXPECT_THAT(TranslateQemu2Args({"@wear_avd", "-no-window", "-qemu", "-tag", "Studio"}),
                 ElementsAre("@wear_avd", "-no-window", "-qemu", "-tag", "Studio"));
@@ -294,7 +297,7 @@ TEST(TrampolineTest, translateQemu2ArgsStopsAtQemuPassthrough) {
     EXPECT_THAT(
             TranslateQemu2Args(
                     {"@wear_avd", "-no-window", "-tag", "Studio", "-qemu", "-qt-hide-window"}),
-            ElementsAre("@wear_avd", "-no-window", "-qt-hide-window", "-qemu", "-qt-hide-window"));
+            ElementsAre("@wear_avd", "-qt-hide-window", "-qemu", "-qt-hide-window"));
 }
 
 TEST(TrampolineDeathTest, trampolineToQemu2TranslatesStudioTagBeforeExec) {

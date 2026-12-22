@@ -532,7 +532,7 @@ void grpc_realize(DeviceState* dev, Error** errp) {
                    std::string(advertiser.status().message()).c_str());
         return;
     }
-    config->advertiser = std::make_unique<EmulatorAdvertisement>(*std::move(advertiser));
+    config->advertiser = *std::move(advertiser);
     auto cred_conf = GetCredConf(*config);
     if (!cred_conf.ok()) {
         LOG(ERROR) << "failed to load grpc credentials config: " << cred_conf.status();

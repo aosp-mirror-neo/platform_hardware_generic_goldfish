@@ -33,9 +33,11 @@ bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldf
  * Scans arguments up to the first `-qemu` separator (passing `-qemu` and all subsequent
  * arguments verbatim). Strips every `-tag <value>` pair so unmodified legacy `qemu-now` does
  * not reject it; a trailing `-tag` with no following value before `-qemu` is left untouched.
- * Leaves `-no-window` untouched. If any `-tag <value>` pair before `-qemu` has value `Studio`,
- * ensures `-qt-hide-window` is present before `-qemu` without duplicating it. When no
- * `-tag <value>` pair appears before `-qemu`, returns @p args unchanged.
+ * If any `-tag <value>` pair before `-qemu` has value `Studio`, strips `-no-window` before
+ * `-qemu` and ensures `-qt-hide-window` is present without duplicating it (keeping legacy
+ * `qemu-now` on the Qt binary with host GPU rather than the headless binary). For non-`Studio`
+ * tags, leaves `-no-window` untouched. When no `-tag <value>` pair appears before `-qemu`,
+ * returns @p args unchanged.
  *
  * @param args Launcher command-line arguments (excluding `argv[0]`).
  * @return Translated argument list suitable for legacy `emulator`.

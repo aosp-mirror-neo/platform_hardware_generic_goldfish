@@ -79,6 +79,7 @@ bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldf
 std::vector<std::string> TranslateQemu2Args(const std::vector<std::string>& args) {
     constexpr std::string_view kTagFlag = "-tag";
     constexpr std::string_view kStudioTag = "Studio";
+    constexpr std::string_view kNoWindowFlag = "-no-window";
     constexpr std::string_view kQtHideWindowFlag = "-qt-hide-window";
     constexpr std::string_view kQemuFlag = "-qemu";
 
@@ -115,6 +116,9 @@ std::vector<std::string> TranslateQemu2Args(const std::vector<std::string>& args
     for (size_t i = 0; i < scan_end; ++i) {
         if (args[i] == kTagFlag && i + 1 < scan_end) {
             ++i;
+            continue;
+        }
+        if (has_studio_tag && args[i] == kNoWindowFlag) {
             continue;
         }
         translated.push_back(args[i]);

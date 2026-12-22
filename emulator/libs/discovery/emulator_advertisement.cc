@@ -16,23 +16,33 @@
 
 #include <sys/stat.h>
 
-#include <cstdio>
+#include <cstddef>
 #include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/strip.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/goldfish/ini_file.h"
 #include "android/process/process.h"
+#include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_atomic.h"
+#include "goldfish/parsing/from_chars.h"
 
 namespace goldfish::discovery {
 
@@ -42,53 +52,123 @@ using android::base::Process;
 using android::goldfish::IniFile;
 namespace file = android::base::file;
 
+namespace {
+
+constexpr std::string_view kDiscoveryPrefix = "pid_";
+constexpr std::string_view kDiscoverySuffix = ".ini";
+constexpr std::string_view kDiscoveryTempSuffix = ".ini.tmp";
+constexpr std::string_view kDiscoveryStagingPrefix = ".ini.tmp.tmp.";
 constexpr const char* kLocationFormat = "pid_%d.ini";
 
-bool IsEmulatorProcess(const std::string& exe_path) {
-    static const absl::flat_hash_set<std::string_view> kEmulatorBinaries = {
-        "emulator",
-        "qemu-system-x86_64",
-        "qemu-system-aarch64",
-        "qemu-system-riscv64",
-    };
-
-    auto filename = fs::path(exe_path).stem().string();
-
-    // Check filename against whitelist
-    if (!kEmulatorBinaries.contains(filename)) {
-        VLOG(1) << "File name " << filename << " is not in the whitelist.";
-        return false;
+std::optional<android::base::Pid> CurrentPid() {
+    if (const auto me = Process::Me()) {
+        return me->pid();
     }
-
-    VLOG(1) << "File name " << filename << " is in the whitelist.";
-    return true;
+    return std::nullopt;
 }
 
-bool EmulatorAdvertisement::IsPidAlive(fs::path my_file, fs::path discovery_file) {
-    // Check to see if the process is alive
-    std::string entry = discovery_file.filename().string();
-    android::base::Pid pid = 0;
-    if (file::is_file(discovery_file)) {
-        if (sscanf(entry.c_str(), kLocationFormat, &pid) != 1) {
+std::optional<android::base::Pid> ParsePositivePid(std::string_view digits) {
+    const auto pid = goldfish::parsing::FromChars<android::base::Pid>(digits);
+    return (pid && *pid > 0) ? pid : std::nullopt;
+}
+
+bool HasNonEmptyPrefixMatch(std::string_view value, std::string_view prefix) {
+    return value.size() > prefix.size() && absl::StartsWith(value, prefix);
+}
+
+std::optional<std::string_view> ExtractDiscoveryFilePidDigits(std::string_view filename) {
+    if (!absl::ConsumePrefix(&filename, kDiscoveryPrefix)) {
+        return std::nullopt;
+    }
+    const size_t dot_ini = filename.find(kDiscoverySuffix);
+    if (dot_ini == std::string_view::npos) {
+        return std::nullopt;
+    }
+    // Accept finalized `pid_<pid>.ini`, atomic-write temp `pid_<pid>.ini.tmp`,
+    // and POSIX CreatePrivateFileExclusive() staging `pid_<pid>.ini.tmp.tmp.XXXXXX`
+    // so GC does not race with a live peer's Write().
+    const std::string_view suffix = filename.substr(dot_ini);
+    if (suffix != kDiscoverySuffix && suffix != kDiscoveryTempSuffix &&
+        !HasNonEmptyPrefixMatch(suffix, kDiscoveryStagingPrefix)) {
+        return std::nullopt;
+    }
+    return filename.substr(0, dot_ini);
+}
+
+absl::Status ValidateDiscoveryDirectory(const fs::path& discovery_directory) {
+    if (discovery_directory.empty()) {
+        return absl::InvalidArgumentError(
+                "Emulator discovery directory must not be empty; pass a valid discovery "
+                "directory.");
+    }
+    if (!file::is_dir(discovery_directory)) {
+        return absl::NotFoundError(
+                absl::StrCat("Emulator discovery directory '", discovery_directory.string(),
+                             "' does not exist or is not a directory. Start an emulator or check "
+                             "discovery directory permissions."));
+    }
+    return absl::OkStatus();
+}
+
+bool IsEmulatorProcess(std::string_view exe_path) {
+    // Extract the executable filename across POSIX and Windows separators.
+    if (const size_t sep = exe_path.find_last_of("/\\"); sep != std::string_view::npos) {
+        exe_path.remove_prefix(sep + 1);
+    }
+    // Defense-in-depth for Linux /proc/<pid>/exe paths when an executable is
+    // replaced on disk (Process::Exe() currently reads /proc/<pid>/cmdline).
+    constexpr std::string_view kDeletedSuffix = " (deleted)";
+    absl::ConsumeSuffix(&exe_path, kDeletedSuffix);
+
+    std::string name = absl::AsciiStrToLower(exe_path);
+    constexpr std::string_view kExeSuffix = ".exe";
+    if (absl::EndsWith(name, kExeSuffix)) {
+        name.resize(name.size() - kExeSuffix.size());
+    }
+
+    const bool matched = name == "emulator" || HasNonEmptyPrefixMatch(name, "emulator-") ||
+                         HasNonEmptyPrefixMatch(name, "emulator64-") ||
+                         HasNonEmptyPrefixMatch(name, "qemu-system-");
+    VLOG(1) << "Executable '" << name << "' is " << (matched ? "" : "not ")
+            << "an emulator process.";
+    return matched;
+}
+
+// Checks whether `discovery_entry` belongs to a live emulator process.
+// Expected entries in the discovery directory are either:
+// - a discovery file: `pid_<pid>.ini` (or its in-flight `.tmp` / `.tmp.tmp.*` staging file)
+// - a per-process JWK directory: `<pid>/`
+bool IsPidAlive(fs::path /*my_file*/, fs::path discovery_entry) {
+    const std::string entry_name = discovery_entry.filename().string();
+    std::string_view pid_digits;
+    if (file::is_file(discovery_entry)) {
+        const std::optional<std::string_view> extracted = ExtractDiscoveryFilePidDigits(entry_name);
+        if (!extracted) {
             // Not a discovery file..
             return false;
         }
+        pid_digits = *extracted;
+    } else if (file::is_dir(discovery_entry)) {
+        // Per-process JWK directories are named `<pid>`, so the directory name
+        // itself is expected to be a numeric PID.
+        pid_digits = entry_name;
+    } else {
+        return false;
     }
 
-    if (file::is_dir(discovery_file)) {
-        if (sscanf(entry.c_str(), "%d", &pid) != 1) {
-            // Not a discovery dir..
-            return false;
-        }
+    const std::optional<android::base::Pid> parsed_pid = ParsePositivePid(pid_digits);
+    if (!parsed_pid) {
+        return false;
     }
+    const android::base::Pid pid = *parsed_pid;
 
     VLOG(1) << "Checking liveness of " << pid;
-    VLOG(1) << "I'm an emulator proc, my name is: " << Process::Me()->Exe() << " ("
-            << Process::Me()->pid() << ")";
-
-    // Maybe it is me, i'm alive!
-    if (Process::Me()->pid() == pid) {
-        return true;
+    if (const auto me = Process::Me()) {
+        VLOG(1) << "I'm an emulator proc, my name is: " << me->Exe() << " (" << me->pid() << ")";
+        // Maybe it is me, i'm alive!
+        if (me->pid() == pid) {
+            return true;
+        }
     }
 
     auto proc = Process::FromPid(pid);
@@ -109,35 +189,78 @@ bool EmulatorAdvertisement::IsPidAlive(fs::path my_file, fs::path discovery_file
     return false;
 }
 
-absl::StatusOr<EmulatorAdvertisement> EmulatorAdvertisement::Create(
-        fs::path discovery_directory, LivenessChecker liveness_checker) {
-    if (discovery_directory.empty()) {
-        return absl::InvalidArgumentError(
-                "Emulator discovery directory must not be empty; pass a valid discovery "
-                "directory.");
+}  // namespace
+
+absl::StatusOr<std::vector<fs::path>> DiscoverRunningEmulators(
+        const fs::path& discovery_directory, const LivenessChecker& liveness_checker) {
+    VLOG(1) << "Scanning " << discovery_directory.string();
+    RETURN_IF_ERROR(ValidateDiscoveryDirectory(discovery_directory));
+    fs::path my_file;
+    if (const auto pid = CurrentPid()) {
+        my_file = discovery_directory / absl::StrFormat(kLocationFormat, *pid);
     }
-    if (!file::is_dir(discovery_directory)) {
-        return absl::NotFoundError(
-                absl::StrCat("Emulator discovery directory '", discovery_directory.string(),
-                             "' does not exist or is not a directory. Start an emulator or check "
-                             "discovery directory permissions."));
+    const auto is_alive = [&](const fs::path& mine, const fs::path& entry) {
+        return liveness_checker ? liveness_checker(mine, entry) : IsPidAlive(mine, entry);
+    };
+    std::vector<fs::path> discovered;
+    for (const fs::path& entry : file::scan_dir(discovery_directory)) {
+        const bool is_ini_file =
+                file::is_file(entry) && absl::EndsWith(entry.filename().string(), kDiscoverySuffix);
+        if (is_ini_file && entry != my_file && is_alive(my_file, entry)) {
+            discovered.push_back(entry);
+        }
     }
-    return EmulatorAdvertisement(std::move(discovery_directory), std::move(liveness_checker));
+    return discovered;
 }
 
-EmulatorAdvertisement::EmulatorAdvertisement(fs::path discovery_directory,
-                                             LivenessChecker liveness_checker)
+absl::StatusOr<fs::path> DiscoverEmulatorWithProperties(const EmulatorProperties& props,
+                                                        const fs::path& discovery_directory,
+                                                        const LivenessChecker& liveness_checker) {
+    ASSIGN_OR_RETURN(const auto discovered,
+                     DiscoverRunningEmulators(discovery_directory, liveness_checker));
+    for (const fs::path& discovery_file : discovered) {
+        IniFile ini(discovery_file);
+        if (!ini.Read()) continue;
 
+        bool match = true;
+        for (const auto& [key, val] : props) {
+            match = match && ini.HasKey(key) && ini.GetString(key, "") == val;
+        }
+        if (match) return discovery_file;
+    }
+
+    return absl::NotFoundError("No matching emulator found");
+}
+
+absl::StatusOr<std::unique_ptr<EmulatorAdvertisement>> EmulatorAdvertisement::Create(
+        fs::path discovery_directory, LivenessChecker liveness_checker) {
+    RETURN_IF_ERROR(ValidateDiscoveryDirectory(discovery_directory));
+    const auto pid = CurrentPid();
+    if (!pid) {
+        return absl::InternalError(
+                "Failed to determine current process ID for emulator advertisement.");
+    }
+    if (!liveness_checker) {
+        liveness_checker = IsPidAlive;
+    }
+    fs::path location = discovery_directory / absl::StrFormat(kLocationFormat, *pid);
+    fs::path pid_directory = discovery_directory / std::to_string(*pid);
+    return std::make_unique<EmulatorAdvertisement>(Passkey{}, std::move(discovery_directory),
+                                                   std::move(location), std::move(pid_directory),
+                                                   std::move(liveness_checker));
+}
+
+EmulatorAdvertisement::EmulatorAdvertisement(Passkey, fs::path discovery_directory,
+                                             fs::path location, fs::path pid_directory,
+                                             LivenessChecker liveness_checker)
         : liveness_checker_(std::move(liveness_checker))
         , shared_directory_(std::move(discovery_directory))
-        , location_(shared_directory_ / absl::StrFormat(kLocationFormat, Process::Me()->pid())) {
+        , location_(std::move(location))
+        , pid_directory_(std::move(pid_directory)) {
     DCHECK(file::exists(shared_directory_));
 }
 
 EmulatorAdvertisement::~EmulatorAdvertisement() {
-    if (shared_directory_.empty()) {
-        return;
-    }
     Remove().IgnoreError();
     GarbageCollect();
 }
@@ -173,57 +296,18 @@ int EmulatorAdvertisement::GarbageCollect() const {
     return collected;
 }
 
-absl::StatusOr<std::vector<fs::path>> EmulatorAdvertisement::DiscoverRunningEmulators() const {
-    VLOG(1) << "Scanning " << shared_directory_.string();
-    if (!file::is_dir(shared_directory_)) {
-        return absl::InternalError("Discovery directory is missing or not a directory");
-    }
-    std::vector<fs::path> discovered;
-    for (const fs::path& entry : file::scan_dir(shared_directory_)) {
-        if (entry != location_ && liveness_checker_(location_, entry)) {
-            discovered.push_back(entry);
-        }
-    }
-
-    return discovered;
-}
-
-absl::StatusOr<fs::path> EmulatorAdvertisement::DiscoverEmulatorWithProperties(
-        const EmulatorProperties& props) const {
-    auto discovered = DiscoverRunningEmulators();
-    if (!discovered.ok()) {
-        return discovered.status();
-    }
-    for (const fs::path& discovery_file : *discovered) {
-        IniFile ini(discovery_file);
-        if (!ini.Read()) continue;
-
-        bool match = true;
-        for (const auto& [key, val] : props) {
-            match = match && ini.HasKey(key) && ini.GetString(key, "") == val;
-        }
-        if (match) return discovery_file;
-    }
-
-    return absl::NotFoundError("No matching emulator found");
-}
-
 absl::Status EmulatorAdvertisement::Remove() const {
     auto status = file::rm(location_);
-    fs::path pid_dir = shared_directory_ / std::to_string(Process::Me()->pid());
-    if (file::is_dir(pid_dir)) {
-        VLOG(1) << "Deleting my pid dir " << pid_dir.string();
-
-        if (auto s = file::rm_recursive(pid_dir); !s.ok()) {
-            return s;
-        }
+    if (file::is_dir(pid_directory_)) {
+        VLOG(1) << "Deleting my pid dir " << pid_directory_.string();
+        RETURN_IF_ERROR(file::rm_recursive(pid_directory_));
     }
     VLOG(1) << "Deleted " << location_.string() << ", status: " << status;
     return status;
 }
 
 absl::StatusOr<fs::path> EmulatorAdvertisement::CreateJwkDirectory(std::string_view token) const {
-    fs::path jwk_dir = shared_directory_ / std::to_string(Process::Me()->pid()) / "jwks" / token;
+    fs::path jwk_dir = pid_directory_ / "jwks" / token;
     if (auto s = file::mkdir_recursive(jwk_dir, 0700); !s.ok()) {
         return absl::UnavailableError(
                 absl::StrCat("Failed to create jwk directory ", jwk_dir.string(), " error: ", s));
@@ -232,15 +316,14 @@ absl::StatusOr<fs::path> EmulatorAdvertisement::CreateJwkDirectory(std::string_v
 }
 
 absl::Status EmulatorAdvertisement::Write(const EmulatorProperties& config) const {
-    fs::path temp_file = location_.string() + ".tmp";
+    fs::path temp_file = location_;
+    temp_file += ".tmp";
     std::string content;
     for (const auto& elem : config) {
         absl::StrAppend(&content, elem.first, "=", elem.second, "\n");
     }
 
-    if (auto s = file::CreatePrivateFileExclusive(temp_file, content); !s.ok()) {
-        return s;
-    }
+    RETURN_IF_ERROR(file::CreatePrivateFileExclusive(temp_file, content));
 
     // Atomic swap to ensure the advertisement is always valid.
     if (auto s = file::mv_file(temp_file, location_); !s.ok()) {
